@@ -278,8 +278,10 @@ foreach (_gallery_qwen_device_test IN ITEMS
         test_qwen_caps
          test_qwen_coopvec_spike
         test_qwen_ops_dsl
+        test_qwen_sampler
         test_qwen_native_gemm
          test_qwen_native_attention
+ test_qwen_native_gdn
         test_qwen_ops_tile
         test_qwen_mtp)
     gallery_test(${_gallery_qwen_device_test} NO_CTEST

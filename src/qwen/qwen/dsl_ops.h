@@ -420,6 +420,46 @@ using QwenRmsNormKernel = compute::Kernel1D<void(
   [[nodiscard]] Result<QwenLaunch1D> plan_qwen35_rmsnorm_reg_dispatch(
       uint64_t rows, uint64_t dim, uint32_t block_size);
 
+// 2a. FUSED embedding gather + layer-0 input RMSNorm + residual snapshot
+// (plan.md P2-1, "the fusion the graph knows about"):
+//
+//   residual[t,:] = embed(ids[t])          // the pre-norm residual stream
+//   y[t,:]        = norm(residual[t,:])    // = v * rsqrt(mean(v^2)+eps) * w
+//
+// ONE launch replaces the embedding gather AND the layer-0 snapshot RMSNorm, and
+// the gathered value never round-trips through global memory before the norm: the
+// register-cached realization below (`make_qwen35_rmsnorm_reg_kernel`) already
+// keeps `dim/block_size` values per thread, so the gather feeds that cache
+// directly. The decode alone (`bias`-decoded embedding row) is the EXACT same
+// BF16/FP8/Q8_0/W4 decode `make_qwen_embedding_kernel` performs, including the
+// per-row scale base `id * ceil(dim/group)` and the defensive `id < vocab` guard
+// (an out-of-range id yields the zero row here, exactly the value the gather would
+// have left unwritten-but-zeroed and the norm then consumes).
+// Arithmetic contract: identical to
+//   embed(ids -> residual) ; rmsnorm_snapshot(residual -> y, residual)
+// i.e. the SAME per-thread element order, the SAME warp+block reduction
+// (`warp_active_sum`, one shared partial per warp, ascending fixed-order fold) and
+// the SAME `rsqrt(mean+eps)*w` epilogue, so `y` is bit-identical to the pair.
+using QwenEmbeddingRmsNormKernel = compute::Kernel1D<void(
+    compute::Buffer<uint32_t> /*ids [tokens]*/,
+    compute::Buffer<uint32_t> /*table packed [vocab,dim]*/,
+    compute::Buffer<float> /*scales (fp8/q8_0/w4; bind a 1-elem dummy for bf16)*/,
+    compute::Buffer<float> /*norm_w [dim] pre-added GGUF weight (direct multiply)*/,
+    compute::Buffer<float> /*y_out [tokens,dim]*/,
+    compute::Buffer<float> /*residual_out [tokens,dim]*/,
+    uint32_t /*tokens*/, uint32_t /*dim*/, uint32_t /*vocab*/,
+    uint32_t /*group (fp8/q8_0/w4)*/, float /*eps*/)>;
+// `dim` and `block_size` are COMPILE-TIME, with the same contract as
+// make_qwen35_rmsnorm_reg_kernel: dim % block_size == 0, block_size % 32 == 0 and
+// block_size in [32, 1024]. The runtime `dim` argument is checked against the
+// compiled one, so a mismatched geometry is a guarded no-op instead of a misread.
+[[nodiscard]] QwenEmbeddingRmsNormKernel make_qwen35_embedding_rmsnorm_kernel(
+    QwenWeightFormat format, uint32_t dim, uint32_t block_size = 256u) noexcept;
+// One block of `block_size` threads per row; identical envelope to the register
+// RMSNorm dispatch it delegates to.
+[[nodiscard]] Result<QwenLaunch1D> plan_qwen35_embedding_rmsnorm_dispatch(
+    uint64_t rows, uint64_t dim, uint32_t block_size = 256u);
+
 // ---------------------------------------------------------------------------
 // 3. Packed GEMV (single token; small M for MTP verify). y[m,n] =
 //    sum_k x[m,k]*W[n,k] (+ residual[m,n] when epilogue=residual).
@@ -525,6 +565,67 @@ using QwenGemvKernel = compute::Kernel1D<void(
       uint64_t q_rows, uint64_t kv_rows, uint64_t k,
       QwenWeightFormat format, uint32_t group = 0u);
 
+  // 3a-ter. MULTI-BUFFER fused decode input projections (plan.md P2-1).
+  //
+  // The merged realizations above need an OFFLINE-MERGED weight matrix. This family
+  // fuses the same projection GROUP without one: every projection keeps its own
+  // packed buffer and the kernel routes each warp to its segment's (weights, scales,
+  // destination). A session that has only the per-projection tensors therefore saves
+  // the same launches (2 per GDN layer: QKV+z+alpha+beta 4 -> 1; 2 per attention
+  // layer: Q+K+V 3 -> 1) and, unlike the merged path, it also covers W4 (the decode
+  // GEMV has a W4 realization; the offline merge does not).
+  //
+  // Every segment is computed by the SAME dot realization the unmerged route uses
+  // for that row, so the per-output FP32 accumulation order is unchanged and the
+  // results are bit-identical to the per-projection launches:
+  //  * QKV / Z (and Q/K/V) rows: the decode projection realization of `format`
+  //    (BF16: the generic packed pair loop; FP8/Q8_0/W4: the four-stream
+  //    specialization with the shared E4M3 LUT), INCLUDING its ragged-K fallback;
+  //  * GDN alpha/beta rows: the fused gate kernel's own dot and epilogue
+  //    (g = ssm_a*softplus(alpha + dt_bias), beta = sigmoid(beta)).
+  // No intermediate buffer is created: each warp stores its scalar straight into the
+  // row's real destination.
+  using QwenFusedGdnInGemvKernel = compute::Kernel1D<void(
+      compute::Buffer<float> /*x [K] (M == 1)*/,
+      compute::Buffer<uint32_t> /*w_qkv*/, compute::Buffer<float> /*s_qkv*/,
+      compute::Buffer<uint32_t> /*w_z*/, compute::Buffer<float> /*s_z*/,
+      compute::Buffer<uint32_t> /*w_alpha*/, compute::Buffer<float> /*s_alpha*/,
+      compute::Buffer<uint32_t> /*w_beta*/, compute::Buffer<float> /*s_beta*/,
+      compute::Buffer<float> /*ssm_a [gate_heads]*/,
+      compute::Buffer<float> /*dt_bias [gate_heads]*/,
+      compute::Buffer<float> /*qkv_out [qkv_rows]*/,
+      compute::Buffer<float> /*z_out [z_rows]*/,
+      compute::Buffer<float> /*beta_out [gate_heads]*/,
+      compute::Buffer<float> /*g_out [gate_heads]*/,
+      uint32_t /*K*/, uint32_t /*group (fp8/q8_0/w4)*/,
+      uint32_t /*qkv_rows*/, uint32_t /*z_rows*/, uint32_t /*gate_heads*/,
+      float /*softplus_threshold*/)>;
+  [[nodiscard]] QwenFusedGdnInGemvKernel make_qwen35_fused_gdn_in_gemv_kernel(
+      QwenWeightFormat format) noexcept;
+  // Fail-closed geometry contract (host only): every segment is non-empty, K obeys
+  // the DECODE GEMV's packed contract for `format` (the plan reuses that planner, so
+  // all four formats are covered), and the fused row count fits the uint32 envelope.
+  // Launch shape: ceil(rows / 4) blocks of 128 threads, one output row per warp.
+  [[nodiscard]] Result<QwenLaunch1D> plan_qwen35_fused_gdn_in_gemv_dispatch(
+      uint64_t qkv_rows, uint64_t z_rows, uint64_t gate_heads, uint64_t k,
+      QwenWeightFormat format, uint32_t group = 0u);
+
+  using QwenFusedAttnQkvGemvKernel = compute::Kernel1D<void(
+      compute::Buffer<float> /*x [K] (M == 1)*/,
+      compute::Buffer<uint32_t> /*w_q*/, compute::Buffer<float> /*s_q*/,
+      compute::Buffer<uint32_t> /*w_k*/, compute::Buffer<float> /*s_k*/,
+      compute::Buffer<uint32_t> /*w_v*/, compute::Buffer<float> /*s_v*/,
+      compute::Buffer<float> /*q_out [q_rows]*/,
+      compute::Buffer<float> /*k_out [kv_rows]*/,
+      compute::Buffer<float> /*v_out [kv_rows]*/,
+      uint32_t /*K*/, uint32_t /*group (fp8/q8_0/w4)*/,
+      uint32_t /*q_rows*/, uint32_t /*kv_rows*/)>;
+  [[nodiscard]] QwenFusedAttnQkvGemvKernel make_qwen35_fused_attn_qkv_gemv_kernel(
+      QwenWeightFormat format) noexcept;
+  [[nodiscard]] Result<QwenLaunch1D> plan_qwen35_fused_attn_qkv_gemv_dispatch(
+      uint64_t q_rows, uint64_t kv_rows, uint64_t k,
+      QwenWeightFormat format, uint32_t group = 0u);
+
 // 3b. VECTORIZED 128-bit decode GEMV (opt_plan/09 N2).
 // Same math/ABI contract as make_qwen35_decode_gemv_kernel (M == 1, one warp per
 // output row, warp_active_sum, optional residual), but the WEIGHTS are bound as
@@ -624,6 +725,54 @@ using QwenGemmKernel = compute::Kernel2D<void(
   // group is the GGUF block (32), i.e. one scale per 8 words.
 //   * M, N are arbitrary (ragged): the last m stripe clamps its rows and the
 //     last column block guards `col < n`.
+  // ---------------------------------------------------------------------------
+  // plan.md P2-3 -- SHARED-MEMORY STAGED A TILE (packed formats).
+  // The pre-P2-3 inner loop re-read `x` for every row of the stripe with a `pack`
+  // FLOAT lane stride, i.e. it pulled 2 (bf16) to 8 (w4) input sectors per
+  // instruction out of L1/L2, once per row and per warp. The staged tile removes
+  // that path entirely for the packed formats:
+  // * TILE: one K tile of the stripe is `mt * k_tile` floats, `k_tile =
+  //   k_words_tile * pack` with `k_words_tile = 32` packed words (one warp-wide
+  //   weight load per compute step: k_tile = 128 for fp8/q8_0, 256 for w4). 64
+  //   words was measured 1.3x (bf16) to 2.0x (w4) slower.
+  // * LAYOUT: sx[(r * pack + j) * k_stride + w_idx] with
+  //   k_stride = k_words_tile + 32/pack. The compute read (fixed r/j, the lanes
+  //   walk w_idx) is 32 consecutive floats, i.e. one conflict-free wavefront; the
+  //   +32/pack padding additionally puts the `pack` planes 32/pack banks apart so
+  //   the cooperative STORE rounds are conflict free as well (the plain +1 stride
+  //   is 1.11x (bf16) / 1.08x (fp8) / 1.07x (q8_0) / 1.02x (w4) slower).
+  // * STAGING: round `it` makes thread `tid` read element `tid + it * block`, so
+  //   consecutive threads read consecutive floats -- one fully coalesced 128 B
+  //   load per warp instruction. The K tail is zero-filled behind a per-thread
+  //   predicate that only wraps a load and a store, never a barrier.
+  // * SCHEDULE: DOUBLE-BUFFERED along K (1 block-uniform barrier per K tile)
+  //   when 2 stages + optional FP8 LUT fit within 24 KiB (`bf16` 12 KiB,
+  //   `fp8`/`q8_0` 20–21.5 KiB at `mt=16`); `w4` (18 KiB/stage) uses 1 buffer
+  //   (2 barriers) to preserve SM occupancy.
+  // * MULTI-COLUMN WARPS (`cols_per_warp = 4`, `columns_per_block = 16`): each
+  //   warp accumulates `4 * mt` FP32 outputs over `4` adjacent columns, reading
+  //   each staged activation element ONCE per 4 FMAs and cutting L2 A-matrix
+  //   traffic and block count by 4x across ALL four formats (including `bf16`).
+  // MEASURED, benchmark_qwen_decode --prefill-gemm at M = 1024, mt = 16,
+  // warps = 4, cols_per_warp = 4, ffn_gate_up / ffn_down / attn_q in ms:
+  //            CUDA before -> after                   VK before -> after
+  //   bf16     10.09/9.16/8.33 -> 4.89/4.19/4.37      9.51/9.35/8.54 -> 4.09/3.70/3.64
+  //   fp8      16.60/15.69/14.25 -> 4.80/4.07/4.27    14.70/14.42/13.10 -> 4.47/4.08/3.99
+  //   q8_0     16.14/15.64/13.77 -> 4.60/3.86/4.10    14.35/14.12/12.77 -> 4.03/3.73/3.61
+  //   w4       28.52/27.85/25.35 -> 4.30/3.37/3.79    27.82/27.67/24.68 -> 4.11/3.62/3.68
+  //   DX12:    bf16 4.28/4.12/3.83 ms, q8_0 4.52/4.51/4.02 ms (all validated=ok).
+  // The staged tile does not change the numerics: the per-lane word order, the
+  // packed-word decode and the FP32 accumulation order are all unchanged, and the
+  // epilogue is the pre-P2-3 one, so the outputs are bit-identical (the staged
+  // tile is a pure re-materialization of the same `x` values).
+  // SAFETY (load-bearing on DX12/Vulkan, where a non-uniform barrier is UB):
+  // * the outer guard is `row0 < m & k > 0u`, which is BLOCK-uniform (`row0` is
+  //   derived from the block index) -- `col < n` is only warp-uniform and appears
+  //   exclusively INSIDE, never around a barrier;
+  // * the whole epilogue (the mt warp butterflies and the `lane == 0` stores) is
+  //   inside `$if (col < n)`, so a tail warp of the last column block never reads
+  //   `residual` and never writes `y` out of bounds;
+  // * all butterfly reductions are issued BEFORE `$if (lane == 0u)` diverges.
 // Reduction order differs from the reference GEMM (K is split across lanes and
 // combined by one warp reduction), so results agree to FP32 reassociation, not
 // bit-for-bit. `mt` is the only tuning knob; 16 is the measured default
@@ -633,8 +782,13 @@ struct QwenGemmMtConfig {
     // Rows of m handled per warp tile (compile-time). Bounds the live
     // accumulator set; MT=4 covers decode/MTP verify sizes, MT=16..32 prefill.
     uint32_t mt{16};
-    // Output columns per 32*warps-thread block (one warp per column).
+    // Warps per 32*warps-thread block.
     uint32_t warps{4};
+    // Output columns computed per warp (1..4). Each block covers
+    // `warps * cols_per_warp` columns and reuses the staged shared-memory A tile
+    // across all of them (1 LDS per `cols_per_warp` FMAs, cutting both L2 A
+    // traffic and shared reads by `cols_per_warp`).
+    uint32_t cols_per_warp{4};
 };
 [[nodiscard]] Status validate_qwen35_gemm_mt_config(const QwenGemmMtConfig &cfg) noexcept;
 // Pins warp size 32; the host must check device.compute_warp_size() == 32.
@@ -670,6 +824,188 @@ struct QwenGemmMtPlan {
 [[nodiscard]] Result<QwenGemmMtPlan> plan_qwen35_gemm_mt_dispatch(
     uint64_t m, uint64_t n, uint64_t k, QwenWeightFormat format, uint32_t group,
     const QwenGemmMtConfig &cfg);
+
+// ---------------------------------------------------------------------------
+// 4b-1b. MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2).
+//
+// llama.cpp's MMVQ handles ncols up to MMVQ_MAX_BATCH_SIZE (8) with one weight
+// fragment reused across the batch of columns; this project's decode GEMV is
+// M == 1 only, so MTP verify (2..8 rows) used to fall back to the prefill GEMM,
+// which streams the weight slab once per mt-row stripe.
+//
+// This family keeps the MT GEMM's central idea (one warp per OUTPUT COLUMN, K
+// split across the 32 lanes, one packed weight word decoded ONCE per lane and
+// reused by all `mr` rows) but replaces the per-row global `x` reads with ONE
+// shared-memory activation tile per K step, so the activation traffic is
+// `mr * k` floats per block instead of `mr * k` floats per (row, lane) and the
+// per-weight FMA count stays `mr * pack` from registers.
+//
+// Architecture (fixed; one geometry only, fail closed):
+//   * block = 128 threads = 4 warps, i.e. 4 output columns per block; the grid
+//     is plan_warp_rows(n, 128) (ceil(n/4) blocks), so a ragged N (col >= n)
+//     leaves whole warps idle behind a warp-uniform guard;
+//   * K_TILE = 256 K elements for EVERY format, i.e. k_words_tile = 256/pack
+//     packed words (128 bf16, 64 fp8/q8_0, 32 w4) and a K stride of
+//     k_words_tile + 1 -- the odd stride removes the shared-memory bank
+//     conflicts of both the cooperative store and the strided read;
+//   * the activation tile is `mr * pack * k_stride` floats (8.1-8.4 KiB for
+//     mr = 8), so it fits every backend's static shared budget;
+//   * fp8 keeps the exact 256-entry E4M3 LUT (built once per block, before the
+//     first barrier); q8_0/w4 decode arithmetically and need no table.
+//
+// SAFETY CONTRACT (both rules are load-bearing on DX12/Vulkan):
+//   * EVERY sync_block() in this kernel is block-uniform: the launch guard tests
+//     only scalar kernel arguments, `col` is warp-uniform, and the per-word
+//     `wi < words` predicate never encloses a barrier;
+//   * the compute step is followed by a block-uniform sync_block() BEFORE the
+//     next K step overwrites the tile (a WAR hazard otherwise), and every warp
+//     butterfly reduction is issued BEFORE the `lane == 0` epilogue diverges,
+//     exactly like make_qwen35_gemm_mt_kernel.
+//
+// Numerics: same products as the MT GEMM (FP32 accumulate, weight decoded from
+// the same packed word), different lane->word partition and hence a different
+// FP32 summation order: agreement to reassociation, not bit-exactness.
+//
+// Buckets: the engine compiles one kernel per bucket (2, 4, 8 rows) and picks
+// the smallest bucket >= the row count, so a 3/5/7-row verify runs the 4/8/8
+// kernel with the ragged tail rows clamped and never written.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t qwen_multirow_gemv_min_rows = 2u;
+inline constexpr uint32_t qwen_multirow_gemv_max_rows = 8u;
+inline constexpr uint32_t qwen_multirow_gemv_buckets[3] = {2u, 4u, 8u};
+// Bucket index of a row count; the caller gates rows in [2, 8] (qwen_multirow_
+// gemv_min_rows/max_rows), so every value in that range maps into the table.
+[[nodiscard]] constexpr uint32_t qwen_multirow_gemv_bucket_index(uint32_t rows) noexcept {
+    return rows <= qwen_multirow_gemv_buckets[0] ? 0u
+           : rows <= qwen_multirow_gemv_buckets[1] ? 1u
+                                                   : 2u;
+}
+// Args: (x, w, scales, residual, y, m, n, k, group) -- same ABI as the decode
+// GEMV, i.e. one thread block per group of `warps` output columns.
+using QwenGemvMultiRowKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*x [M,K]*/,
+    compute::Buffer<uint32_t> /*W packed [N,K] row-per-output*/,
+    compute::Buffer<float> /*scales (fp8/q8_0/w4; dummy for bf16)*/,
+    compute::Buffer<float> /*residual [M,N] (dummy when none)*/,
+    compute::Buffer<float> /*y [M,N]*/,
+    uint32_t /*M*/, uint32_t /*N*/, uint32_t /*K*/, uint32_t /*group*/)>;
+[[nodiscard]] QwenGemvMultiRowKernel make_qwen35_gemv_multirow_kernel(
+    uint32_t mr, QwenWeightFormat format, QwenMatmulEpilogue epilogue) noexcept;
+// Fail-closed plan: mr in [2,8]; an empty plan for m == 0 || n == 0 || k == 0;
+// err_invalid for m > mr; the SAME packed-word / scale-group contract as
+// plan_qwen35_gemm_mt_dispatch (k % pack == 0, the format's own geometry
+// validator, group > 0 && group % pack == 0 for fp8) plus the uint32 envelope of
+// m*k, n*k, m*n and the scale count. Grid: plan_warp_rows(n, 128), i.e. 4 output
+// columns per 128-thread block.
+[[nodiscard]] Result<QwenLaunch1D> plan_qwen35_gemv_multirow_dispatch(
+    uint64_t m, uint64_t n, uint64_t k, QwenWeightFormat format, uint32_t group,
+    uint32_t mr);
+
+// ---------------------------------------------------------------------------
+// 4b-2. DP4A Q8_0 MT prefill GEMM (plan P0-2 step 2).
+//
+// A SECOND, independent realization of the Q8_0 prefill GEMM for devices that
+// expose the integer dot product (Vulkan with VK_KHR_shader_integer_dot_product,
+// CUDA sm_61+): every inner product is `dsl::dot4x8(a_word, w_word, acc_i32)`,
+// i.e. four SIGNED int8 products per instruction, and the 32-element K block that
+// a packed word group already forms is exactly one Q8_0 block, so the FP32 fold
+// `acc += float(dot32) * (d_a * d_b)` needs no per-element dequantization at all.
+//
+// Why it is not just "the MT kernel with a different inner loop": the MT family is
+// one warp per output column with K split across the 32 lanes, so a lane holds ONE
+// word of each 32-element block and every block would need a cross-lane reduction
+// before its scale could be folded. Here a thread owns a whole 32-element block
+// (eight packed words) of a small (rows x columns) output tile, so the block's
+// int32 dot product is complete inside the thread's registers.
+//
+// Design (measured default geometry, one geometry only -- fail closed):
+//   * block = 256 threads, block tile BM=64 rows x BN=64 columns, one K block = 32
+//     elements. Thread t owns a 4x4 sub-tile: thread_rows = 256 / (64/4) = 16
+//     thread rows, 16 thread columns, 4 rows and 4 columns each.
+//   * the ACTIVATION tile is quantized ONCE per K block into shared memory:
+//     8 lanes own one row (4 floats each), the row amax is a three-step butterfly
+//     over those 8 lanes, `d_a = amax / 127`, and each lane packs its four codes
+//     into one word (low byte = k + 0). One `sync_block()` per K block.
+//   * the WEIGHT tile is staged verbatim: a Q8_0 row of one block is 8 packed
+//     words = 32 B, so 4 threads copy one row (2 words each) and one of them also
+//     reads that row's exact FP32 block scale. No repacking, no host conversion.
+//   * the K loop is software pipelined by one stage: the global reads of block
+//     kb+1 go to registers BEFORE the dot products of block kb, and are written to
+//     the other shared buffer while this stage's products retire, so each K block
+//     costs one barrier instead of two.
+//
+// Numerics: identical to the CUDA `int8_mma` / `dp4a` arms -- the activation is
+// quantized to signed int8 per 32-element block (Q8_1-like symmetric scale), the
+// block's dot product is accumulated EXACTLY in int32, and only the
+// `float(dot32) * (d_a * d_b)` fold rounds. Weights are consumed exactly as
+// stored. That is one rounding more than dsl-bf16 and the quality gate in
+// docs/examples/example_qwen.md covers it.
+struct QwenGemmDp4aConfig {
+    uint32_t block_m{64u};   // output rows per block (multiple of 32, <= 128)
+    uint32_t block_n{64u};   // output columns per block (multiple of 16, <= 128)
+    uint32_t threads{256u};  // block size; must equal 4 * block_n
+    [[nodiscard]] constexpr uint32_t thread_rows() const noexcept {
+        return threads / (block_n / 4u);
+    }
+    [[nodiscard]] constexpr uint32_t rows_per_thread() const noexcept {
+        return thread_rows() == 0u ? 0u : block_m / thread_rows();
+    }
+    // Activation rows quantized per staging pass (8 lanes per row).
+    [[nodiscard]] constexpr uint32_t a_rows_per_pass() const noexcept { return threads / 8u; }
+};
+[[nodiscard]] Status validate_qwen35_gemm_mt_dp4a_config(const QwenGemmDp4aConfig &cfg) noexcept;
+// Q8_0 only: the format has no DP4A realization for any other storage, so a
+// caller that hands it BF16/FP8/W4 gets a Status, never a silently different GEMM.
+[[nodiscard]] Status validate_qwen35_gemm_mt_dp4a_shape(uint64_t m, uint64_t n, uint64_t k,
+                                                        QwenWeightFormat format,
+                                                        uint32_t group) noexcept;
+[[nodiscard]] QwenGemmMtKernel make_qwen35_gemm_mt_dp4a_kernel(
+    const QwenGemmDp4aConfig &cfg, QwenMatmulEpilogue epilogue) noexcept;
+// Same ten-argument ABI as the MT family, but a 2D thread grid: x is
+// `column_blocks * threads` (the whole N tiling) and y is the row-block count.
+struct QwenGemmDp4aPlan {
+    uint32_t total_x{0};// column_blocks * threads
+    uint32_t total_y{0};// row_blocks = ceil(M / block_m)
+    uint32_t block_m{0};
+    uint32_t block_n{0};
+    uint32_t threads{0};
+    uint32_t column_blocks{0};// ceil(N / block_n), also the kernel's 10th argument
+    uint32_t row_blocks{0};
+    uint64_t blocks{0};
+    [[nodiscard]] bool empty() const noexcept { return blocks == 0u; }
+};
+[[nodiscard]] Result<QwenGemmDp4aPlan> plan_qwen35_gemm_mt_dp4a_dispatch(
+    uint64_t m, uint64_t n, uint64_t k, QwenWeightFormat format, uint32_t group,
+    const QwenGemmDp4aConfig &cfg);
+
+// ---------------------------------------------------------------------------
+// 4b-3. Integer dot product self-test (plan P0-2 acceptance).
+//
+// Evaluates `dsl::dot4x8` / `dot4x8_u` / `dot4x8_su` on three word arrays with a
+// per-element accumulator and writes, next to each result, the EXACT scalar
+// decomposition of the same products, plus a mismatch counter. The compiler must
+// not be able to fold the two into one expression (the scalar side is a separate
+// extract/multiply/accumulate chain in the same kernel), so a device whose
+// OpSDot/OpUDot/OpSUDot lowers incorrectly fails `mismatch != 0`, and the host
+// additionally checks all four outputs against its own reference bit-exactly.
+using QwenDot4x8SelfTestKernel = compute::Kernel1D<void(
+    compute::Buffer<uint32_t> /*a words*/,
+    compute::Buffer<uint32_t> /*b words*/,
+    compute::Buffer<int32_t> /*acc seeds*/,
+    compute::Buffer<int32_t> /*signed dot*/,
+    compute::Buffer<uint32_t> /*unsigned dot*/,
+    compute::Buffer<int32_t> /*mixed-sign dot*/,
+    compute::Buffer<int32_t> /*signed scalar reference*/,
+    compute::Buffer<uint32_t> /*mismatch counter (one element)*/,
+    uint32_t /*count*/)>;
+[[nodiscard]] QwenDot4x8SelfTestKernel make_qwen_vk_dot4x8_selftest_kernel() noexcept;
+[[nodiscard]] Result<QwenLaunch1D> plan_qwen_vk_dot4x8_selftest_dispatch(uint64_t count,
+                                                                         uint32_t threads = 256u);
+// Host-side reference for one word pair: the exact int32/int uint wrap the DSL
+// contract specifies (used by the CLI self-test and the device-free tests).
+[[nodiscard]] int32_t qwen_dot4x8_reference_signed(uint32_t a, uint32_t b, int32_t acc) noexcept;
+[[nodiscard]] uint32_t qwen_dot4x8_reference_unsigned(uint32_t a, uint32_t b, uint32_t acc) noexcept;
+[[nodiscard]] int32_t qwen_dot4x8_reference_mixed(uint32_t a, uint32_t b, int32_t acc) noexcept;
 
 // ---------------------------------------------------------------------------
 // 4c. Activation workspace geometry / aliasing plan (opt_plan/09 V6 + N3.5).
@@ -744,13 +1080,30 @@ struct QwenWorkspaceGeometry {
 [[nodiscard]] luisa::vector<QwenWorkspaceMember> qwen_workspace_members(const QwenDslConfig &cfg);
 
 // ---------------------------------------------------------------------------
-// 4d. Adaptive outer prefill chunking (opt_plan/02 section 4).
+// 4d. Adaptive outer prefill chunking (opt_plan/02 section 4, plan P0-3).
 //
-// chunk = clamp(next_pow2(rows / 4), 64, min(prefill_chunk_max, backend limit)),
-// then min(chunk, rows) so a short prompt is one chunk. `chunks` is
-// ceil(rows / chunk): the last chunk may be ragged (the executor already handles
-// ragged tails and per-chunk absolute position spans, GDN WY/UT arithmetic is
-// unchanged because it always processes 64-token sub-chunks internally).
+// TWO rules, selected by `prefer_large_chunk`:
+//
+//  * prefer_large_chunk (the CUDA native tensor-core GEMM path, and the default
+//    for a dsl session whose projections run the native `mma.sync` kernel):
+//        chunk = clamp(rows, 1, max_chunk)
+//    i.e. ONE chunk whenever the prompt fits the ceiling. MEASURED on CUDA
+//    dsl-bf16, P = 1024: one 1024-row chunk 170.9 ms vs the old four 256-row
+//    chunks 206.2 ms (-17 %), and the native GEMM keeps scaling with rows. P=128
+//    -> 128 in one chunk, P=512 -> 512, P=1024 -> 1024, P=4096 -> 1024 in four
+//    chunks. The ceiling is never exceeded: max_chunk = min(requested max,
+//    backend limit).
+//  * !prefer_large_chunk (Tile, GDN WY/UT, the FP32 DSL MT GEMM and every
+//    non-tensor-core path): the historical
+//        chunk = clamp(next_pow2(rows / 4), 64, max_chunk)
+//    rule, which keeps the transient activation pool small and the submits short
+//    for kernels that do not scale with rows.
+//
+// In both rules chunk = min(chunk, rows) (a short prompt is one chunk) and
+// `chunks` is ceil(rows / chunk): the last chunk may be ragged (the executor
+// already handles ragged tails and per-chunk absolute position spans; GDN WY/UT
+// arithmetic is unchanged because it always processes 64-token sub-chunks
+// internally).
 // ---------------------------------------------------------------------------
 [[nodiscard]] uint32_t qwen_next_pow2_u32(uint64_t v) noexcept;
 // Conservative per-backend chunk ceiling. Measured, not guessed: see the phase 3
@@ -763,9 +1116,13 @@ struct QwenPrefillChunkPlan {
     uint32_t requested_max{0};
     uint32_t backend_limit{0};
     bool limited_by_backend{false};
+    // Which of the two rules produced `chunk` (see the note above). Reported so a
+    // log can attribute a TTFT to the policy instead of guessing.
+    bool prefer_large_chunk{false};
 };
 [[nodiscard]] QwenPrefillChunkPlan qwen_plan_prefill_chunks(uint64_t rows, uint32_t requested_max,
-                                                            uint32_t backend_limit) noexcept;
+                                                            uint32_t backend_limit,
+                                                            bool prefer_large_chunk = false) noexcept;
 
 // ---------------------------------------------------------------------------
 // 5. SwiGLU: out[i] = silu(gate[i]) * up[i].
@@ -1003,6 +1360,369 @@ using QwenGreedyArgmaxFinishWhileKernel = compute::Kernel1D<void(
     uint64_t /*cond_handle*/, uint32_t /*eos_token*/)>;
 [[nodiscard]] QwenGreedyArgmaxFinishWhileKernel make_qwen_greedy_argmax_finish_while_kernel() noexcept;
 
+// ---------------------------------------------------------------------------
+// Device-side sampler chain (plan P1-4) -- portable, NO native shaders.
+//
+// Replaces the 993 KB FP32 logits download of the host sampler with a bounded
+// readback: the selected token id (and a NaN/invalid status flag) are produced on
+// the device and written straight into the decode history, so a temperature
+// decode step synchronises exactly like a greedy one.
+//
+// WHAT IS EXACT HERE
+//   * SplitMix64 is evaluated with 32-bit limbs only, so the counter hash is
+//     bit-identical on CUDA, Vulkan AND DX12 (no `ulong` ALU, no shaderInt64 /
+//     SM 6.x requirement). `host_splitmix64` / `host_uniform_open01` below are the
+//     reference the device value is compared against, and `host_pack_*` writes the
+//     same bytes the kernels read.
+//   * The categorical draw reproduces the HOST FP64 reference order: logits are
+//     accumulated in ASCENDING TOKEN INDEX order, so for the same
+//     (seed, draw_index) the device selects the same token the host would as long
+//     as no cumulative sum sits within one FP32 ulp of the threshold. That is what
+//     the deterministic tests assert; the statistical tests assert the distribution.
+//   * The realization covers the WHOLE chain: any `temperature > 0`, any
+//     `min_p` in [0, 1], any `top_k` in [0, vocab] and any `top_p` in (0, 1] are
+//     served on the device (see "FILTERED CHAIN" below). The fast path
+//     (`top_k == 0 && top_p >= 1`, i.e. min_p only) keeps exactly the three-launch
+//     body it always had, so its cost and its recorded graph are unchanged.
+//
+// FILTERED CHAIN (top_k > 0 and/or top_p < 1) -- ZERO atomics, FIXED dispatch
+//
+// top_k (a COUNT) and top_p (a WEIGHT) are both prefix cuts of the SAME total
+// order -- sortable_u32(logit) DESCENDING, token index ASCENDING -- so both are
+// resolved by ONE mechanism: a zero-atomic 16-bin (4-bit nibble) 8-pass radix
+// SELECT over `sortable_u32`, which never sorts anything and never runs a
+// data-dependent grid. The order-preserving map
+//
+//   u = as<uint>(f);  sortable_u32(f) = (u & 0x80000000) ? (u ^ 0x80000000) : ~u
+//
+// is strictly monotonic with FP32 order for every non-NaN float (it also orders
+// -0.0 < +0.0, the one place where it is FINER than IEEE comparison; two tokens
+// whose logits are -0.0 and +0.0 are therefore not treated as tied, which is the
+// only observable deviation from the host reference and cannot occur for a softmax
+// input that is not exactly zero).
+//
+// Every pass is TWO launches with a FIXED shape (64 blocks x 256 lanes = 16384
+// threads for the histogram, 1 block x 256 for the step), so a session's whole
+// sampler body is argument-invariant after the mode/seed/params upload and can be
+// recorded ONCE into a static CUDA graph or a Vulkan replay graph:
+//
+//   pass p, shift = 28 - 4p, mask = bits above `shift`:
+//     histogram: each thread accumulates the 16 nibble bins of the survivors that
+//                match the current prefix (counts always, weights for top_p), the
+//                block reduces them with warp_active_sum into radix_cnt/radix_w;
+//     step:      one block totals the 64 blocks per bin, walks bins 15 -> 0 and
+//                descends into the crossing bin (prefix |= b << shift). Bin 0 wins
+//                when the surviving set is smaller than the requested count/weight,
+//                which is the "all survivors pass" clamp.
+//   after 8 passes the prefix IS the exact threshold u value and the residual
+//   count / weight says how many of the tied entries to keep.
+//
+// TIE RESOLUTION. Ties must break on the LOWEST INDEX (the host reference's
+// `partial_sort` comparator), which no histogram can decide, so a 2-launch pass
+// resolves it: the count kernel writes the per-chunk match count, and the locate
+// kernel finds the rank-th matching index. `*_include_ties` records whether ties
+// are kept at all, so "keep zero ties" is distinguishable from "keep the first
+// index".
+//
+// top_p uses the SAME radix machinery on WEIGHT: pass 0 also totals the surviving
+// weight (that is the top_p denominator, i.e. the min_p/top_k-restricted total, not
+// the full-vocabulary one) and each pass accumulates the count of the entries
+// strictly above the crossing bin (`strict_above_cnt`). After pass 7 the count is
+// ceil(p_rem / w_t) with w_t the weight of the (single) threshold value, clamped to
+// at least one entry unless the strictly-above prefix already carries the target.
+//
+// The FINAL filter is then a two-word predicate applied by the block-sum and draw
+// kernels (and by nothing else):
+//
+//   keep(i) = u_i > final_thresh_u ||
+//             (u_i == final_thresh_u && final_include_ties != 0 && i <= final_tie_max_idx)
+//
+// with `final_*` produced by the 1-thread finalize kernel from the top_k and top_p
+// results (so the block-sum kernel, the draw kernel and the tie kernels never need
+// to know which combination of filters is active). `filter_active == 0` -- the fast
+// path -- makes the predicate fold away.
+//
+// ZERO ATOMICS is what makes this reproducible bit-for-bit on CUDA, Vulkan and
+// DX12: every reduction is a warp_active_sum or a shared-memory tree, every stage
+// writes a distinct address, and the only cross-block combine reads the 64 block
+// slots after a kernel boundary.
+//
+// PARTITION (what makes the draw exact and the reduction cheap): the vocabulary
+// is split into ceil(vocab / 256) CONTIGUOUS blocks of 256 tokens, so block order
+// IS index order and a block's prefix sum is a prefix of the categorical scan.
+// `qwen_sample_blocks_max` bounds the vocabulary to 256 * 1024 = 262144 tokens
+// (Qwen3.5-4B: 248320); a larger vocabulary is refused by the planner rather than
+// silently truncated.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t qwen_sample_lanes = 256u;
+inline constexpr uint32_t qwen_sample_chunks = 4u;
+inline constexpr uint32_t qwen_sample_blocks_max = qwen_sample_lanes * qwen_sample_chunks;
+
+// Float arguments/scratch of the chain. Words 0..2 are uploaded by the host; word
+// 3 (the global max) is WRITTEN BY THE DEVICE (block-sum kernel) and read by the
+// draw kernel, so a static graph never needs it re-uploaded.
+inline constexpr uint32_t qwen_sample_f_temperature = 0u;
+inline constexpr uint32_t qwen_sample_f_min_p = 1u;
+inline constexpr uint32_t qwen_sample_f_top_p = 2u;
+inline constexpr uint32_t qwen_sample_f_max = 3u;
+inline constexpr uint32_t qwen_sample_f_count = 4u;
+
+// Integer arguments/scratch. Words 0..4 are uploaded by the host (the draw kernel
+// ADVANCES [draw_lo]/[draw_hi] on the device, one per executed step, which is what
+// lets one static graph serve every token). [status] and [token] are device-written
+// outputs; the host reads them back with the token id (8 bytes in total).
+inline constexpr uint32_t qwen_sample_u_top_k = 0u;
+inline constexpr uint32_t qwen_sample_u_seed_lo = 1u;
+inline constexpr uint32_t qwen_sample_u_seed_hi = 2u;
+inline constexpr uint32_t qwen_sample_u_draw_lo = 3u;
+inline constexpr uint32_t qwen_sample_u_draw_hi = 4u;
+inline constexpr uint32_t qwen_sample_u_status = 5u;
+inline constexpr uint32_t qwen_sample_u_token = 6u;
+inline constexpr uint32_t qwen_sample_u_count = 7u;
+
+// Status word values. 0 is the only success; every other value also forces the
+// token word (and next_ids/history) to `vocab`, the fail-closed sentinel the
+// greedy kernels already use, so an invalid step can never be mistaken for a token.
+inline constexpr uint32_t qwen_sample_status_ok = 0u;
+inline constexpr uint32_t qwen_sample_status_nan = 1u;        // a NaN logit exists
+inline constexpr uint32_t qwen_sample_status_zero_mass = 2u;  // all -inf / non-finite sum
+inline constexpr uint32_t qwen_sample_status_filtered = 3u;   // RESERVED: no longer produced
+inline constexpr uint32_t qwen_sample_status_params = 4u;     // invalid temperature/min_p
+
+// ---- filtered (top_k / top_p) chain: geometry -------------------------------
+// Fixed dispatch of every filtered stage. 64 blocks x 256 lanes covers the whole
+// vocabulary envelope (<= 262144 tokens) with ~16 strided elements per thread, and
+// the radix pass count is exactly 8 x 4 bits = the full 32-bit sortable key.
+inline constexpr uint32_t qwen_sample_radix_blocks = 64u;
+inline constexpr uint32_t qwen_sample_radix_lanes = 256u;
+inline constexpr uint32_t qwen_sample_radix_threads = qwen_sample_radix_blocks * qwen_sample_radix_lanes;
+inline constexpr uint32_t qwen_sample_radix_bins = 16u;
+inline constexpr uint32_t qwen_sample_radix_bits = 4u;
+inline constexpr uint32_t qwen_sample_radix_passes = 8u;
+// radix_cnt has one 16-bin word group per block; the same buffer's first
+// qwen_sample_radix_blocks words are REUSED as the tie-resolve chunk counters
+// (the passes that own the histogram slots have finished by then, and the next
+// pass overwrites them), so the filtered chain needs no extra allocation.
+inline constexpr uint32_t qwen_sample_radix_cnt_words =
+    qwen_sample_radix_blocks * qwen_sample_radix_bins;
+inline constexpr uint32_t qwen_sample_radix_w_words = qwen_sample_radix_cnt_words;
+
+// filter_state_u layout: the top_k / top_p scratch + the resolved final cut.
+// Words 0..1 are derived by the kernels from the parameters (a filter that is
+// active for THIS vocabulary), the rest is device scratch, so one static graph
+// serves every token once the parameters were uploaded.
+inline constexpr uint32_t qwen_sample_s_k_prefix = 0u;          // scratch: fixed high bits
+inline constexpr uint32_t qwen_sample_s_k_rem = 1u;             // scratch: count still needed
+inline constexpr uint32_t qwen_sample_s_k_thresh_u = 2u;        // resolved top_k threshold
+inline constexpr uint32_t qwen_sample_s_k_include_ties = 3u;    // keep the tied entries?
+inline constexpr uint32_t qwen_sample_s_k_tie_max_idx = 4u;     // highest tie index kept
+inline constexpr uint32_t qwen_sample_s_p_prefix = 5u;          // scratch: fixed high bits
+inline constexpr uint32_t qwen_sample_s_p_thresh_u = 6u;        // resolved top_p threshold
+inline constexpr uint32_t qwen_sample_s_p_include_ties = 7u;
+inline constexpr uint32_t qwen_sample_s_p_tie_max_idx = 8u;
+inline constexpr uint32_t qwen_sample_s_p_tie_count = 9u;       // tied entries to keep
+inline constexpr uint32_t qwen_sample_s_strict_above_cnt = 10u; // entries above the cut
+inline constexpr uint32_t qwen_sample_s_final_thresh_u = 11u;
+inline constexpr uint32_t qwen_sample_s_final_include_ties = 12u;
+inline constexpr uint32_t qwen_sample_s_final_tie_max_idx = 13u;
+inline constexpr uint32_t qwen_sample_s_filter_active = 14u;    // 0 = the fast path
+inline constexpr uint32_t qwen_sample_s_count = 16u;
+
+// filter_state_f layout: the float scratch of the top_p descent.
+inline constexpr uint32_t qwen_sample_sf_p_rem = 0u;             // weight still needed
+inline constexpr uint32_t qwen_sample_sf_p_target = 1u;          // top_p * total_surviving_w
+inline constexpr uint32_t qwen_sample_sf_total_surviving_w = 2u;
+inline constexpr uint32_t qwen_sample_sf_strict_above_w = 3u;
+inline constexpr uint32_t qwen_sample_sf_min_p_cutoff = 4u;      // written by block-sum #1
+inline constexpr uint32_t qwen_sample_sf_count = 8u;
+
+// Mode word of the shared radix / tie kernels.
+inline constexpr uint32_t qwen_sample_mode_top_k = 1u;
+inline constexpr uint32_t qwen_sample_mode_top_p = 2u;
+// Residual sentinel of a descent that found no crossing bin (the surviving set is
+// smaller than the requested count/weight, so every survivor passes). It is never a
+// legitimate residual, which is always <= the vocabulary.
+inline constexpr uint32_t qwen_sample_no_cut = 0xFFFFFFFFu;
+// `qwen_sample_index_none` is the "no tie index" sentinel (never a valid token id).
+inline constexpr uint32_t qwen_sample_index_none = 0xFFFFFFFFu;
+
+// Host mirror of the device sampler parameters, plus their exact byte layout.
+struct QwenDeviceSampleParams {
+    float temperature{1.0f};
+    float min_p{0.0f};
+    float top_p{1.0f};
+    uint32_t top_k{0u};
+    uint64_t seed{0x51f15eED1234abcdull};
+    uint64_t draw_index{0ull};
+};
+// True when the device realization serves this request (`top_k == 0 && top_p >= 1`,
+// temperature finite and > 0, min_p in [0, 1]). A false answer is NOT an error: the
+// caller keeps the host reference for that step.
+[[nodiscard]] bool qwen_device_sample_fast_path(const QwenDeviceSampleParams &params) noexcept;
+// Fail-closed validation of the parameters the kernels consume (independent of the
+// fast-path question above: an invalid temperature is refused in either case).
+[[nodiscard]] Status validate_qwen_device_sample_params(const QwenDeviceSampleParams &params) noexcept;
+// The exact device buffer contents the kernels read: qwen_sample_f_count floats and
+// qwen_sample_u_count uint32 words, in the layouts documented above. The status and
+// token words are written as "ok"/0 so a step that never runs cannot look sampled.
+[[nodiscard]] luisa::vector<float> host_pack_qwen_sample_f(const QwenDeviceSampleParams &params);
+[[nodiscard]] luisa::vector<uint32_t> host_pack_qwen_sample_u(const QwenDeviceSampleParams &params);
+// Initial contents of the filtered chain's state buffers: every filter inactive and
+// `filter_active == 0`, i.e. the fast-path fold. Uploaded ONCE per session (the
+// device owns every other value, so a recorded graph never needs them re-uploaded).
+[[nodiscard]] luisa::vector<uint32_t> host_pack_qwen_sample_filter_u();
+[[nodiscard]] luisa::vector<float> host_pack_qwen_sample_filter_f();
+// The order-preserving float -> uint32 map the radix select runs on, and its inverse,
+// as the kernels compute them (tests and diagnostics).
+[[nodiscard]] uint32_t host_qwen_sample_sortable_u32(float f) noexcept;
+[[nodiscard]] float host_qwen_sample_sortable_to_float(uint32_t u) noexcept;
+// SplitMix64 / uniform_open01, the HOST reference of the device RNG (bit-identical
+// integer output; the device converts the same 53 bits to FP32, which is the
+// nearest float to the host's double and therefore equal to it except for a
+// possible 1-ulp double rounding).
+[[nodiscard]] uint64_t host_splitmix64(uint64_t x) noexcept;
+[[nodiscard]] double host_uniform_open01(uint64_t seed, uint64_t draw_index) noexcept;
+// The device value as the kernels compute it (FP32), for tests and diagnostics.
+[[nodiscard]] float host_uniform_open01_f32(uint64_t seed, uint64_t draw_index) noexcept;
+
+// RNG self-check kernel: for every (seed, draw) pair in the input word buffer
+// (four words each: seed_lo, seed_hi, draw_lo, draw_hi) writes splitmix64(draw)
+// as (hi, lo) and the FP32 uniform_open01(seed, draw). It exists so a test can
+// prove the DEVICE hash is bit-identical to `host_splitmix64` on every backend;
+// it is not part of the sampler chain itself.
+using QwenSampleRngKernel = compute::Kernel1D<void(
+    compute::Buffer<uint32_t> /*pairs [4 * count]*/,
+    compute::Buffer<uint32_t> /*hash [2 * count] (hi, lo)*/,
+    compute::Buffer<float> /*uniform [count]*/,
+    uint32_t /*count*/)>;
+[[nodiscard]] QwenSampleRngKernel make_qwen_sample_rng_kernel() noexcept;
+
+// Stage 2: reduce the argmax partials to the global max, apply the min_p cutoff and
+// write per-block weight sums of exp((l - max) / T). Also publishes the global max
+// (params_f[qwen_sample_f_max]), the min_p cutoff (filter_f[qwen_sample_sf_min_p_cutoff])
+// and the status word (params_u[qwen_sample_u_status]).
+// The partition is ceil(vocab / 256) CONTIGUOUS blocks of 256 tokens, so block order
+// IS token index order and a block prefix is a prefix of the categorical scan.
+// It runs TWICE on the filtered path: once before the radix chain (it publishes the
+// max/cutoff/status those passes need) and once after the finalize kernel (its block
+// sums then cover the FINAL surviving set, which is what the draw must total).
+using QwenSampleBlockSumKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*logits [vocab]*/,
+    compute::Buffer<float> /*partial_max [256]*/,
+    compute::Buffer<uint32_t> /*partial_invalid [256]*/,
+    compute::Buffer<float> /*block_sums [blocks]*/,
+    compute::Buffer<float> /*params_f [4]*/,
+    compute::Buffer<uint32_t> /*params_u [7]*/,
+    compute::Buffer<uint32_t> /*filter_u [16]*/,
+    compute::Buffer<float> /*filter_f [8]*/,
+    uint32_t /*vocab*/, uint32_t /*blocks*/)>;
+[[nodiscard]] QwenSampleBlockSumKernel make_qwen_sample_block_sum_kernel() noexcept;
+// Stage 3: total the block sums, draw u = uniform_open01(seed, draw_index), walk the
+// blocks in index order to the crossing block, resolve the exact lane inside it and
+// write the token to next_ids[0], history[slot] and params_u[qwen_sample_u_token].
+// It also advances the decode state (position/kv_len/history_slot) and the device
+// draw index exactly once, so ONE recorded body serves every token of a session.
+// The lane weights are recomputed from the logits, so this kernel applies the SAME
+// final filter predicate the block sums use (otherwise the crossing could land on a
+// filtered-out token).
+using QwenSampleDrawKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*logits [vocab]*/,
+    compute::Buffer<float> /*block_sums [blocks]*/,
+    compute::Buffer<uint32_t> /*next_ids [1]*/,
+    compute::Buffer<uint32_t> /*history [capacity]*/,
+    compute::Buffer<uint32_t> /*dec_state [5]*/,
+    compute::Buffer<float> /*params_f [4]*/,
+    compute::Buffer<uint32_t> /*params_u [7]*/,
+    compute::Buffer<uint32_t> /*filter_u [16]*/,
+    compute::Buffer<float> /*filter_f [8]*/,
+    uint32_t /*vocab*/, uint32_t /*blocks*/, uint32_t /*history_capacity*/)>;
+[[nodiscard]] QwenSampleDrawKernel make_qwen_sample_draw_kernel() noexcept;
+
+// ---- filtered chain: radix select on sortable_u32 ---------------------------
+// One radix pass, stage A: histogram of the 4-bit nibble at bit `shift` of the
+// sortable key, over the survivors that match `mask`/prefix. `mode` selects the
+// top_k (count only) or the top_p (count + weight) descent. 64 blocks x 256 lanes,
+// zero atomics (warp_active_sum + a small shared staging array per block).
+using QwenSampleRadixHistKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*logits [vocab]*/,
+    compute::Buffer<float> /*params_f [4]*/,
+    compute::Buffer<uint32_t> /*params_u [7]*/,
+    compute::Buffer<uint32_t> /*filter_u [16]*/,
+    compute::Buffer<float> /*filter_f [8]*/,
+    compute::Buffer<uint32_t> /*radix_cnt [1024]*/,
+    compute::Buffer<float> /*radix_w [1024]*/,
+    uint32_t /*vocab*/, uint32_t /*shift*/, uint32_t /*mask*/, uint32_t /*mode*/)>;
+[[nodiscard]] QwenSampleRadixHistKernel make_qwen_sample_radix_hist_kernel() noexcept;
+// One radix pass, stage B (1 block x 256 lanes): total the 64 blocks per bin,
+// accumulate the strictly-above count/weight and descend into the crossing bin.
+// Pass 0 (shift == 28) also resets the prefix and, in top_p mode, turns the
+// surviving weight total into p_target / p_rem; pass 7 (shift == 0) publishes the
+// threshold and the residual count / tie policy. All of it is a function of the
+// fixed `shift`, so a recorded node needs no per-token host input.
+using QwenSampleRadixStepKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*logits [vocab]*/,
+    compute::Buffer<float> /*params_f [4]*/,
+    compute::Buffer<uint32_t> /*params_u [7]*/,
+    compute::Buffer<uint32_t> /*filter_u [16]*/,
+    compute::Buffer<float> /*filter_f [8]*/,
+    compute::Buffer<uint32_t> /*radix_cnt [1024]*/,
+    compute::Buffer<float> /*radix_w [1024]*/,
+    uint32_t /*vocab*/, uint32_t /*shift*/, uint32_t /*mode*/)>;
+[[nodiscard]] QwenSampleRadixStepKernel make_qwen_sample_radix_step_kernel() noexcept;
+// Tie resolution, stage A (64 blocks x 256 lanes): count the surviving entries whose
+// sortable key EQUALS the mode's resolved threshold, per CONTIGUOUS vocabulary chunk
+// (chunk = ceil(vocab / 64)), into radix_cnt[0 .. 64).
+using QwenSampleTieCountKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*logits [vocab]*/,
+    compute::Buffer<float> /*params_f [4]*/,
+    compute::Buffer<uint32_t> /*params_u [7]*/,
+    compute::Buffer<uint32_t> /*filter_u [16]*/,
+    compute::Buffer<float> /*filter_f [8]*/,
+    compute::Buffer<uint32_t> /*radix_cnt [1024]*/,
+    uint32_t /*vocab*/, uint32_t /*mode*/)>;
+[[nodiscard]] QwenSampleTieCountKernel make_qwen_sample_tie_count_kernel() noexcept;
+// Tie resolution, stage B (1 block x 256 lanes): find the rank-th (rank = the mode's
+// residual count) matching index, in index order, and publish it as the mode's
+// *_tie_max_idx. A rank past the end of the tied group clamps to its last index, and
+// an empty group clears *_include_ties, so the filter degrades to "strictly above"
+// instead of selecting an index that does not match.
+using QwenSampleTieLocateKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*logits [vocab]*/,
+    compute::Buffer<float> /*params_f [4]*/,
+    compute::Buffer<uint32_t> /*params_u [7]*/,
+    compute::Buffer<uint32_t> /*filter_u [16]*/,
+    compute::Buffer<float> /*filter_f [8]*/,
+    compute::Buffer<uint32_t> /*radix_cnt [1024]*/,
+    uint32_t /*vocab*/, uint32_t /*mode*/)>;
+[[nodiscard]] QwenSampleTieLocateKernel make_qwen_sample_tie_locate_kernel() noexcept;
+// Combine the top_k and top_p results into the ONE predicate the block-sum and draw
+// kernels apply. One thread; always recorded on the filtered path, so the launched
+// sequence does not depend on which combination of filters is active.
+using QwenSampleFilterFinalizeKernel = compute::Kernel1D<void(
+    compute::Buffer<uint32_t> /*filter_u [16]*/)>;
+[[nodiscard]] QwenSampleFilterFinalizeKernel make_qwen_sample_filter_finalize_kernel() noexcept;
+
+// Standalone dispatch plan for the whole chain, so an engine and a test share ONE
+// description of the launches (stage 1 is the existing greedy argmax partial kernel).
+struct QwenDeviceSamplePlan {
+    QwenLaunch1D partial;  // greedy argmax partial: block maxima + NaN flags
+    QwenLaunch1D block_sum;// ceil(vocab / 256) blocks x 256 lanes
+    QwenLaunch1D draw;     // 1 block x 256 lanes
+    // Filtered chain (empty/zero when the request is on the fast path).
+    QwenLaunch1D radix_hist;  // 64 blocks x 256 lanes
+    QwenLaunch1D radix_step;  // 1 block x 256 lanes
+    QwenLaunch1D tie_count;   // 64 blocks x 256 lanes
+    QwenLaunch1D tie_locate;  // 1 block x 256 lanes
+    QwenLaunch1D finalize;    // 1 thread
+    uint32_t blocks{0u};       // contiguous token blocks = ceil(vocab / 256)
+    bool fast_path{false};     // true -> only partial/block_sum/draw are recorded
+    bool top_k_active{false};  // top_k > 0 && top_k < vocab
+    bool top_p_active{false};  // top_p < 1
+    [[nodiscard]] bool filtered() const noexcept { return top_k_active || top_p_active; }
+};
+[[nodiscard]] Result<QwenDeviceSamplePlan> plan_qwen_device_sample(
+    uint64_t vocab, const QwenDeviceSampleParams &params);
+
   // ---------------------------------------------------------------------------
   // 7. Full attention.
   //
@@ -1193,6 +1913,56 @@ using QwenAttnPrepareModelDevKernel = compute::Kernel1D<void(
     uint32_t /*cache_capacity*/)>;
 [[nodiscard]] QwenAttnPrepareModelDevKernel make_qwen35_attn_prepare_model_dev_kernel(
     bool append_kv = true, QwenKvStorage kv = QwenKvStorage{}) noexcept;
+// INLINE PACKED BF16 KV APPEND inside the model prepare (plan.md P2-1). Same op,
+// same arithmetic, same guarded no-op on a geometry mismatch as the pair above --
+// EXCEPT that the K/V caches are bound as 32-bit WORD views and the append happens
+// inside the same launch, so the separate make_qwen_kv_append_packed_kernel launch
+// (one per prepare call) disappears (8 launches/token at the 8 full-attention layers).
+//
+// Why the word view is what makes this safe: adjacent channels of one position share
+// a BF16 word, so a per-code store would be a read-modify-write race between two
+// lanes. Here every lane still owns ONE channel value, but a lane reads its partner's
+// value with ONE warp shuffle (`warp_read_lane(v, lane ^ 1u)`, 100% warp-uniform
+// because the row and the kind are warp-uniform) and only the EVEN lane of each pair
+// packs and writes the whole word with qwen_kv_pack_word -- the very packing helper
+// the standalone append kernel uses, so the stored words are bit-identical. Binding
+// the cache as uint32_t (instead of reinterpreting float words) also means a NaN code
+// can never be quieted by a float load/store round trip.
+using QwenAttnPrepareModelBf16Kernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*q_proj [T, 2*q_heads*hd]*/,
+    compute::Buffer<float> /*k_proj [T, kv_heads*hd]*/,
+    compute::Buffer<float> /*v_proj [T, kv_heads*hd]*/,
+    compute::Buffer<float> /*q_norm_w [hd]*/,
+    compute::Buffer<float> /*k_norm_w [hd]*/,
+    compute::Buffer<float> /*q out [T, q_heads, hd]*/,
+    compute::Buffer<float> /*gate out [T, q_heads, hd]*/,
+    compute::Buffer<float> /*k out [T, kv_heads, hd]*/,
+    compute::Buffer<float> /*v out [T, kv_heads, hd]*/,
+    compute::Buffer<uint32_t> /*k_cache words*/,
+    compute::Buffer<uint32_t> /*v_cache words*/,
+    uint32_t /*tokens*/, float /*theta*/, float /*eps*/,
+    uint32_t /*pos0*/, uint32_t /*cache_capacity*/)>;
+[[nodiscard]] QwenAttnPrepareModelBf16Kernel make_qwen35_attn_prepare_model_bf16_kernel(
+    bool append_kv = true,
+    QwenKvStorage kv = qwen_kv_storage_native(QwenKvDType::bf16)) noexcept;
+using QwenAttnPrepareModelBf16DevKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*q_proj*/,
+    compute::Buffer<float> /*k_proj*/,
+    compute::Buffer<float> /*v_proj*/,
+    compute::Buffer<float> /*q_norm_w*/,
+    compute::Buffer<float> /*k_norm_w*/,
+    compute::Buffer<float> /*q out*/,
+    compute::Buffer<float> /*gate out*/,
+    compute::Buffer<float> /*k out*/,
+    compute::Buffer<float> /*v out*/,
+    compute::Buffer<uint32_t> /*k_cache words*/,
+    compute::Buffer<uint32_t> /*v_cache words*/,
+    compute::Buffer<uint32_t> /*state*/,
+    uint32_t /*tokens*/, float /*theta*/, float /*eps*/,
+    uint32_t /*cache_capacity*/)>;
+[[nodiscard]] QwenAttnPrepareModelBf16DevKernel make_qwen35_attn_prepare_model_bf16_dev_kernel(
+    bool append_kv = true,
+    QwenKvStorage kv = qwen_kv_storage_native(QwenKvDType::bf16)) noexcept;
 [[nodiscard]] Result<QwenLaunch1D> plan_qwen35_attn_prepare_model_dispatch(uint64_t tokens);
 [[nodiscard]] Status validate_qwen35_attn_prepare_model_inputs(
     uint64_t tokens, const QwenDslConfig &cfg, uint64_t pos0, uint64_t cache_capacity);
@@ -1655,6 +2425,47 @@ using QwenAttnDecodeCombineDevKernel = compute::Kernel1D<void(
 [[nodiscard]] QwenAttnDecodeCombineDevKernel make_qwen_attn_decode_combine_dev_kernel(
     const QwenAttnDecodeSplitConfig &cfg) noexcept;
 [[nodiscard]] Result<QwenLaunch1D> plan_qwen_attn_decode_combine_dispatch(
+    const QwenAttnDecodeSplitConfig &cfg);
+
+// UNIFIED short+long decode attention (plan.md P2-1): the split-KV partial kernel
+// and the legacy per-q_head kernel folded into ONE static grid, so a session that
+// wants GQA dedup above `threshold` pays TWO launches per layer instead of three.
+// Same arguments and same partial workspace as the split kernel, PLUS the sigmoid
+// gate and the attention output (which the combine kernel writes on the long arm).
+//  * kv_len >= threshold: EXACTLY the split-KV behavior (writes partial_acc /
+//    partial_ml over its (kv_head, split) range; the combine kernel reduces them).
+//  * kv_len <  threshold: every (kv_head, split == 0) block runs the legacy
+//    realization -- 4 warps per kv_head = all q heads, the same tiled, GQA-deduped
+//    online-softmax sweep over [0, n_keys) -- normalizes with the running
+//    denominator and applies the sigmoid gate, writing `out` directly. Every other
+//    block exits immediately, and the combine kernel is a no-op (its own
+//    `n_keys >= threshold` guard), so the partials are never read.
+// The `split` test is block-uniform and `n_keys` is the same clamped value both
+// realizations use, so the shared-memory staging barriers stay in lockstep.
+using QwenAttnDecodeUnifiedKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*q [q_heads,hd]*/,
+    compute::Buffer<float> /*k_cache*/, compute::Buffer<float> /*v_cache*/,
+    compute::Buffer<float> /*k_scale (fp8: per (head,64-block); dummy otherwise)*/,
+    compute::Buffer<float> /*v_scale (fp8: per (head,64-block); dummy otherwise)*/,
+    compute::Buffer<float> /*partial_acc*/, compute::Buffer<float> /*partial_ml*/,
+    compute::Buffer<float> /*gate [q_heads,hd]*/, compute::Buffer<float> /*out [q_heads,hd]*/,
+    uint32_t /*kv_len*/, float /*scale*/, uint32_t /*capacity*/)>;
+[[nodiscard]] QwenAttnDecodeUnifiedKernel make_qwen_attn_decode_unified_kernel(
+    const QwenAttnDecodeSplitConfig &cfg,
+    QwenKvStorage kv = QwenKvStorage{}) noexcept;
+using QwenAttnDecodeUnifiedDevKernel = compute::Kernel1D<void(
+    compute::Buffer<float> /*q [q_heads,hd]*/,
+    compute::Buffer<float> /*k_cache*/, compute::Buffer<float> /*v_cache*/,
+    compute::Buffer<float> /*k_scale*/, compute::Buffer<float> /*v_scale*/,
+    compute::Buffer<float> /*partial_acc*/, compute::Buffer<float> /*partial_ml*/,
+    compute::Buffer<float> /*gate [q_heads,hd]*/, compute::Buffer<float> /*out [q_heads,hd]*/,
+    compute::Buffer<uint32_t> /*state [4]*/,
+    float /*scale*/, uint32_t /*capacity*/)>;
+[[nodiscard]] QwenAttnDecodeUnifiedDevKernel make_qwen_attn_decode_unified_dev_kernel(
+    const QwenAttnDecodeSplitConfig &cfg,
+    QwenKvStorage kv = QwenKvStorage{}) noexcept;
+// Same static grid as the split kernel (kv_heads * max_splits blocks of 128 threads).
+[[nodiscard]] Result<QwenLaunch1D> plan_qwen_attn_decode_unified_dispatch(
     const QwenAttnDecodeSplitConfig &cfg);
 
 // ---------------------------------------------------------------------------

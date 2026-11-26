@@ -62,15 +62,22 @@ namespace luisa::qwen::dsl {
 // kernel therefore splits the head dimension across a WARP PAIR (each warp owns
 // 128 channels, i.e. 64 accumulator registers per lane) and exchanges the two
 // halves of the QK^T partial through one shared [q_tile x kv_tile] FP32 buffer per
-// q head. Both warps of the pair then run the identical FP32 softmax and build the
-// identical BF16 P fragments, so the result is deterministic.
+// (q head, half). Both warps of the pair then run the identical FP32 softmax and
+// build the identical BF16 P fragments, so the result is deterministic.
 //
 //  * q_tile: 16 query tokens per block (one m16 fragment). Fixed: two m16 fragments
 //    would double the accumulator to 128 registers per lane.
-//  * kv_tile: 32 keys per iteration. Fixed by the 48 KiB per-block STATIC shared
-//    memory limit of the native-shader launch path (it requests no dynamic shared
-//    memory): 2 x 32 x 264 x 2 B of BF16 K/V tiles + 4 x 16 x 33 x 4 B of score
-//    exchange = 42.25 KiB. kv_tile = 64 would need 66 KiB for the K/V tiles alone.
+//  * kv_tile: keys per iteration, 32 or 64. The tile lives in DYNAMIC shared memory
+//    now (plan.md P1-1), so the parameter is no longer pinned to the 48 KiB static
+//    ceiling; the ceiling is `qwen_native_attn_smem_limit` (99 KiB, the sm_89
+//    per-block opt-in limit) and the device's own opt-in has the final word at
+//    `load()`.
+//  * stages: number of K/V pipeline slots. `2` double buffers K and V, so the
+//    staging of tile i+1 lands in the slot tile i-1 was read from and the pipeline
+//    runs on TWO barriers per tile instead of four. `1` keeps a single slot (three
+//    barriers) and is the small-shared-memory / experiment setting. MEASURED on the
+//    reference box (docs/examples/example_qwen.md): 32/2 is the fastest of the
+//    measured combinations at every prompt length.
 //  * The 4 q heads of one kv head are packed into one block (2 warps each), so one
 //    K/V staging serves 4 x 16 query rows - the GQA dedup the DSL tiled kernel gets
 //    from its 4 warps.
@@ -79,7 +86,9 @@ struct QwenNativeAttnConfig {
     uint32_t q_heads{16};
     uint32_t kv_heads{4};
     uint32_t q_tile{16};
-    uint32_t kv_tile{32};
+    uint32_t kv_tile{64};
+    // K/V pipeline slots (see the tiling comment above): 2 double buffers K and V.
+    uint32_t stages{1};
     // q heads per kv head (the GQA pack of one block) and the warp count: one
       // warp pair per q head because of the head-dim split above.
     [[nodiscard]] constexpr uint32_t gqa() const noexcept {
@@ -87,11 +96,25 @@ struct QwenNativeAttnConfig {
     }
     [[nodiscard]] constexpr uint32_t warps() const noexcept { return gqa() * 2u; }
     [[nodiscard]] constexpr uint32_t block() const noexcept { return warps() * 32u; }
+    // Geometry identity: the tuning table compiles ONE specialization per distinct
+    // configuration, so two buckets that share a geometry cost one JIT.
+    [[nodiscard]] constexpr bool operator==(const QwenNativeAttnConfig &rhs) const noexcept {
+        return head_dim == rhs.head_dim && q_heads == rhs.q_heads && kv_heads == rhs.kv_heads &&
+               q_tile == rhs.q_tile && kv_tile == rhs.kv_tile && stages == rhs.stages;
+    }
 };
 
-// Shared-memory bytes one block of this configuration declares STATICALLY. The
-// native launch path passes 0 dynamic bytes, so this must stay <= 48 KiB (the
-// sm_80+ per-block static limit) and the host gate below enforces it.
+// Per-block shared-memory ceiling this realization accepts. The dynamic
+// (`CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`) opt-in limit is 99 KiB on
+// sm_89 and 227 KiB on sm_90, so 99 KiB is the strictest ceiling that still admits
+// every sm_80+ device; `load()` additionally enforces the device's own opt-in,
+// which is the fail-closed direction.
+inline constexpr uint32_t qwen_native_attn_smem_limit = 99u * 1024u;
+
+// Shared-memory bytes one block of this configuration requests DYNAMICALLY
+// (`NativeShaderCompileInfo::dynamic_shared_memory_bytes`, i.e. the launch-time
+// `sharedMemBytes` of every dispatch): `stages` BF16 K/V slots plus the per-half
+// FP32 score exchange of the block's q heads.
 [[nodiscard]] uint32_t qwen_native_attn_shared_bytes(const QwenNativeAttnConfig &cfg) noexcept;
 
 // Query rows below which the DSL tiled kernel keeps prefill attention. MEASURED with
@@ -111,8 +134,40 @@ inline constexpr uint32_t qwen_native_attn_min_rows = 32u;
 
 [[nodiscard]] Status validate_qwen_native_attn_config(const QwenNativeAttnConfig &cfg) noexcept;
 
+// ---------------------------------------------------------------------------
+// KV-LENGTH BUCKET TUNING TABLE (plan P2-4)
+// ---------------------------------------------------------------------------
+// The measured KV-length table, mirroring qwen_vk_attn_tuning_table(): one geometry
+// per kv_len bucket, `create()` compiles one specialization per DISTINCT geometry and
+// build_dispatch() takes the bucket of its kv_len. `max_kv_len` is the inclusive upper
+// bound (the last row ignores it).
+inline constexpr uint32_t qwen_native_attn_bucket_count = 2u;
+struct QwenNativeAttnTuningEntry {
+    const char *name;
+    uint32_t max_kv_len;
+    QwenNativeAttnConfig cfg;
+};
+
+[[nodiscard]] luisa::span<const QwenNativeAttnTuningEntry> qwen_native_attn_tuning_table() noexcept;
+// The bucket a kv_len falls into, unless a bucket is pinned (see the override below).
+[[nodiscard]] uint32_t qwen_native_attn_bucket_for(uint64_t kv_len) noexcept;
+[[nodiscard]] const char *qwen_native_attn_bucket_name(uint32_t bucket) noexcept;
+
+// `LUISA_QWEN_CUDA_ATTN_BUCKET=0|1|short|long` pins the bucket for an A/B run ("" or
+// unset = the kv_len rule). Out-of-range values are ignored, so a typo can never
+// disable the path; the unset answer is `qwen_native_attn_bucket_count`.
+inline constexpr char qwen_native_attn_bucket_env[] = "LUISA_QWEN_CUDA_ATTN_BUCKET";
+// Existing single-configuration A/B override (`LUISA_QWEN_CUDA_ATTN_TILE=64x1`): when it
+// names a legal configuration the bucket table is bypassed and exactly that kernel is
+// compiled.
+inline constexpr char qwen_native_attn_tile_env[] = "LUISA_QWEN_CUDA_ATTN_TILE";
+[[nodiscard]] uint32_t qwen_native_attn_bucket_override() noexcept;
+
+// Number of DISTINCT geometries the table needs (the JIT budget).
+[[nodiscard]] uint32_t qwen_native_attn_distinct_geometries() noexcept;
+
 // Fail-closed input gate: the model geometry (head_dim/q_heads/kv_heads), the
-// static shared-memory ceiling, the 32-bit scalar ABI and the same causal/capacity
+// dynamic shared-memory ceiling, the 32-bit scalar ABI and the same causal/capacity
 // contract the DSL kernels accept (`validate_qwen_attn_prefill_inputs`).
 [[nodiscard]] Status validate_qwen_native_attn_inputs(uint64_t tokens, uint64_t pos0, uint64_t kv_len,
                                                       uint64_t capacity,
@@ -147,11 +202,28 @@ struct QwenNativeAttnPlan {
 // Non-copyable, non-movable: it is held by value by the engine.
 class QwenNativeAttn {
 private:
+    // One specialization per DISTINCT geometry of the tuning table (`_geometry_count`).
+    struct Geometry {
+        QwenNativeAttnConfig cfg{};
+        compute::NativeShader shader;
+        uint32_t dynamic_smem_bytes{0u};
+    };
     compute::NativeShaderExt *_ext{nullptr};
-    compute::NativeShader _shader;
+    Geometry _geometries[qwen_native_attn_bucket_count + 1u]{};
+    uint32_t _geometry_count{0u};
+    // Bucket -> geometry index of the table.
+    uint32_t _bucket_geometry[qwen_native_attn_bucket_count]{};
+    // TRUE when the object compiled the bucket table; FALSE when it compiled exactly
+    // the one configuration it was asked for (a custom config in a test, or a
+    // LUISA_QWEN_CUDA_ATTN_TILE override).
+    bool _bucket_mode{false};
+    // The session configuration: bucket 1's geometry in bucket mode (the default
+    // 16x64 single-slot kernel `config()` has always reported), the requested one
+    // otherwise.
     QwenNativeAttnConfig _cfg{};
     compute::NativeShaderResourceBinding _bindings[5]{};
     uint32_t _binding_count{0u};
+    uint32_t _dynamic_smem_bytes{0u};
     double _jit_ms{0.0};
     luisa::string _entry_point;
 
@@ -161,24 +233,51 @@ public:
     QwenNativeAttn(const QwenNativeAttn &) = delete;
     QwenNativeAttn &operator=(const QwenNativeAttn &) = delete;
 
-    // Compile the single kernel variant. Fails closed: on any failure the object
-    // stays invalid (`valid() == false`) and `detail` carries the NVRTC/reflection
-    // message. `jit_ms` records the measured COLD compile cost, which is what a
-    // caller reports honestly as start-up latency (native shaders bypass
-    // ShaderSerializer, so there is no on-disk cache).
+    // Compile one specialization per DISTINCT tuning-table geometry. BUCKET MODE (plan
+    // P2-4) is active when `cfg` is the default QwenNativeAttnConfig{} and
+    // LUISA_QWEN_CUDA_ATTN_TILE pins no other configuration; anything else (a test with
+    // kv_tile 32 / stages 2, a pinned override) compiles exactly that one kernel.
+    // Fails closed: on any failure the object stays invalid (`valid() == false`) and
+    // `detail` carries the NVRTC/reflection message. `jit_ms` records the measured COLD
+    // compile cost of all specializations, which is what a caller reports honestly as
+    // start-up latency (native shaders bypass ShaderSerializer, so there is no on-disk
+    // cache).
     [[nodiscard]] Status create(compute::Device &device, const QwenNativeAttnConfig &cfg) noexcept;
     void reset() noexcept;
 
     [[nodiscard]] bool valid() const noexcept { return _binding_count != 0u; }
     [[nodiscard]] const QwenNativeAttnConfig &config() const noexcept { return _cfg; }
+    // TRUE when the object dispatches the KV-length table instead of one kernel.
+    [[nodiscard]] bool bucket_mode() const noexcept { return _bucket_mode; }
+    // Number of compiled specializations (the JIT budget actually paid).
+    [[nodiscard]] uint32_t geometry_count() const noexcept { return _geometry_count; }
+    // Geometry of `bucket` in bucket mode; `config()` otherwise (and for an
+    // out-of-range bucket).
+    [[nodiscard]] const QwenNativeAttnConfig &bucket_config(uint32_t bucket) const noexcept {
+        return _bucket_mode && bucket < qwen_native_attn_bucket_count ?
+                   _geometries[_bucket_geometry[bucket]].cfg :
+                   _cfg;
+    }
+    // Dynamic shared-memory bytes of `bucket`'s specialization (bucket 1's in single
+    // mode, i.e. the one `dynamic_shared_bytes()` reports).
+    [[nodiscard]] uint32_t bucket_dynamic_shared_bytes(uint32_t bucket) const noexcept {
+        return _bucket_mode && bucket < qwen_native_attn_bucket_count ?
+                   _geometries[_bucket_geometry[bucket]].dynamic_smem_bytes :
+                   _dynamic_smem_bytes;
+    }
     [[nodiscard]] double jit_ms() const noexcept { return _jit_ms; }
     [[nodiscard]] uint32_t shared_bytes() const noexcept { return qwen_native_attn_shared_bytes(_cfg); }
+    // Dynamic shared-memory bytes the SESSION shader (bucket 1 in bucket mode) was
+    // opted into at load().
+    [[nodiscard]] uint32_t dynamic_shared_bytes() const noexcept { return _dynamic_smem_bytes; }
     [[nodiscard]] luisa::span<const compute::NativeShaderResourceBinding> bindings() const noexcept {
         return luisa::span<const compute::NativeShaderResourceBinding>{_bindings, _binding_count};
     }
 
     // Build one dispatch command. The views must cover the whole call: q/gate/out
-    // [tokens, q_heads, head_dim], k_cache/v_cache [capacity, kv_heads, head_dim].
+    // [tokens, q_heads, head_dim], k_cache/v_cache [capacity, kv_heads, head_dim]. In
+    // bucket mode `kv_len` selects the compiled specialization
+    // (qwen_native_attn_bucket_for); otherwise the single compiled kernel is used.
     // Returns nullptr and fills `error` on a geometry the tiling cannot index -
     // callers validate with validate_qwen_native_attn_inputs() before dispatching, so
     // this is a defensive check, not a fallback path.

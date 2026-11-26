@@ -266,8 +266,12 @@ local qwen_device_tests = {
  -- reports the exact stage where the store/layout or matmul contract stops.
  "test_qwen_coopvec_spike",
     "test_qwen_ops_dsl",
+    -- plan P1-4: the device sampler chain on its own, so the 10^6-draw statistics
+    -- can be iterated without re-running the whole operator suite.
+    "test_qwen_sampler",
     "test_qwen_native_gemm",
  "test_qwen_native_attention",
+ "test_qwen_native_gdn",
     "test_qwen_ops_tile",
     "test_qwen_mtp",
 }

@@ -37,7 +37,11 @@
 //   read_tensor_q8_0_f32 for host references.
 //
 // Streaming: tensors are read from the GGUF one at a time in bounded host
-// chunks (default 4 MiB); the multi-GB file is never held in host RAM.
+// chunks (default 16 MiB); the multi-GB file is never held in host RAM. When the
+// reader is MEMORY-MAPPED the payload bytes are consumed straight out of the
+// read-only mapping (P3-3): no staging copy for F32/BF16 payloads that already
+// have the device layout, no per-chunk re-read for Q8_0/FP8 packing, and the
+// report counts those tensors in `zero_copy_tensors`.
 // Uploads are enqueued on the caller's Stream; call synchronize() (or use
 // the returned report after a stream synchronize) before consuming weights.
 //
@@ -141,8 +145,11 @@ struct QwenDeviceTensor {
     // rejection of Q8_0 checkpoints.
     bool q8_0{false};
       // Host staging chunk size in bytes (bounded streaming). Clamped to
-      // [64 KiB, 64 MiB]; rounded down to a multiple of 16.
-      uint64_t chunk_bytes{4ull * 1024ull * 1024ull};
+      // [64 KiB, 64 MiB]; rounded down to a multiple of 16. 16 MiB keeps the
+      // per-tensor submit count low while still bounding host staging to one
+      // chunk (a mapped reader passes payload spans through, so the chunk only
+      // sizes the packers' output buffers).
+      uint64_t chunk_bytes{16ull * 1024ull * 1024ull};
       // OFFLINE merged input projections (opt_plan/03 section 3 + D5). When
       // nonnull the upload consumes this pack: every (role, layer) that a merged
       // segment covers is SKIPPED (never uploaded a second time) and the merged
@@ -186,6 +193,16 @@ struct QwenWeightUploadReport {
       uint64_t projection_pack_bytes{0};
       // Format the pack was recorded in (empty when no pack was consumed).
       luisa::string projection_pack_format;
+      // ---- P3-3 read-only mapping / zero-copy upload -------------------------
+      // True when the reader served this upload from its read-only memory map
+      // (GgufReader::is_mapped()) instead of std::FILE*.
+      bool mmap_used{false};
+      // Number of tensors whose GGUF payload bytes were consumed DIRECTLY from
+      // that mapping, with no staging copy of the payload: F32 dense (uploaded
+      // slice by slice from the map), BF16 pairs (the map already is the device
+      // ABI word stream on a little-endian host), Q8_0 (the packer reads the map)
+      // and FP8 (decoded from the map). Always 0 for a std::FILE* reader.
+      uint64_t zero_copy_tensors{0};
     // Non-fatal diagnostics, e.g. "fp8_quantized" for every matrix converted
     // from BF16/F32 to E4M3 at load time (the conversion is never silent).
     luisa::vector<Diagnostic> diagnostics;
@@ -266,6 +283,18 @@ public:
 [[nodiscard]] Status pack_bf16_tensor(luisa::span<const std::byte> bytes,
                                       uint64_t element_count,
                                       luisa::span<uint32_t> packed_out) noexcept;
+
+// P3-3 host packer, exposed for tests/tools: the same Q8_0 ABI packing as
+// pack_q8_0_blocks (common.h) but, for `blocks >= 8192`, the block range is split
+// into DISJOINT slices packed by up to four host threads. Every block is packed
+// independently into its own words/scales, so the output is BIT-IDENTICAL to the
+// single-threaded pack whatever the thread count (deterministic; worker failures
+// are reported through the returned Status, never an exception).
+// `raw.size()` must be blocks*34, `words.size()` blocks*8, `scales.size()` blocks.
+[[nodiscard]] Status pack_q8_0_blocks_parallel(luisa::span<const std::byte> raw,
+                                               uint64_t blocks,
+                                               luisa::span<uint32_t> words,
+                                               luisa::span<float> scales) noexcept;
 
 // Quantize one matrix row of K FP32 values to E4M3 with per-group-of-64
 // scales. codes_out.size() == K, scales_out.size() == ceil(K/64).

@@ -7,6 +7,11 @@
 // duplicate names, alignment, payload ranges vs. the real file size. Data
 // bytes are read ON DEMAND, one tensor (or one chunk of a tensor) at a time;
 // opening a multi-GB GGUF never copies the whole file into host memory.
+// The file itself is opened READ-ONLY, by default through an OS memory mapping
+// (P3-3): header/metadata/payload reads are plain bounds-checked memcpys out of
+// the mapping (no file-position state, so they are thread-safe), and the weight
+// uploader can hand payload spans straight to the device without a staging copy.
+// `open(path, false)` keeps the std::FILE* path as the A/B arm.
 //
 // Tensor dtypes: F32 (0) and BF16 (30) payloads can be read raw or decoded to
 // FP32. Q8_0 (8) is explicitly DETECTED and its block geometry validated, and
@@ -126,8 +131,19 @@ struct GgufReaderDeleter {
 
 class GgufReader {
 public:
+    // Open + validate a GGUF v3 file. `use_mmap` maps the file READ-ONLY and reads
+    // every header/metadata/payload byte out of the mapping (zero file-position
+    // state, so payload reads are thread-safe and need no fread syscall); the
+    // default keeps every existing one-argument caller on the mapped path. A
+    // mapping that cannot be established falls back cleanly to std::FILE*, and
+    // `is_mapped()` reports which one this reader uses.
+    //
+    // NOTE (Windows): a mapped view makes the OS refuse to TRUNCATE that file
+    // (ERROR_USER_MAPPED_FILE), so nothing may rewrite/shorten the checkpoint while
+    // a reader is alive on it -- close the reader first, or open with
+    // `use_mmap = false` (the stdio path puts no such constraint on the file).
     [[nodiscard]] static Result<luisa::unique_ptr<GgufReader, GgufReaderDeleter>>
-    open(const luisa::filesystem::path &path);
+    open(const luisa::filesystem::path &path, bool use_mmap = true);
     ~GgufReader() noexcept;
     GgufReader(const GgufReader &) = delete;
     GgufReader &operator=(const GgufReader &) = delete;
@@ -136,6 +152,17 @@ public:
     [[nodiscard]] uint64_t file_size() const noexcept { return _file_size; }
     [[nodiscard]] uint64_t alignment() const noexcept { return _alignment; }
     [[nodiscard]] uint64_t data_start() const noexcept { return _data_start; }
+
+    // ---- read-only memory mapping (P3-3) ------------------------------------
+    // True when this reader reads through an OS mapping instead of a std::FILE*.
+    [[nodiscard]] bool is_mapped() const noexcept { return _mapped != nullptr; }
+    // Bounded view of [offset, offset + size) inside the mapping. Returns an
+    // EMPTY span when this reader is not mapped, when offset + size overflows, or
+    // when the range leaves the file (fail closed: a caller must never be able to
+    // read outside the checkpoint).
+    [[nodiscard]] luisa::span<const std::byte> mapped_bytes(uint64_t offset, uint64_t size) const noexcept;
+    // The exact stored payload bytes of one tensor (empty span when not mapped).
+    [[nodiscard]] luisa::span<const std::byte> mapped_tensor_bytes(const GgufTensorInfo &tensor) const noexcept;
 
     // ---- metadata -------------------------------------------------------
     [[nodiscard]] const GgufMetaValue *metadata(luisa::string_view key) const noexcept;
@@ -178,6 +205,17 @@ private:
     [[nodiscard]] Status read_exact(uint64_t offset, luisa::span<std::byte> out);
 
     std::FILE *_file{nullptr};
+    // Read-only mapping base of the whole file (nullptr when this reader uses
+    // _file instead). The OS handles stay private so this header never includes
+    // <windows.h>; gguf.cpp owns their creation and destruction.
+    const std::byte *_mapped{nullptr};
+#ifdef _WIN32
+    void *_win_file{nullptr};   // HANDLE of the open file
+    void *_win_mapping{nullptr};// HANDLE of the file mapping object
+#else
+    int _posix_fd{-1};
+    size_t _posix_map_size{0};
+#endif
     uint64_t _file_size{0};
     uint32_t _version{0};
     uint64_t _alignment{kGgufDefaultAlignment};

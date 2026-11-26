@@ -4,10 +4,14 @@
 // allocates, compiles once, and records annotated QwenCommandBatch commands.
 #include "qwen/dsl_engine.h"
 #include "qwen/native_gemm.h"
+#include "qwen/vk_coopmat_gemm.h"
+#include "qwen/vk_coopmat_attn.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include <luisa/backends/ext/cuda/cuda_pdl_ext.h>
 #include <luisa/backends/ext/pinned_memory_ext.hpp>
@@ -30,6 +34,17 @@ namespace {
 }
 [[nodiscard]] Status invalid(luisa::string msg, luisa::string detail = {}) {
     return err(StatusCode::invalid_argument, std::move(msg), std::move(detail));
+}
+  // TRUE for a truthy environment flag ("1", "on", "true", "yes"; anything else, an
+  // empty value or an unset variable is false). Used by the EXPERIMENTAL A/B knobs of
+  // this file (LUISA_QWEN_VK_SWIGLU), exactly like native_gdn.cpp reads its tiling
+  // knobs: a typo must never change a path, so only an explicit truthy value counts.
+[[nodiscard]] bool env_flag(const char *name) noexcept {
+  const char *value = std::getenv(name);
+  if (value == nullptr) { return false; }
+  const luisa::string_view text{value};
+  return text == luisa::string_view{"1"} || text == luisa::string_view{"on"} ||
+         text == luisa::string_view{"true"} || text == luisa::string_view{"yes"};
 }
 
 // Checked uint64 -> uint32.
@@ -188,10 +203,21 @@ namespace {
 // ---------------------------------------------------------------------------
 QwenDslEngine::~QwenDslEngine() noexcept {
     if (_stream) { _stream.synchronize(); }
+    // Phase 3C: a recorded Vulkan replay graph owns its native command buffer, its
+    // descriptor pools, its retained pipelines and explicit references to the
+    // interned layouts. It therefore has to die AFTER its last submission completed
+    // (the synchronize above) and BEFORE the buffers/shaders it names are released.
+    destroy_vk_replay_graph(_stream ? &_stream : nullptr);
     // Native-shader instances must be destroyed before the Device and after their
     // dispatches completed, which the synchronization above guarantees.
-      _native_gemm.reset();
-      _native_attn.reset();
+_native_gemm.reset();
+        _native_attn.reset();
+        // Same contract for the native GDN recurrence (plan P1-2).
+        _native_gdn.reset();
+ // VK matrix-core prefill objects own NativeShaderExt instances too: the same
+ // destroy-after-synchronize, before-the-device contract.
+ _vk_coopmat_gemm.reset();
+    _vk_coopmat_attn.reset();
       // Same contract for the native Tile shaders: they borrow the Device and must be
       // destroyed after their dispatches completed (synchronized above) and before it.
       _cuda_tile_gemm.reset();
@@ -260,11 +286,45 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     e._prefill_chunk = e._prefill_chunk_adaptive ? options.prefill_chunk_max : options.prefill_chunk;
     e._benchmark = options.benchmark;
     e._gdn_wy_ut = options.dsl_gdn_wy_ut;
+    // Hybrid prefix / KV cache reuse (plan P3-1). OFF by default, and when it is
+    // off every mirror update below is skipped by the same flag, so a single-shot
+    // session carries no extra work, no extra traffic and no extra page.
+    e._prefix_cache_reuse = options.prefix_cache_reuse;
+    e._prefix_checkpoint_stride = options.prefix_checkpoint_stride;
+    e._prefix_cache_max_checkpoints = options.prefix_cache_max_checkpoints;
+    if (e._prefix_cache_reuse && e._calibration_only) {
+        return Result<luisa::unique_ptr<QwenEngine, Deleter>>::failure(
+            err(StatusCode::invalid_argument,
+                "prefix_cache_reuse is not available in calibration-only mode "
+                "(the reference decode route records no reusable hybrid state)"));
+    }
           // Calibration-only mode needs the reference M=1 route: the fused FFN/GDN
         // decode kernels compute the ffn_down input in-kernel, where no accumulator
         // can see it (see QwenEngineOptions::calibration_only).
-        e._calibration_only = options.calibration_only;
-        e._decode_specialized = options.dsl_decode_specialized && !options.calibration_only;
+e._calibration_only = options.calibration_only;
+    e._decode_specialized = options.dsl_decode_specialized && !options.calibration_only;
+    // ADJACENT-NODE FUSION CATALOGUE (plan.md P2-1). The option is only the REQUEST:
+    // every fusion is compiled independently below (and reports itself in
+    // QwenEngineInfo), so a refusal of one never disables another. Nothing here
+    // changes a numerics contract -- each fused kernel computes the same per-output
+    // FP32 accumulation in the same order as the launches it replaces.
+    e._decode_fusion = options.dsl_decode_fusion;
+    // FUSED FFN gate+up prefill GEMM (plan.md P1-3): a request only. The dispatch in
+    // ffn_block() additionally needs the per-backend fused kernel to be COMPILED
+    // (below, together with the GEMM it rides on) and the chunk to clear the measured
+    // row/column envelope, so this flag alone never changes a recorded graph.
+    e._fused_ffn_prefill = options.fused_ffn_prefill;
+    // Vulkan arm: the fused cooperative-matrix kernel is a MEASURED loss at the model's
+    // prefill shapes (dsl::qwen_vk_coopmat_swiglu_is_default documents the table),
+    // because its 38,912 B of shared memory halves the occupancy of a kernel family
+    // that is occupancy-bound. It therefore engages only when the caller EXPLICITLY
+    // forces it (options.fused_ffn_prefill_force from `--fused-ffn-prefill 1`, or the
+    // LUISA_QWEN_VK_SWIGLU=1 A/B knob) - and then exactly as requested, with the
+    // dispatch counter proving it ran.
+    e._fused_ffn_prefill_vk = options.fused_ffn_prefill &&
+                              (d::qwen_vk_coopmat_swiglu_is_default ||
+                               options.fused_ffn_prefill_force ||
+                               env_flag(d::qwen_vk_coopmat_swiglu_env));
       e._w4_prefill_in_kernel = options.dsl_w4_prefill_in_kernel;
       e._w4_lm_head_fp8 = options.dsl_w4_lm_head_8bit;
       (void)options.dsl_dual_prefill;// resolved from the uploaded copies in resolve_weights
@@ -296,13 +356,19 @@ QwenDslEngine::~QwenDslEngine() noexcept {
       // specializations: the option only REQUESTS it; the model geometry and a
       // successful compile decide, and compile_all() clears it otherwise.
       e._gdn_decode_fused = options.dsl_gdn_decode_fused && e._decode_specialized;
-      // FUSED one-CTA recurrence + gated output RMSNorm (opt_plan/03 section 5).
-      // Same rule: a REQUEST here, resolved against the geometry in compile_all().
-      // dsl_decode_specialized is part of the request itself: MTP verify/replay,
-      // calibration-only and the plain reference decode keep the exact recurrence +
-      // separate norm pair they share today, so they never see this kernel at all.
-      e._gdn_recurrent_norm = options.dsl_gdn_recurrent_norm && e._decode_specialized;
-      if (options.dsl_gdn_recurrent_norm && !e._decode_specialized) {
+      // FUSED one-CTA recurrence + gated output RMSNorm (opt_plan/03 section 5 +
+      // plan.md P2-1). On Vulkan the replay graph pays a compute barrier per dispatch,
+      // so the one-CTA fusion beats the 4-CTA pair (-24 dispatches/tok, -5.2..-5.5%
+      // decode); when dsl_decode_fusion is active and the caller did not explicitly
+      // pin --gdn-fused-recurrent, Vulkan auto-enables it while CUDA/DX12 keep the
+      // 4-CTA pair. dsl_decode_specialized remains required (MTP/calibration/reference
+      // keep one reduction order).
+      const bool vk_auto_gdn_recurrent =
+          e._decode_fusion && !options.dsl_gdn_recurrent_norm_explicit &&
+          luisa::string_view{device.backend_name()} == "vk";
+      const bool want_gdn_recurrent = options.dsl_gdn_recurrent_norm || vk_auto_gdn_recurrent;
+      e._gdn_recurrent_norm = want_gdn_recurrent && e._decode_specialized;
+      if (want_gdn_recurrent && !e._decode_specialized) {
           e._gdn_recurrent_norm_reason =
               "dsl_decode_specialized is false (MTP/reference reduction order)";
       }
@@ -386,6 +452,18 @@ QwenDslEngine::~QwenDslEngine() noexcept {
                           "device-greedy decode keeps ordinary command lists");
         }
     }
+    // Static Vulkan replay graph (phase 3C). Exactly the same body, the same option
+    // and the same refusals as the CUDA branch above; only the recording mechanism
+    // differs (`VulkanReplayExt` records one argument-invariant command buffer and
+    // resubmits it, instead of capturing a CUDA graph). Mutually exclusive with the
+    // CUDA extension by construction: one is CUDA-only and one is VK-only.
+    if (options.dsl_cuda_graph && !e._benchmark && device.backend_name() == luisa::string_view{"vk"}) {
+        e._vk_replay_ext = device.extension<compute::VulkanReplayExt>();
+        if (e._vk_replay_ext == nullptr) {
+            LUISA_WARNING("qwen dsl: VulkanReplayExt is unavailable on this VK device; "
+                          "device-greedy decode keeps ordinary command lists");
+        }
+    }
     if (auto s = e.alloc_state(device); !s.ok()) {
         return Result<luisa::unique_ptr<QwenEngine, QwenDslEngine::Deleter>>::failure(std::move(s));
     }
@@ -406,6 +484,17 @@ QwenDslEngine::~QwenDslEngine() noexcept {
                     luisa::string{std::to_string(e._warp_size)}));
     }
     // Reset state so the engine starts in a clean session.
+    // Device sampler prewarm (plan P1-4): the sampler kernels are compiled LAZILY on
+    // the first sampled call, so a greedy-only session never pays for them. A caller
+    // that knows it will sample asks for them HERE instead, which moves the one-time
+    // compile out of the first token's latency. A failure is NOT fatal: the sampler
+    // then compiles (or fails) on the request path, exactly as without the request.
+    if (options.dsl_device_sampler) {
+        d::QwenDeviceSampleParams sampler_params;
+        QwenSampleOptions sampler_options;
+        sampler_options.temperature = sampler_params.temperature;
+        (void)e.ensure_device_sampler(stream, sampler_options);
+    }
     if (auto s = e.reset(stream); !s.ok()) {
         return Result<luisa::unique_ptr<QwenEngine, QwenDslEngine::Deleter>>::failure(std::move(s));
     }
@@ -654,12 +743,37 @@ QwenDslEngine::~QwenDslEngine() noexcept {
             e._shader_count += 4u;
             e._attn_split = true;
             e._attn_split_cfg = split_cfg;
+            // UNIFIED short+long decode attention (plan.md P2-1): the same static grid
+            // serves BOTH arms, so a decode step records 2 attention launches (unified +
+            // combine) instead of 3 (legacy + split + combine). Compiled here, on the
+            // exact config the pair above was compiled with, so the threshold of all
+            // three kernels is the same compile-time constant. A compile failure is a
+            // refusal of THIS fusion only: the split pair above stays in charge.
+            e._attn_decode_unified = false;
+            if (e._decode_fusion) {
+                e._attn_decode_unified_sh = device.compile(
+                    d::make_qwen_attn_decode_unified_kernel(split_cfg, e._kv_storage), split_option);
+                e._attn_decode_unified_dev_sh = device.compile(
+                    d::make_qwen_attn_decode_unified_dev_kernel(split_cfg, e._kv_storage), split_option);
+                if (!e._attn_decode_unified_sh || !e._attn_decode_unified_sh.compile_ok() ||
+                    !e._attn_decode_unified_dev_sh || !e._attn_decode_unified_dev_sh.compile_ok()) {
+                    LUISA_WARNING("qwen dsl: unified short+long decode attention did not compile; "
+                                  "keeping the legacy + split + combine launches");
+                } else {
+                    e._shader_count += 2u;
+                    e._attn_decode_unified = true;
+                }
+            }
             LUISA_INFO("qwen dsl: split-KV decode attention enabled (threshold {}, k_tile {}, "
                        "max_splits {}, shared {} B, partials {} KiB, sm source '{}')",
                        split_cfg.threshold, split_cfg.k_tile, split_cfg.max_splits,
                        d::qwen_attn_decode_split_shared_bytes(split_cfg),
                        d::qwen_attn_decode_split_partial_bytes(split_cfg) / 1024u,
                        e._caps.sm_count_source);
+            if (e._attn_decode_unified) {
+                LUISA_INFO("qwen dsl: unified short+long decode attention ENABLED (one static "
+                           "grid, 2 launches per layer instead of 3)");
+            }
         }
     }
     // Weight-reusing prefill GEMM (opt_plan/02 section 3). Compiled here for the
@@ -754,6 +868,88 @@ QwenDslEngine::~QwenDslEngine() noexcept {
 
         }
     }
+    // MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2). Compiled ONLY when
+    // the mt prefill GEMM family is compiled too (it is the A/B reference and the
+    // fallback), for the SAME format set: the decode format, or the 8-bit prefill
+    // copy in a dual-copy session - exactly like _gemm_mt / _gemm_mt_pf. One kernel
+    // per row bucket (2/4/8) and per epilogue. The whole family is a pure dispatch
+    // decision in project(): rows 2..8 take it, rows == 1 keep the decode GEMV and
+    // rows >= 16 keep the native / cooperative-matrix / mt GEMM.
+    e._multirow_gemv = false;
+    e._multirow_gemv_pf = false;
+    if (options.dsl_multirow_gemv && (e._prefill_gemm_mt || e._prefill_gemm_mt_pf)) {
+        const bool mr_pf = e._prefill_gemm_mt_pf;// dual-copy session: the 8-bit copy
+        const auto mr_fmt = mr_pf ? e._prefill_format : e._format;
+        const auto mr_group = mr_pf ? e._prefill_group : e._decode_group;
+        // Fail closed once, at create time: every projection weight the family could
+        // see must satisfy its packed-word / scale-group contract at the WIDEST
+        // bucket, otherwise the whole family stays off (never a per-shape fallback in
+        // the middle of a verify step) and rows 2..8 keep the mt GEMM.
+        Status mr_shape = Status::success();
+        const auto check_mr_shape = [&](const QwenDeviceTensor *t) {
+            if (t == nullptr || !mr_shape.ok()) { return; }
+            auto planned = d::plan_qwen35_gemv_multirow_dispatch(
+                d::qwen_multirow_gemv_min_rows, t->dims[1], t->dims[0], mr_fmt, mr_group,
+                d::qwen_multirow_gemv_max_rows);
+            if (!planned.ok()) { mr_shape = planned.status; }
+        };
+        for (const auto &lw : e._layer_weights) {
+            const auto &pf = lw.pf;
+            check_mr_shape(e._dual_prefill ? pf.ffn_gate : lw.ffn_gate);
+            check_mr_shape(e._dual_prefill ? pf.ffn_up : lw.ffn_up);
+            check_mr_shape(e._dual_prefill ? pf.ffn_down : lw.ffn_down);
+            if (lw.full_attention) {
+                check_mr_shape(e._dual_prefill ? pf.attn_q : lw.attn_q);
+                check_mr_shape(e._dual_prefill ? pf.attn_k : lw.attn_k);
+                check_mr_shape(e._dual_prefill ? pf.attn_v : lw.attn_v);
+                check_mr_shape(e._dual_prefill ? pf.attn_output : lw.attn_output);
+            } else {
+                check_mr_shape(e._dual_prefill ? pf.gdn_qkv : lw.gdn_qkv);
+                check_mr_shape(e._dual_prefill ? pf.gdn_gate : lw.gdn_gate);
+                check_mr_shape(e._dual_prefill ? pf.gdn_alpha : lw.gdn_alpha);
+                check_mr_shape(e._dual_prefill ? pf.gdn_beta : lw.gdn_beta);
+                check_mr_shape(e._dual_prefill ? pf.gdn_out : lw.gdn_out);
+            }
+        }
+        if (!mr_shape.ok()) {
+            LUISA_WARNING("qwen dsl: multi-row GEMV not applicable to a projection shape ({}: {}); "
+                          "rows 2..8 keep the mt prefill GEMM",
+                          mr_shape.message, mr_shape.detail);
+        } else {
+            compute::ShaderOption mr_option;
+            mr_option.enable_fast_math = false;
+            bool mr_ok = true;
+            for (uint32_t b = 0u; b < 3u; b++) {
+                const auto mr = d::qwen_multirow_gemv_buckets[b];
+                auto &plain = mr_pf ? e._gemv_mr_pf[b] : e._gemv_mr[b];
+                auto &res = mr_pf ? e._gemv_mr_pf_residual[b] : e._gemv_mr_residual[b];
+                plain = device.compile(d::make_qwen35_gemv_multirow_kernel(
+                                           mr, mr_fmt, d::QwenMatmulEpilogue::none),
+                                       mr_option);
+                res = device.compile(d::make_qwen35_gemv_multirow_kernel(
+                                         mr, mr_fmt, d::QwenMatmulEpilogue::residual),
+                                     mr_option);
+                if (!plain || !plain.compile_ok() || !res || !res.compile_ok()) {
+                    mr_ok = false;
+                    break;
+                }
+            }
+            if (!mr_ok) {
+                // Fail closed: half a family is never dispatched (the selection flag
+                // below stays false), so a partial compile only costs the unused
+                // shader objects, which die with the engine.
+                LUISA_WARNING("qwen dsl: multi-row GEMV (verify/MTP rows) shader compile failed; "
+                              "rows 2..8 keep the mt prefill GEMM");
+            } else {
+                (mr_pf ? e._multirow_gemv_pf : e._multirow_gemv) = true;
+                e._shader_count += 6u;
+                LUISA_INFO("qwen dsl: multi-row GEMV for verify/MTP rows ENABLED (buckets 2/4/8 "
+                           "x {{none,residual}}, format {}, block 128 = 4 output columns, "
+                           "K tile 256)",
+                           d::qwen_weight_format_name(mr_fmt));
+            }
+        }
+    }
     // CUDA TENSOR-CORE prefill GEMM (opt_plan/09 N1a). Independent of the DSL MT
     // selection above: this is a NativeShaderExt / CUDA_NVRTC `mma.sync` kernel, so
     // it needs the CUDA backend, BF16 packed weights and a geometry its tiling can
@@ -809,6 +1005,10 @@ QwenDslEngine::~QwenDslEngine() noexcept {
             // The FP8 scale group is baked into the generated source, so the engine hands
             // the one its weight buffers were quantized with.
             native_cfg.fp8_group = nf_group;
+            // Plan P0-1: the Q8_0 realization request (int8 tensor cores / dp4a / widened
+            // BF16). `auto` compiles the measured pair and picks by row count; an explicit
+            // mode compiles exactly that one. Ignored - and rejected if set - for BF16/FP8.
+            native_cfg.q8_mode = options.native_q8_mode;
             if (!native_shape.ok()) {
                 LUISA_WARNING("qwen dsl: native tensor GEMM off ({}: {}); using the DSL GEMM",
                               native_shape.message, native_shape.detail);
@@ -817,13 +1017,189 @@ QwenDslEngine::~QwenDslEngine() noexcept {
                               st.message, st.detail);
                 e._native_gemm.reset();
             } else {
-                LUISA_INFO("qwen dsl: native tensor GEMM on ({} prefill rows, tile {}x{}x{}, "
-                           "{} warps, cold JIT {:.1f} ms)",
-                           d::qwen_native_gemm_min_rows, native_cfg.block_m, native_cfg.block_n,
-                           native_cfg.block_k, native_cfg.warps, e._native_gemm.jit_ms());
+                LUISA_INFO("qwen dsl: native tensor GEMM on ({} prefill rows, {} tile(s) "
+                           "{}x{}x{} ({} warps) default, {} realization(s) '{}', cold JIT "
+                           "{:.1f} ms)",
+                           d::qwen_native_gemm_min_rows, e._native_gemm.tile_count(),
+                           e._native_gemm.config().block_m, e._native_gemm.config().block_n,
+                           e._native_gemm.config().block_k, e._native_gemm.config().warps,
+                           e._native_gemm.variant_count(), e._native_gemm.entry_point(),
+                           e._native_gemm.jit_ms());
             }
-          }
-      }
+        }
+        // ---- VULKAN MATRIX CORES (plan P0-2) --------------------------------------
+        // Two Vulkan-only accelerators of the SAME prefill GEMM ABI, both fail closed
+        // to the DSL MT / legacy GEMM that follows:
+        //  * the cooperative-matrix GEMM (GLSL + NativeShaderExt) for BF16 / FP8 E4M3
+        //    / Q8_0 weights, and
+        //  * the DP4A Q8_0 MT GEMM (dsl::dot4x8 over the Q8_0 blocks).
+        // Both are requested through QwenEngineOptions (CLI --vk-coopmat / --vk-dp4a),
+        // both are inert on every other backend, and neither changes a decode shape.
+        // The Vulkan gate is the backend's own capability extension, not the backend
+        // NAME: a device wrapped by the validation layer reports an empty name but
+        // still forwards extension lookups, and the matrix-core paths must be
+        // exercised under LUISA_ENABLE_VALIDATION=1.
+        if (device.extension<compute::VulkanExtensionStatusExt>() != nullptr) {
+            const auto vk_fmt = e._dual_prefill ? e._prefill_format : e._format;
+            const auto vk_group = e._dual_prefill ? e._prefill_group : e._decode_group;
+            e._vk_dot4x8 = e._caps.vk_integer_dot_product;
+            // ---- cooperative matrix -------------------------------------------------
+            if (!options.vk_coopmat) {
+                LUISA_INFO("qwen dsl: VK cooperative-matrix prefill GEMM disabled by request "
+                           "(--vk-coopmat 0)");
+            } else if (!e._caps.vk_coopmat_bf16) {
+                LUISA_INFO("qwen dsl: VK cooperative-matrix prefill GEMM off (no usable "
+                           "16x16x16 BF16 configuration: enabled {}, bf16 {}, shape {}x{}x{})",
+                           e._caps.vk_coopmat_enabled, e._caps.vk_coopmat_bf16,
+                           e._caps.vk_coopmat_bf16_m, e._caps.vk_coopmat_bf16_n,
+                           e._caps.vk_coopmat_bf16_k);
+            } else if (!d::qwen_vk_coopmat_gemm_supported_format(vk_fmt)) {
+                LUISA_INFO("qwen dsl: VK cooperative-matrix prefill GEMM off ({} weights keep "
+                           "the DP4A / DSL MT path)",
+                           d::qwen_weight_format_name(vk_fmt));
+            } else {
+                Status vk_shape = Status::success();
+                const auto check_vk = [&](const QwenDeviceTensor *t) {
+                    if (t == nullptr || !vk_shape.ok()) { return; }
+                    if (auto st = d::validate_qwen_vk_coopmat_shape(
+                            d::qwen_vk_coopmat_gemm_min_rows, t->dims[1], t->dims[0], vk_fmt,
+                            vk_group);
+                        !st.ok()) {
+                        vk_shape = st;
+                    }
+                };
+                for (const auto &lw : e._layer_weights) {
+                    const auto &pf = lw.pf;
+                    const auto g = [&](const QwenDeviceTensor *a, const QwenDeviceTensor *b) {
+                        return e._dual_prefill ? a : b;
+                    };
+                    check_vk(g(pf.ffn_gate, lw.ffn_gate));
+                    check_vk(g(pf.ffn_up, lw.ffn_up));
+                    check_vk(g(pf.ffn_down, lw.ffn_down));
+                    if (lw.full_attention) {
+                        check_vk(g(pf.attn_q, lw.attn_q));
+                        check_vk(g(pf.attn_k, lw.attn_k));
+                        check_vk(g(pf.attn_v, lw.attn_v));
+                        check_vk(g(pf.attn_output, lw.attn_output));
+                    } else {
+                        check_vk(g(pf.gdn_qkv, lw.gdn_qkv));
+                        check_vk(g(pf.gdn_gate, lw.gdn_gate));
+                        check_vk(g(pf.gdn_alpha, lw.gdn_alpha));
+                        check_vk(g(pf.gdn_beta, lw.gdn_beta));
+                        check_vk(g(pf.gdn_out, lw.gdn_out));
+                    }
+                }
+                d::QwenVkCoopmatConfig vk_cfg{};
+                vk_cfg.fp8_group = vk_group;
+                if (!vk_shape.ok()) {
+                    LUISA_WARNING("qwen dsl: VK cooperative-matrix GEMM not applicable to a "
+                                  "projection shape ({}: {}); using the DP4A / DSL MT path",
+                                  vk_shape.message, vk_shape.detail);
+                } else if (auto st = e._vk_coopmat_gemm.create(device, vk_fmt, vk_cfg); !st.ok()) {
+                    LUISA_WARNING("qwen dsl: VK cooperative-matrix GEMM off ({}: {}); using the "
+                                  "DP4A / DSL MT path",
+                                  st.message, st.detail);
+                    e._vk_coopmat_gemm.reset();
+                } else {
+                    LUISA_INFO("qwen dsl: VK cooperative-matrix GEMM on ({} prefill rows, "
+                               "N >= {}, {} tile(s) {}x{}x{} ({} warps) default, '{}', cold "
+                               "JIT {:.1f} ms)",
+                               d::qwen_vk_coopmat_gemm_min_rows,
+                               d::qwen_vk_coopmat_gemm_min_columns,
+                               e._vk_coopmat_gemm.tile_count(),
+                               e._vk_coopmat_gemm.config().block_m,
+                               e._vk_coopmat_gemm.config().block_n,
+                               e._vk_coopmat_gemm.config().block_k,
+                               e._vk_coopmat_gemm.config().warps,
+                               e._vk_coopmat_gemm.entry_point(),
+                               e._vk_coopmat_gemm.jit_ms());
+                }
+            }
+            // ---- cooperative-matrix PREFILL ATTENTION (plan.md P1-1) -----------------
+              // Independent of the weight format (attention reads the FP32 KV cache), so
+              // it is gated on the capability and the options, not on `vk_fmt`. Fail
+              // closed: anything but a compiled object keeps the DSL tiled kernel.
+              if (!options.vk_coopmat_attn) {
+                  LUISA_INFO("qwen dsl: VK cooperative-matrix prefill attention disabled by "
+                             "request (--vk-coopmat-attn 0)");
+              } else if (!options.vk_coopmat) {
+                  LUISA_INFO("qwen dsl: VK cooperative-matrix prefill attention off "
+                             "(--vk-coopmat 0 turns both matrix-core prefill paths off)");
+              } else if (!e._caps.vk_coopmat_bf16) {
+                  LUISA_INFO("qwen dsl: VK cooperative-matrix prefill attention off (no usable "
+                             "16x16x16 BF16 configuration: enabled {}, bf16 {})",
+                             e._caps.vk_coopmat_enabled, e._caps.vk_coopmat_bf16);
+              } else if (e._kv_fp8_append) {
+                  LUISA_INFO("qwen dsl: VK cooperative-matrix prefill attention off (the KV "
+                             "cache is FP8-quantized and the cooperative-matrix kernel reads "
+                             "the FP32 cache)");
+              } else if (auto st = e._vk_coopmat_attn.create(device); !st.ok()) {
+                  LUISA_WARNING("qwen dsl: VK cooperative-matrix prefill attention off ({}: {}); "
+                                "using the DSL tiled attention",
+                                st.message, st.detail);
+                  e._vk_coopmat_attn.reset();
+              } else {
+                  const auto &b0 = e._vk_coopmat_attn.config(0u);
+                  LUISA_INFO("qwen dsl: VK cooperative-matrix prefill attention on ({} prefill "
+                             "rows, {} specialization(s) for {} kv_len buckets, bucket 0 tile "
+                             "{}x{} with {} q head(s)/workgroup, {} B shared, cold JIT {:.1f} ms; "
+                             "{} pins a bucket)",
+                             d::qwen_vk_coopmat_attn_min_rows,
+                             e._vk_coopmat_attn.geometry_count(), d::qwen_vk_attn_bucket_count,
+                             b0.q_tile, b0.kv_tile, b0.heads_per_block,
+                             e._vk_coopmat_attn.shared_bytes(0u), e._vk_coopmat_attn.jit_ms(),
+                             d::qwen_vk_attn_bucket_env);
+              }
+              // ---- DP4A Q8_0 MT GEMM ---------------------------------------------------
+            // Compiled whenever the prefill route reads Q8_0 and the device enabled the
+            // integer dot product. It is the Q8_0 arm for `--vk-coopmat 0` and the
+            // fallback when cooperative matrices are unavailable; with cooperative
+            // matrices on, EVERY eligible Q8_0 shape takes the coopmat kernel (the
+            // measured winner), so this object is then only compiled when the dispatch
+            // rule can reach it (rows/N below the coopmat floors) -- i.e. it is compiled
+            // once and simply not dispatched for the large shapes.
+            e._prefill_gemm_dp4a = false;
+            e._gemm_dp4a_cfg = d::QwenGemmDp4aConfig{};
+            if (!options.vk_dp4a) {
+                LUISA_INFO("qwen dsl: VK DP4A prefill GEMM disabled by request (--vk-dp4a 0)");
+            } else if (vk_fmt != d::QwenWeightFormat::q8_0) {
+                LUISA_INFO("qwen dsl: VK DP4A prefill GEMM off (Q8_0 only; {} weights)",
+                           d::qwen_weight_format_name(vk_fmt));
+            } else if (!e._caps.vk_integer_dot_product) {
+                LUISA_INFO("qwen dsl: VK DP4A prefill GEMM off "
+                           "(VK_KHR_shader_integer_dot_product not enabled; dot4x8 would be "
+                           "emulated)");
+            } else if (auto st = d::validate_qwen35_gemm_mt_dp4a_shape(
+                           d::qwen_vk_coopmat_gemm_min_rows, 256u, 2560u, vk_fmt, vk_group);
+                       !st.ok()) {
+                LUISA_WARNING("qwen dsl: VK DP4A prefill GEMM off ({}: {})",
+                              st.message, st.detail);
+            } else {
+                compute::ShaderOption dp4a_option;
+                dp4a_option.enable_fast_math = false;
+                e._gemm_dp4a = device.compile(d::make_qwen35_gemm_mt_dp4a_kernel(
+                                                  e._gemm_dp4a_cfg, d::QwenMatmulEpilogue::none),
+                                              dp4a_option);
+                e._gemm_dp4a_residual = device.compile(
+                    d::make_qwen35_gemm_mt_dp4a_kernel(e._gemm_dp4a_cfg,
+                                                       d::QwenMatmulEpilogue::residual),
+                    dp4a_option);
+                if (!e._gemm_dp4a || !e._gemm_dp4a.compile_ok() || !e._gemm_dp4a_residual ||
+                    !e._gemm_dp4a_residual.compile_ok()) {
+                    LUISA_WARNING("qwen dsl: VK DP4A prefill GEMM shader compile failed; using "
+                                  "the DSL MT family");
+                    e._prefill_gemm_dp4a = false;
+                } else {
+                    e._prefill_gemm_dp4a = true;
+                    e._shader_count += 2u;
+                    LUISA_INFO("qwen dsl: VK DP4A prefill GEMM on (Q8_0, tile {}x{}x512, "
+                               "{} threads)",
+                               e._gemm_dp4a_cfg.block_m, e._gemm_dp4a_cfg.block_n,
+                               e._gemm_dp4a_cfg.threads);
+                }
+            }
+        }
+                 }
       // ---- EXPERIMENTAL: CUDA native-Tile typed-FP8 prefill GEMM (strictly opt-in) --
       // QwenEngineOptions::cuda_tile_fp8_prefill is a REQUEST the caller makes and the
       // engine never infers from a weight format or a backend. When it is false, this
@@ -993,18 +1369,58 @@ QwenDslEngine::~QwenDslEngine() noexcept {
                                 st.message, st.detail);
                   e._native_attn.reset();
               } else {
-                  LUISA_INFO("qwen dsl: native tensor attention on (tile {}x{}, {} warps, {} B "
-                             "static shared, cold JIT {:.1f} ms)",
-                             native_attn_cfg.q_tile, native_attn_cfg.kv_tile,
-                             native_attn_cfg.warps(),
-                             d::qwen_native_attn_shared_bytes(native_attn_cfg),
+                  LUISA_INFO("qwen dsl: native tensor attention on ({} kv_len bucket(s) over {} "
+                             "specialization(s), session tile {}x{}, {} K/V slot(s), {} warps, "
+                             "{} B dynamic shared, bucket mode {}, cold JIT {:.1f} ms)",
+                             d::qwen_native_attn_bucket_count,
+                             e._native_attn.geometry_count(),
+                             e._native_attn.config().q_tile, e._native_attn.config().kv_tile,
+                             e._native_attn.config().stages, e._native_attn.config().warps(),
+                             e._native_attn.dynamic_shared_bytes(),
+                             e._native_attn.bucket_mode() ? "on" : "off",
                              e._native_attn.jit_ms());
               }
           }
-      }
-      return Result<luisa::unique_ptr<QwenEngine, QwenDslEngine::Deleter>>::success(std::move(engine));
-  }
-
+}
+        // CUDA TENSOR-CORE GDN PREFILL RECURRENCE (plan P1-2). Independent of the two
+        // options above: it accelerates the delta-rule recurrence, not attention or
+        // the projections. Fail closed - any geometry, NVRTC or reflection failure
+        // leaves the object invalid and prefill GDN keeps the DSL schedule it would
+        // have used anyway (WY/UT chunk-64 or the exact per-token recurrence).
+        if (options.native_tensor_gdn) {
+            if (luisa::string_view{device.backend_name()} != "cuda") {
+                LUISA_INFO("qwen dsl: native tensor GDN recurrence off (backend '{}'; "
+                           "NativeShaderExt CUDA_NVRTC exists on cuda only)",
+                           device.backend_name());
+            } else {
+                d::QwenNativeGdnConfig native_gdn_cfg{};
+                native_gdn_cfg.head_dim = e._cfg.gdn_head_dim;
+                native_gdn_cfg.qk_heads = e._cfg.gdn_qk_heads;
+                native_gdn_cfg.v_heads = e._cfg.gdn_v_heads;
+                // LUISA_QWEN_GDN_CHUNK / _VSLICE: an experimental A/B knob only; unset
+                // or malformed input keeps the measured default tiling.
+                native_gdn_cfg = d::qwen_native_gdn_config_with_env_overrides(native_gdn_cfg);
+                if (auto st = d::validate_qwen_native_gdn_config(native_gdn_cfg); !st.ok()) {
+                    LUISA_WARNING("qwen dsl: native tensor GDN recurrence off ({}: {}); using the "
+                                  "DSL schedule",
+                                  st.message, st.detail);
+                } else if (auto st = e._native_gdn.create(device, native_gdn_cfg); !st.ok()) {
+                    LUISA_WARNING("qwen dsl: native tensor GDN recurrence off ({}: {}); using the "
+                                  "DSL schedule",
+                                  st.message, st.detail);
+                    e._native_gdn.reset();
+                } else {
+                    LUISA_INFO("qwen dsl: native tensor GDN recurrence on (chunk {}, value slice "
+                               "{}, {} blocks, {} B dynamic shared, rows >= {}, cold JIT {:.1f} ms)",
+                               native_gdn_cfg.chunk, native_gdn_cfg.vslice,
+                               native_gdn_cfg.v_heads * native_gdn_cfg.slices(),
+                               d::qwen_native_gdn_shared_bytes(native_gdn_cfg),
+                               d::qwen_native_gdn_min_rows, e._native_gdn.jit_ms());
+                }
+            }
+        }
+        return Result<luisa::unique_ptr<QwenEngine, QwenDslEngine::Deleter>>::success(std::move(engine));
+    }
 [[nodiscard]] Status QwenDslEngine::resolve_weights(const Qwen35Model &model,
                                                     const QwenDeviceWeights &weights) {
     const auto &g = model.config().geometry;
@@ -1200,6 +1616,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
       uint64_t merged_layers = 0u;
       for (uint64_t l = 0; l < g.layers; l++) {
           auto &lw = _layer_weights[static_cast<size_t>(l)];
+          lw.p_merged_proj = lw.full_attention ? lname("proj_fused_attn_qkv", static_cast<uint32_t>(l))
+                                               : lname("proj_fused_gdn_qkv_z_ab", static_cast<uint32_t>(l));
           if (lw.full_attention) {
               const auto *pq = weights.merged_parent_of(*lw.attn_q);
               const auto *pk = weights.merged_parent_of(*lw.attn_k);
@@ -1493,6 +1911,16 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     // Device-resident decode state (opt_plan/03 section 2.3): one 16-byte buffer
     // the static graph reads instead of per-token host scalars. Host staging for
     // its uploads is a persistent member (see the note on _host_state).
+      // Device sampler chain (plan P1-4) scratch: a few KiB, allocated once so a
+      // sampled session allocates nothing per token and every buffer a recorded graph
+      // names stays alive for the whole session.
+      _sample_block_sums = mk_f(_cfg.vocab / d::qwen_sample_lanes + 2u);
+      _sample_params_f = mk_f(d::qwen_sample_f_count);
+      _sample_params_u = mk_u(d::qwen_sample_u_count);
+      _sample_filter_u = mk_u(d::qwen_sample_s_count);
+      _sample_filter_f = mk_f(d::qwen_sample_sf_count);
+      _sample_radix_cnt = mk_u(d::qwen_sample_radix_cnt_words);
+      _sample_radix_w = mk_f(d::qwen_sample_radix_w_words);
     _dev_state = mk_u(d::qwen_dec_state_count);
     _host_state.assign(d::qwen_dec_state_count, 0u);
     _dummy_f = mk_f(1u);
@@ -1502,7 +1930,9 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         !_attn_v || !_attn_out || !_gdn_conv || !_gdn_q || !_gdn_k || !_gdn_beta || !_gdn_g ||
         !_gdn_out || !_gdn_w || !_gdn_vnew || !_gdn_normed || !_gdn_alpha || !_attn_proj_q || !_attn_proj_k || !_attn_proj_v ||
         !_last_normed || !_logits || !_greedy_history || !_greedy_values ||
-        !_greedy_indices || !_greedy_invalid || !_dev_state || !_dummy_f || !_dummy_u) {
+        !_greedy_indices || !_greedy_invalid || !_dev_state || !_dummy_f || !_dummy_u ||
+        !_sample_block_sums || !_sample_params_f || !_sample_params_u ||
+        !_sample_filter_u || !_sample_filter_f || !_sample_radix_cnt || !_sample_radix_w) {
         return err(StatusCode::out_of_memory, "workspace allocation failed");
     }
     _workspace_chunk_bytes = geo.chunk_bytes;
@@ -1541,6 +1971,24 @@ const auto norm_snapshot = _rmsnorm_reg
     ? d::make_qwen35_rmsnorm_reg_kernel(d::QwenNormEpilogue::snapshot, _cfg.hidden, norm_block)
     : d::make_qwen35_rmsnorm_kernel(d::QwenNormEpilogue::snapshot, norm_block);
 if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
+    // FUSED embedding gather + layer-0 input RMSNorm + residual snapshot (plan.md
+    // P2-1). It reuses the register-cached RMSNorm contract (compile-time hidden and
+    // block, dim % block == 0), which is why it is armed exactly when that
+    // specialization is: with the generic norm the two launches stay as they are.
+    _embedding_rmsnorm = false;
+    if (_decode_fusion && _rmsnorm_reg && _cfg.hidden % norm_block == 0u) {
+        const auto fused_plan = d::plan_qwen35_embedding_rmsnorm_dispatch(1u, _cfg.hidden, norm_block);
+        if (!fused_plan.ok()) {
+            LUISA_WARNING("qwen dsl: fused embedding+RMSNorm unavailable ({}); keeping the two launches",
+                          fused_plan.status.message);
+        } else {
+            if (auto s = compile1(d::make_qwen35_embedding_rmsnorm_kernel(_format, _cfg.hidden, norm_block),
+                                  _embedding_rmsnorm_sh); !s.ok()) { return s; }
+            _embedding_rmsnorm = true;
+            LUISA_INFO("qwen dsl: fused embedding + layer-0 RMSNorm ENABLED (hidden {}, block {}, "
+                       "1 launch per forward chunk instead of 2)", _cfg.hidden, norm_block);
+        }
+    }
     // BF16 already runs at the DRAM roof with the generic packed loop; the
     // four-stream realization was slower in paired RTX 4080 SUPER A/B runs.
     // FP8 retains it for the exact shared-LUT decode experiment.
@@ -1832,6 +2280,59 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
           }
       }
   }
+  // ---------------------------------------------------------------------------
+  // MULTI-BUFFER fused decode input projections (plan.md P2-1 items 1 and 2).
+  //
+  // The same launch reduction as the offline merge above, WITHOUT a merged matrix:
+  // every projection keeps its own packed buffer and the kernel routes each warp to
+  // its segment. Compiled only where they can actually run -- rows == 1 decode, the
+  // specialization/numerics contract of the unmerged route (dsl_decode_specialized,
+  // not the 128-bit realization, not calibration-only) and no merged pack, which
+  // would win the dispatch anyway. Every per-output accumulation is the one the
+  // unmerged launch performs, so the result is bit-identical.
+  // ---------------------------------------------------------------------------
+  _gdn_in_fused = false;
+  _attn_qkv_fused = false;
+  const bool fused_projection_eligible = _decode_fusion && !_merged_decode && !_calibration_only &&
+                                         _decode_specialized && !_decode_packed;
+  if (fused_projection_eligible) {
+      const auto gdn_plan = d::plan_qwen35_fused_gdn_in_gemv_dispatch(
+          _cfg.gdn_qkv_n(), _cfg.gdn_v_n(), _cfg.gdn_v_heads, _cfg.hidden, _format, _decode_group);
+      const auto attn_plan = d::plan_qwen35_fused_attn_qkv_gemv_dispatch(
+          _cfg.attn_q_proj_n(), _cfg.attn_kv_n(), _cfg.hidden, _format, _decode_group);
+      if (!gdn_plan.ok()) {
+          LUISA_WARNING("qwen dsl: fused GDN input projection unavailable ({}); keeping the "
+                        "per-projection decode GEMVs",
+                        gdn_plan.status.message);
+      } else if (auto s = compile1(d::make_qwen35_fused_gdn_in_gemv_kernel(_format),
+                                   _gemv_fused_gdn_in); !s.ok()) {
+          return s;
+      } else {
+          _gdn_in_fused = true;
+          LUISA_INFO("qwen dsl: fused GDN input projection ENABLED (qkv {} + z {} + gates {}, "
+                     "2 launches saved per GDN layer, format {})",
+                     _cfg.gdn_qkv_n(), _cfg.gdn_v_n(), _cfg.gdn_v_heads,
+                     d::qwen_weight_format_name(_format));
+      }
+      if (!attn_plan.ok()) {
+          LUISA_WARNING("qwen dsl: fused attention QKV projection unavailable ({}); keeping the "
+                        "per-projection decode GEMVs",
+                        attn_plan.status.message);
+      } else if (auto s = compile1(d::make_qwen35_fused_attn_qkv_gemv_kernel(_format),
+                                   _gemv_fused_attn_qkv); !s.ok()) {
+          return s;
+      } else {
+          _attn_qkv_fused = true;
+          LUISA_INFO("qwen dsl: fused attention Q+K+V projection ENABLED (q {} + kv {}, "
+                     "2 launches saved per attention layer, format {})",
+                     _cfg.attn_q_proj_n(), _cfg.attn_kv_n(),
+                     d::qwen_weight_format_name(_format));
+      }
+  } else if (_decode_fusion) {
+      LUISA_INFO("qwen dsl: multi-buffer decode projection fusion not armed (merged {} / "
+                 "specialized {} / packed {} / calibration {})",
+                 _merged_decode, _decode_specialized, _decode_packed, _calibration_only);
+  }
   // Plan option (c): the 8-bit PREFILL copy needs its own GEMM/LM-head shader
   // set compiled for the prefill format (the decode set above is the W4 one).
     // Same factories, same shape contracts, one extra compile per variant; the
@@ -1866,6 +2367,26 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
         if (auto s = compile1(d::make_qwen35_attn_prepare_model_kernel(!_kv_packed_append, _kv_storage), _attn_prepare_model_sh); !s.ok()) { return s; }
         if (auto s = compile1(d::make_qwen35_attn_prepare_model_dev_kernel(!_kv_packed_append, _kv_storage), _attn_prepare_model_dev_sh); !s.ok()) { return s; }
     }
+    // ---------------------------------------------------------------------------
+    // INLINE PACKED BF16 KV APPEND (plan.md P2-1 item 4): the model prepare writes
+    // the two-code words itself (word views + one warp shuffle per code pair), so
+    // the separate packed-append launch disappears (1 per full-attention layer).
+    // Armed only for the BF16 cache AND the model prepare geometry; every other KV
+    // dtype keeps the standalone append kernel exactly as before.
+    // ---------------------------------------------------------------------------
+    _attn_prepare_inline_bf16 = false;
+    if (_decode_fusion && _attn_prepare_model &&
+        _kv_storage.dtype == QwenKvDType::bf16 && _kv_storage.elements_per_word() == 2u &&
+        (d::qwen35_attn_model_head_dim % _kv_storage.elements_per_word()) == 0u) {
+        if (auto s = compile1(d::make_qwen35_attn_prepare_model_bf16_kernel(true, _kv_storage),
+                              _attn_prepare_model_bf16_sh); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen35_attn_prepare_model_bf16_dev_kernel(true, _kv_storage),
+                              _attn_prepare_model_bf16_dev_sh); !s.ok()) { return s; }
+        _attn_prepare_inline_bf16 = true;
+        LUISA_INFO("qwen dsl: inline packed BF16 KV append ENABLED inside the model prepare "
+                   "(1 launch saved per attention layer, words = {})",
+                   _kv_storage.elements_per_word());
+    }
     return Status::success();
 }
 
@@ -1893,6 +2414,12 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     // maximum context. reset() waits for prior use and retires heaps through
     // a stream completion callback; subsequent positions are written before read.
     if (auto s = _kv_cache.reset(stream); !s.ok()) { return s; }
+    // Plan P3-1: the sparse cache just dropped EVERY KV page, so a saved hybrid
+    // checkpoint (whose KV positions lived there) is worthless from now on: bump
+    // the epoch so the planner can never restore one, and forget both the saved
+    // checkpoints and the live token mirror. Cheap no-ops in a session that never
+    // enabled prefix reuse (the vectors are empty).
+    _kv_epoch++;
     auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
                                   QwenBenchmarkPhase::reset, 0u, 0u};
     size_t name_i = 0;
@@ -1915,6 +2442,7 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     _position = 0;
     _has_session = false;
     _greedy_next_valid = false;
+    reset_prefix_session_state();
     // The device decode state belongs to a session: force a re-upload before the
     // next static-graph launch. The captured graph itself stays valid (it only
     // holds buffer addresses, which reset() never changes) and is reused; a
@@ -1924,12 +2452,276 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     _dev_state_slot = 0u;
     _dev_state_synced = false;
     _cuda_graph_capture_failed = false;
+    // Same contract for the Vulkan replay graph (phase 3C): an already recorded graph
+    // holds only stable buffer addresses, so a reset() neither destroys nor
+    // re-records it; only a failed recording is retried in the new session.
+    _vk_replay_capture_failed = false;
+      // The sampler's device draw index belongs to a session as well: the next
+      // sampled call re-uploads the parameters (a caller always starts again at 0).
+      _sample_options_valid = false;
+      _sample_valid = false;
+      _sample_draw_next = 0u;
     // A failed conditional-WHILE capture/compile is retried in the new session; an
     // already captured WHILE graph holds only stable buffer addresses and is reused
     // unchanged, so nothing about it is invalidated by a reset.
     _while_capture_failed = false;
     return Status::success();
     }
+
+// ---------------------------------------------------------------------------
+// Hybrid prefix / KV cache reuse (plan P3-1)
+//
+// The KV side of a session needs no copy: the sparse cache keeps positions
+// [0, position) addressable until _kv_cache.reset() runs, and nothing ever
+// rewrites a position the session already passed. The GDN side does not: the 24
+// recurrent states and the 24 conv rings are updated IN PLACE, so a checkpoint is
+// a host-RAM copy of those 48 buffers (plus, for an FP8 KV cache, the per-64-block
+// scale arrays the online append rewrites). ~50.25 MiB per checkpoint, ZERO extra
+// VRAM, and only while QwenEngineOptions::prefix_cache_reuse is on.
+// ---------------------------------------------------------------------------
+void QwenDslEngine::reset_prefix_session_state() noexcept {
+    _consumed_tokens.clear();
+    _consumed_tokens_valid = false;
+    _pending_slot_positions.clear();
+    _history_download_valid = false;
+    _history_download_first_slot = 0u;
+    _history_download_ids.clear();
+    _logits_position = UINT32_MAX;
+    _prefix_checkpoints.clear();
+}
+
+void QwenDslEngine::note_consumed_device_selection(uint32_t slot, uint32_t pos) noexcept {
+    uint32_t token = UINT32_MAX;
+    if (_history_download_valid && slot >= _history_download_first_slot &&
+        slot - _history_download_first_slot < _history_download_ids.size()) {
+        token = _history_download_ids[slot - _history_download_first_slot];
+    }
+    _consumed_tokens.push_back(token);
+    if (token == UINT32_MAX) { _pending_slot_positions.emplace_back(slot, pos); }
+}
+
+void QwenDslEngine::pending_slot_backfill(uint32_t first_slot,
+                                          luisa::span<const uint32_t> tokens) noexcept {
+    if (tokens.empty()) { return; }
+    // Remember the range: the NEXT in-flight chunk consumes the selection this one
+    // produced, and its id is right here (see note_consumed_device_selection).
+    _history_download_ids.assign(tokens.begin(), tokens.end());
+    _history_download_first_slot = first_slot;
+    _history_download_valid = true;
+    if (_pending_slot_positions.empty()) { return; }
+    size_t kept = 0u;
+    for (size_t i = 0u; i < _pending_slot_positions.size(); i++) {
+        const auto entry = _pending_slot_positions[i];
+        const auto slot = entry.first;
+        const auto pos = entry.second;
+        if (slot >= first_slot && slot - first_slot < tokens.size() &&
+            pos < _consumed_tokens.size()) {
+            _consumed_tokens[pos] = tokens[slot - first_slot];
+        } else {
+            _pending_slot_positions[kept++] = entry;
+        }
+    }
+    _pending_slot_positions.resize(kept);
+}
+
+[[nodiscard]] Status QwenDslEngine::save_prefix_checkpoint(Stream &stream, uint32_t pos,
+                                                           bool include_logits) {
+    if (!_prefix_cache_reuse || _prefix_cache_max_checkpoints == 0u) { return Status::success(); }
+    if (pos == 0u || pos > _position) { return Status::success(); }
+    // A checkpoint is only ever a PREFIX of the live mirror; without a usable mirror
+    // there is nothing to key it on and reuse would have to fail closed anyway.
+    if (!_consumed_tokens_valid || _consumed_tokens.size() < pos) { return Status::success(); }
+    // ONE synchronize: the caller flushed the prefill batch, and every download
+    // below must observe the state that batch produced.
+    stream.synchronize();
+    PrefixCheckpoint ckpt;
+    ckpt.kv_epoch = _kv_epoch;
+    ckpt.position = pos;
+    ckpt.has_logits = include_logits && static_cast<bool>(_logits);
+    ckpt.tokens.resize(pos);
+    std::memcpy(ckpt.tokens.data(), _consumed_tokens.data(),
+                static_cast<size_t>(pos) * sizeof(uint32_t));
+    ckpt.gdn_states.resize(_gdn_states.size());
+    ckpt.gdn_rings.resize(_gdn_rings.size());
+    auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::prefill, pos, 0u};
+    batch.layer(UINT32_MAX).annotate("prefix_checkpoint_state");
+    for (size_t i = 0u; i < _gdn_states.size(); i++) {
+        auto &dst = ckpt.gdn_states[i];
+        dst.resize(_gdn_states[i].size());
+        if (!dst.empty()) {
+            batch << _gdn_states[i].view().copy_to(
+                luisa::span<float>{dst.data(), dst.size()});
+        }
+    }
+    for (size_t i = 0u; i < _gdn_rings.size(); i++) {
+        auto &dst = ckpt.gdn_rings[i];
+        dst.resize(_gdn_rings[i].size());
+        if (!dst.empty()) {
+            batch << _gdn_rings[i].view().copy_to(
+                luisa::span<float>{dst.data(), dst.size()});
+        }
+    }
+    if (ckpt.has_logits) {
+        ckpt.logits.resize(_logits.size());
+        if (!ckpt.logits.empty()) {
+            batch.layer(UINT32_MAX).annotate("prefix_checkpoint_logits");
+            batch << _logits.view().copy_to(
+                luisa::span<float>{ckpt.logits.data(), ckpt.logits.size()});
+        }
+    }
+    if (_kv_fp8_append) {
+        // The scale arrays are DENSE (outside the sparse mapping), so they stay
+        // addressable, but the online append rescales a whole 64-position block
+        // whenever its maximum grows -- a restored checkpoint must put back the
+        // scales its codes were written with, not just the codes.
+        const auto scales = _kv_cache.scales_per_region();
+        ckpt.kv_k_scales.resize(_full_slot.size());
+        ckpt.kv_v_scales.resize(_full_slot.size());
+        batch.layer(UINT32_MAX).annotate("prefix_checkpoint_kv_scales");
+        for (size_t i = 0u; i < _full_slot.size(); i++) {
+            const auto slot = _full_slot[i];
+            if (slot == UINT32_MAX || scales == 0u) { continue; }
+            auto &k = ckpt.kv_k_scales[i];
+            auto &v = ckpt.kv_v_scales[i];
+            k.resize(scales);
+            v.resize(scales);
+            batch << _kv_cache.k_scale_view(slot).copy_to(luisa::span<float>{k.data(), k.size()})
+                  << _kv_cache.v_scale_view(slot).copy_to(luisa::span<float>{v.data(), v.size()});
+        }
+    }
+    batch.flush(true);
+    // Replace the checkpoint of the same (epoch, position) when its token prefix is
+    // the same one, otherwise append and evict the OLDEST entry (FIFO) so the host
+    // footprint stays bounded by options.prefix_cache_max_checkpoints.
+    for (size_t i = 0u; i < _prefix_checkpoints.size(); i++) {
+        auto &slot = _prefix_checkpoints[i];
+        if (slot.kv_epoch == ckpt.kv_epoch && slot.position == ckpt.position &&
+            slot.tokens.size() == ckpt.tokens.size() &&
+            std::memcmp(slot.tokens.data(), ckpt.tokens.data(),
+                        static_cast<size_t>(ckpt.tokens.size()) * sizeof(uint32_t)) == 0) {
+            slot = std::move(ckpt);
+            return Status::success();
+        }
+    }
+    while (_prefix_checkpoints.size() >= _prefix_cache_max_checkpoints) {
+        _prefix_checkpoints.erase(_prefix_checkpoints.begin());
+    }
+    _prefix_checkpoints.emplace_back(std::move(ckpt));
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::restore_prefix_checkpoint(Stream &stream,
+                                                              const PrefixCheckpoint &ckpt,
+                                                              bool restore_logits) {
+    if (ckpt.kv_epoch != _kv_epoch) {
+        return err(StatusCode::invalid_argument,
+                   "prefix checkpoint belongs to an earlier KV epoch", "checkpoint");
+    }
+    if (ckpt.position == 0u || ckpt.tokens.size() != ckpt.position) {
+        return err(StatusCode::internal_error,
+                   "prefix checkpoint has an inconsistent token mirror", "checkpoint");
+    }
+    if (ckpt.gdn_states.size() != _gdn_states.size() ||
+        ckpt.gdn_rings.size() != _gdn_rings.size()) {
+        return err(StatusCode::internal_error,
+                   "prefix checkpoint does not match the GDN layer count", "checkpoint");
+    }
+    // ONE stream-ordered batch: the uploads stay ordered BEFORE the compute that
+    // consumes them, so no synchronize is needed (and none is added).
+    auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::prefill, ckpt.position, 0u};
+    batch.layer(UINT32_MAX).annotate("prefix_restore_state");
+    for (size_t i = 0u; i < _gdn_states.size(); i++) {
+        const auto &src = ckpt.gdn_states[i];
+        if (src.size() != _gdn_states[i].size()) {
+            return err(StatusCode::internal_error,
+                       "prefix checkpoint GDN state has the wrong size", "checkpoint");
+        }
+        if (!src.empty()) {
+            batch << _gdn_states[i].view().copy_from(
+                luisa::span<const float>{src.data(), src.size()});
+        }
+    }
+    for (size_t i = 0u; i < _gdn_rings.size(); i++) {
+        const auto &src = ckpt.gdn_rings[i];
+        if (src.size() != _gdn_rings[i].size()) {
+            return err(StatusCode::internal_error,
+                       "prefix checkpoint conv ring has the wrong size", "checkpoint");
+        }
+        if (!src.empty()) {
+            batch << _gdn_rings[i].view().copy_from(
+                luisa::span<const float>{src.data(), src.size()});
+        }
+    }
+    const bool want_logits = restore_logits && ckpt.has_logits &&
+                             ckpt.logits.size() == _logits.size();
+    if (want_logits && !ckpt.logits.empty()) {
+        batch.layer(UINT32_MAX).annotate("prefix_restore_logits");
+        batch << _logits.view().copy_from(
+            luisa::span<const float>{ckpt.logits.data(), ckpt.logits.size()});
+    }
+    if (_kv_fp8_append) {
+        const auto scales = _kv_cache.scales_per_region();
+        if (ckpt.kv_k_scales.size() != _full_slot.size() ||
+            ckpt.kv_v_scales.size() != _full_slot.size()) {
+            return err(StatusCode::internal_error,
+                       "prefix checkpoint does not match the KV layer count", "checkpoint");
+        }
+        batch.layer(UINT32_MAX).annotate("prefix_restore_kv_scales");
+        for (size_t i = 0u; i < _full_slot.size(); i++) {
+            const auto slot = _full_slot[i];
+            if (slot == UINT32_MAX || scales == 0u) { continue; }
+            const auto &k = ckpt.kv_k_scales[i];
+            const auto &v = ckpt.kv_v_scales[i];
+            if (k.size() != scales || v.size() != scales) {
+                return err(StatusCode::internal_error,
+                           "prefix checkpoint KV scales have the wrong size", "checkpoint");
+            }
+            batch << _kv_cache.k_scale_view(slot).copy_from(luisa::span<const float>{k.data(), k.size()})
+                  << _kv_cache.v_scale_view(slot).copy_from(luisa::span<const float>{v.data(), v.size()});
+        }
+    }
+    batch.flush(false);
+    _position = ckpt.position;
+    _consumed_tokens.resize(ckpt.position);
+    std::memcpy(_consumed_tokens.data(), ckpt.tokens.data(),
+                static_cast<size_t>(ckpt.position) * sizeof(uint32_t));
+    _consumed_tokens_valid = true;
+    _pending_slot_positions.clear();
+    _has_session = true;
+    _greedy_next_valid = false;
+    _dev_state_synced = false;
+    _logits_position = want_logits ? ckpt.position : UINT32_MAX;
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::clear_prefix_cache() noexcept {
+    if (!_prefix_checkpoints.empty()) {
+        // A restore that was just recorded borrows these host buffers until the
+        // stream retires the copy: drain before freeing them.
+        if (_stream) { _stream.synchronize(); }
+        _prefix_checkpoints.clear();
+    }
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::truncate_to(Stream &stream, uint32_t pos) {
+    if (pos == 0u) { return reset(stream); }
+    if (pos == _position) { return Status::success(); }
+    if (pos > _position) {
+        return invalid("truncate_to position exceeds current session position");
+    }
+    if (!_has_session) { return invalid("truncate_to requires a live session"); }
+    for (const auto &ckpt : _prefix_checkpoints) {
+        if (ckpt.kv_epoch != _kv_epoch || ckpt.position != pos) { continue; }
+        // The FP8 online-scale append owns a whole 64-position block, so only a
+        // block-aligned checkpoint can be rolled back over it safely.
+        if (_kv_fp8_append && (pos % 64u) != 0u) { continue; }
+        if (ckpt.tokens.size() != pos) { continue; }
+        return restore_prefix_checkpoint(stream, ckpt, ckpt.has_logits);
+    }
+    return err(StatusCode::unsupported,
+               "no GDN/conv checkpoint saved at requested truncation position", "pos");
+}
 
 // ---------------------------------------------------------------------------
 // Projection helper (packed GEMV for 1 row, GEMM otherwise).
@@ -2057,6 +2849,38 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
         const auto &gemm_mt_shader = prefill_fmt ? _gemm_mt_pf : _gemm_mt;
         const auto &gemm_mt_residual_shader = prefill_fmt ? _gemm_mt_pf_residual : _gemm_mt_residual;
         const bool mt_ok = prefill_fmt ? _prefill_gemm_mt_pf : _prefill_gemm_mt;
+        // ---- MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2) ----------
+        // The smallest bucket >= rows, so a 3/5/7-row verify runs the 4/8/8 kernel
+        // with the ragged tail rows clamped (and never written). Placed BEFORE every
+        // other prefill realization on purpose: native tensor-core, VK cooperative
+        // matrix and the DP4A/DSL MT GEMM all require rows >= 16
+        // (qwen_native_gemm_min_rows / qwen_vk_coopmat_gemm_min_rows), so 2..8 can
+        // never reach them, and the mt GEMM would stream the weight slab once per
+        // 16-row stripe for a 2..8-row verify batch. A planning failure is a real
+        // error (create() proved the geometry for every projection weight), never a
+        // silent fallback in the middle of a verify step.
+        const bool mr_ok = prefill_fmt ? _multirow_gemv_pf : _multirow_gemv;
+        if (mt_ok && mr_ok && rows >= d::qwen_multirow_gemv_min_rows &&
+            rows <= d::qwen_multirow_gemv_max_rows) {
+            const auto bucket = d::qwen_multirow_gemv_bucket_index(rows);
+            const auto mr = d::qwen_multirow_gemv_buckets[bucket];
+            auto planned_mr = d::plan_qwen35_gemv_multirow_dispatch(
+                rows, n, k, prefill_fmt ? _prefill_format : _format, group, mr);
+            if (!planned_mr.ok()) { return planned_mr.status; }
+            if (planned_mr.value->empty()) { return Status::success(); }
+            const uint32_t mr_threads = d::qwen_dispatch_threads(*planned_mr.value);
+            if (residual != nullptr) {
+                batch << (prefill_fmt ? _gemv_mr_pf_residual[bucket] : _gemv_mr_residual[bucket])(
+                                 x.view(), wv, scales, res, y.view(), rows, n, k, group)
+                             .dispatch(mr_threads);
+            } else {
+                batch << (prefill_fmt ? _gemv_mr_pf[bucket] : _gemv_mr[bucket])(
+                                 x.view(), wv, scales, res, y.view(), rows, n, k, group)
+                             .dispatch(mr_threads);
+            }
+            _multirow_gemv_launches++;
+            return Status::success();
+        }
         // ---- EXPERIMENTAL CUDA native-Tile typed-FP8 prefill GEMM ----------------
         // Strictly opt-in: `_cuda_tile_gemm.valid()` is true ONLY when the caller set
         // QwenEngineOptions::cuda_tile_fp8_prefill and create() passed the whole gate
@@ -2085,10 +2909,31 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                            "CUDA native Tile FP8 prefill GEMM dispatch failed", std::move(tile_error));
             }
             batch << std::move(command);
-            _cuda_tile_gemm_launches++;
-            return Status::success();
-        }
-        if (mt_ok) {
+_cuda_tile_gemm_launches++;
+              return Status::success();
+          }
+          // ---- VK COOPERATIVE-MATRIX prefill GEMM (plan P0-2 step 3) ----------------
+          // Same eligibility rule as the CUDA tensor-core arm (rows >= 16, N >= 256,
+          // a format with a realization), dispatched through the SAME x / packed w /
+          // scales / residual / y views: no repack, no host staging. A nullptr command
+          // is an ENGINE ERROR, not a fallback - create() proved the geometry.
+          if (_vk_coopmat_gemm.valid() && rows >= d::qwen_vk_coopmat_gemm_min_rows &&
+              d::qwen_vk_coopmat_gemm_prefers_columns(n) &&
+              d::qwen_vk_coopmat_gemm_supported_format(tile_format)) {
+              luisa::string vk_error;
+              auto command = _vk_coopmat_gemm.build_dispatch(
+                  residual != nullptr, x.view(), wv, scales, res, y.view(),
+                  rows, n, k, &vk_error);
+              if (command == nullptr) {
+                  return err(StatusCode::internal_error,
+                             "VK cooperative-matrix prefill GEMM dispatch failed",
+                             std::move(vk_error));
+              }
+              batch << std::move(command);
+              _vk_coopmat_launches++;
+              return Status::success();
+          }
+          if (mt_ok) {
             auto planned = d::plan_qwen35_gemm_mt_dispatch(rows, n, k,
                                                            prefill_fmt ? _prefill_format : _format,
                                                            group, _gemm_mt_cfg);
@@ -2101,8 +2946,10 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
             // narrow N = 32 gate/alpha/beta pair, see qwen_native_gemm_min_columns).
             if (_native_gemm.valid() && rows >= d::qwen_native_gemm_min_rows &&
                 d::qwen_native_gemm_prefers_columns(n) &&
-                // The native tensor-core GEMM implements BF16/FP8 only: it may
-                // consume the FP8 PREFILL copy (plan option (c)) but never W4.
+                // The native tensor-core GEMM implements BF16, FP8 E4M3 and Q8_0 (plan P0-1:
+                // three Q8_0 realizations, selected by the config's q8_mode); it may consume
+                // the FP8 PREFILL copy (plan option (c)) or a Q8_0 single-copy session, but
+                // never W4.
                 d::qwen_native_gemm_supported_format(prefill_fmt ? _prefill_format : _format)) {
                 luisa::string native_error;
                 auto command = _native_gemm.build_dispatch(
@@ -2114,12 +2961,49 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                 }
                 batch << std::move(command);
                 _native_gemm_launches++;
-                return Status::success();
-            }
-            if (residual != nullptr) {
-                batch << gemm_mt_residual_shader(x.view(), wv, scales, res, y.view(),
-                                                 rows, n, k, group, mt_plan.column_blocks)
-                             .dispatch(mt_plan.total_x, mt_plan.total_y);
+                // Plan P0-1: attribute the launch to the realization that ran, so a report can
+                // never claim an arm the session did not dispatch.
+                if (_native_gemm.is_q8()) {
+                    const auto ran = _native_gemm.q8_mode_for_rows(rows);
+                    _native_q8_last_mode = d::qwen_native_q8_mode_name(ran);
+                    switch (ran) {
+                        case d::QwenNativeQ8Mode::dp4a: _native_q8_dp4a_launches++; break;
+                        case d::QwenNativeQ8Mode::int8_mma: _native_q8_int8_mma_launches++; break;
+                        case d::QwenNativeQ8Mode::bf16_widen: _native_q8_widen_launches++; break;
+                        default: break;
+                    }
+                }
+return Status::success();
+              }
+              // ---- VK DP4A Q8_0 MT prefill GEMM (plan P0-2 step 2) ------------------
+              // The Q8_0 arm when cooperative matrices are off/unavailable: one
+              // `dsl::dot4x8` per packed word, the activation tile quantized once per
+              // 32-element block into shared memory. Same ten-argument ABI, its own
+              // 2D plan (column blocks on x, 64-row blocks on y).
+              if (_prefill_gemm_dp4a && rows >= d::qwen_vk_coopmat_gemm_min_rows &&
+                  (prefill_fmt ? _prefill_format : _format) == d::QwenWeightFormat::q8_0) {
+                  auto planned_dp4a = d::plan_qwen35_gemm_mt_dp4a_dispatch(
+                      rows, n, k, d::QwenWeightFormat::q8_0, group, _gemm_dp4a_cfg);
+                  if (!planned_dp4a.ok()) { return planned_dp4a.status; }
+                  const auto &dp4a_plan = *planned_dp4a.value;
+                  if (dp4a_plan.empty()) { return Status::success(); }
+                  if (residual != nullptr) {
+                      batch << _gemm_dp4a_residual(x.view(), wv, scales, res, y.view(),
+                                                   rows, n, k, group,
+                                                   dp4a_plan.column_blocks)
+                                   .dispatch(dp4a_plan.total_x, dp4a_plan.total_y);
+                  } else {
+                      batch << _gemm_dp4a(x.view(), wv, scales, res, y.view(),
+                                          rows, n, k, group, dp4a_plan.column_blocks)
+                                   .dispatch(dp4a_plan.total_x, dp4a_plan.total_y);
+                  }
+                  _vk_dp4a_launches++;
+                  return Status::success();
+              }
+              if (residual != nullptr) {
+                  batch << gemm_mt_residual_shader(x.view(), wv, scales, res, y.view(),
+                                                   rows, n, k, group, mt_plan.column_blocks)
+                               .dispatch(mt_plan.total_x, mt_plan.total_y);
             } else {
                 batch << gemm_mt_shader(x.view(), wv, scales, res, y.view(),
                                         rows, n, k, group, mt_plan.column_blocks)
@@ -2355,6 +3239,11 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
   // argument-invariant and the static CUDA graph needs no update. rows > 1 keeps the
   // ordinary projections (native tensor-core / DSL MT / reference GEMM untouched).
   const bool merged_proj = rows == 1u && _merged_decode && lw.merged_attn != nullptr;
+  // MULTI-BUFFER fused projection arm (plan.md P2-1 item 2). `_attn_qkv_fused` is a
+  // create-time fact (the kernel compiled), so the recorded body stays
+  // argument-invariant for the static CUDA graph; rows > 1 keeps the ordinary
+  // projections (native tensor-core / DSL MT / reference GEMM untouched).
+  const bool fused_proj = rows == 1u && _attn_qkv_fused && !_calibration_active;
   if (merged_proj) {
       batch.annotate(lw.p_merged_proj);
       auto planned = d::plan_qwen35_merged_attn_gemv_dispatch(
@@ -2365,6 +3254,27 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                                  mp.scales ? mp.scales.view() : _dummy_f.view(),
                                  _attn_proj_q.view(), _attn_proj_k.view(), _attn_proj_v.view(),
                                  _cfg.hidden, _decode_group, lw.merged_q_rows, lw.merged_kv_rows)
+                   .dispatch(d::qwen_dispatch_threads(*planned.value));
+  } else if (fused_proj) {
+      // MULTI-BUFFER fused Q+K+V (plan.md P2-1): ONE launch over the three separate
+      // packed projections, each warp writing straight into its own destination. The
+      // per-output dot is the unmerged decode GEMV's own realization, so the result
+      // is bit-identical to the three project() launches below (and unlike the
+      // offline merge it needs no merged matrix and covers W4).
+      batch.annotate(lw.p_merged_proj);
+      auto planned = d::plan_qwen35_fused_attn_qkv_gemv_dispatch(
+          _cfg.attn_q_proj_n(), _cfg.attn_kv_n(), _cfg.hidden, _format, _decode_group);
+      if (!planned.ok()) { return planned.status; }
+      batch << _gemv_fused_attn_qkv(_normed.view(),
+                                    packed_view_of(*lw.attn_q),
+                                    lw.attn_q->scales ? scales_view_of(*lw.attn_q) : _dummy_f.view(),
+                                    packed_view_of(*lw.attn_k),
+                                    lw.attn_k->scales ? scales_view_of(*lw.attn_k) : _dummy_f.view(),
+                                    packed_view_of(*lw.attn_v),
+                                    lw.attn_v->scales ? scales_view_of(*lw.attn_v) : _dummy_f.view(),
+                                    _attn_proj_q.view(), _attn_proj_k.view(), _attn_proj_v.view(),
+                                    _cfg.hidden, _decode_group,
+                                    _cfg.attn_q_proj_n(), _cfg.attn_kv_n())
                    .dispatch(d::qwen_dispatch_threads(*planned.value));
   } else {
       if (auto s = project(batch, _normed, *lw.attn_q, _attn_proj_q, rows, nullptr, "proj"); !s.ok()) { return s; }
@@ -2378,8 +3288,38 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     // position: the capacity/int32 bounds it checks are monotone in the position,
     // so an upper bound at capture time covers every later token.
     if (auto s = d::validate_qwen_attn_prepare_inputs(rows, _cfg, pos0, _max_context, true); !s.ok()) { return s; }
+    // INLINE PACKED BF16 KV APPEND (plan.md P2-1 item 4): `_attn_prepare_inline_bf16`
+    // is a create-time fact (the BF16 word-view pair compiled for the model
+    // geometry), so the recorded body stays argument-invariant and the static CUDA
+    // graph needs no update. Everything below is unchanged when it is false.
+    const bool inline_bf16_append = _attn_prepare_model && _attn_prepare_inline_bf16;
     {
-        if (_attn_prepare_model) {
+        if (inline_bf16_append) {
+            // Same op and same arithmetic as the element-view prepare below, except
+            // that K/V are appended INSIDE this launch through the 32-bit WORD views
+            // (one warp shuffle per code pair, the even lane packs and stores the
+            // word), so no separate packed-append launch is recorded.
+            if (auto s = d::validate_qwen35_attn_prepare_model_inputs(rows, _cfg, pos0, _max_context); !s.ok()) { return s; }
+            auto plan = d::plan_qwen35_attn_prepare_model_dispatch(rows);
+            if (!plan.ok()) { return plan.status; }
+            const auto kw = _kv_cache.k_word_view(slot);
+            const auto vw = _kv_cache.v_word_view(slot);
+            if (device_state) {
+                batch << _attn_prepare_model_bf16_dev_sh(_attn_proj_q.view(), _attn_proj_k.view(), _attn_proj_v.view(),
+                                                         lw.attn_q_norm->f32.view(), lw.attn_k_norm->f32.view(),
+                                                         _attn_q.view(), _attn_gate.view(), _attn_k.view(), _attn_v.view(),
+                                                         kw, vw, _dev_state.view(),
+                                                         rows, _cfg.rope_theta, _cfg.norm_eps, _max_context)
+                             .dispatch(d::qwen_dispatch_threads(*plan.value));
+            } else {
+                batch << _attn_prepare_model_bf16_sh(_attn_proj_q.view(), _attn_proj_k.view(), _attn_proj_v.view(),
+                                                     lw.attn_q_norm->f32.view(), lw.attn_k_norm->f32.view(),
+                                                     _attn_q.view(), _attn_gate.view(), _attn_k.view(), _attn_v.view(),
+                                                     kw, vw,
+                                                     rows, _cfg.rope_theta, _cfg.norm_eps, pos0, _max_context)
+                         .dispatch(d::qwen_dispatch_threads(*plan.value));
+            }
+        } else if (_attn_prepare_model) {
             // Model-specialized prepare (opt_plan/09 N3.2): compile-time head_dim 256 /
             // rope_dim 64 / 16 q / 4 kv heads, one register cache per lane, one RoPE
             // pair per lane. Same append semantics, same layout, same guarded no-op on
@@ -2462,7 +3402,7 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                                           rows, kvh, hd, pos0, _max_context)
                     .dispatch(d::qwen_dispatch_threads(*append_plan.value));
           }
- } else if (_kv_packed_append) {
+ } else if (_kv_packed_append && !inline_bf16_append) {
      // Packed BF16: one thread per 32-bit word, both codes in the same thread.
      const auto append_plan = d::plan_qwen_kv_append_packed_dispatch(rows, kvh, hd, _kv_storage);
      if (!append_plan.ok()) { return append_plan.status; }
@@ -2495,6 +3435,43 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
               auto combine_plan = d::plan_qwen_attn_decode_combine_dispatch(_attn_split_cfg);
               if (!combine_plan.ok()) { return combine_plan.status; }
               if (auto s = d::validate_qwen_attn_decode_split_inputs(kv_len, _max_context, _attn_split_cfg); !s.ok()) { return s; }
+              if (_attn_decode_unified) {
+                  // UNIFIED short+long attention (plan.md P2-1 item 5): ONE static grid
+                  // serves kv_len < threshold (the per-q_head arm, one block per kv_head)
+                  // and kv_len >= threshold (the split-KV arm, partials + combine), so the
+                  // step records 2 launches per layer instead of 3. `_attn_decode_unified`
+                  // is a create-time fact and every kernel below carries the SAME
+                  // compile-time threshold, so a captured graph crosses it with no update.
+                  auto unified_plan = d::plan_qwen_attn_decode_unified_dispatch(_attn_split_cfg);
+                  if (!unified_plan.ok()) { return unified_plan.status; }
+                  batch.annotate(lw.p_attn_core);
+                  if (device_state) {
+                      batch << _attn_decode_unified_dev_sh(_attn_q.view(), kc, vc, ksc, vsc,
+                                                           _attn_partial_acc.view(), _attn_partial_ml.view(),
+                                                           _attn_gate.view(), _attn_out.view(),
+                                                           _dev_state.view(), _cfg.attn_scale(), _max_context)
+                            .dispatch(d::qwen_dispatch_threads(*unified_plan.value));
+                  } else {
+                      batch << _attn_decode_unified_sh(_attn_q.view(), kc, vc, ksc, vsc,
+                                                       _attn_partial_acc.view(), _attn_partial_ml.view(),
+                                                       _attn_gate.view(), _attn_out.view(),
+                                                       kv_len, _cfg.attn_scale(), _max_context)
+                            .dispatch(d::qwen_dispatch_threads(*unified_plan.value));
+                  }
+                  // The combine kernel keeps its own `n_keys >= threshold` guard, so
+                  // below the threshold it is a recorded no-op and the unified kernel's
+                  // short arm owns `out`.
+                  batch.annotate(lw.p_attn_combine);
+                  if (device_state) {
+                      batch << _attn_decode_combine_dev(_attn_partial_acc.view(), _attn_partial_ml.view(),
+                          _attn_gate.view(), _attn_out.view(), _dev_state.view(), _max_context)
+                          .dispatch(d::qwen_dispatch_threads(*combine_plan.value));
+                  } else {
+                      batch << _attn_decode_combine(_attn_partial_acc.view(), _attn_partial_ml.view(),
+                          _attn_gate.view(), _attn_out.view(), kv_len, _max_context)
+                          .dispatch(d::qwen_dispatch_threads(*combine_plan.value));
+                  }
+              } else {
               batch.annotate(lw.p_attn_core);
               if (device_state) {
                   batch << _attn_decode_dev(_attn_q.view(), _attn_gate.view(), kc, vc, ksc, vsc, _attn_out.view(),
@@ -2523,7 +3500,8 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
               } else {
                   batch << _attn_decode_combine(_attn_partial_acc.view(), _attn_partial_ml.view(),
                       _attn_gate.view(), _attn_out.view(), kv_len, _max_context)
-                      .dispatch(d::qwen_dispatch_threads(*combine_plan.value));
+.dispatch(d::qwen_dispatch_threads(*combine_plan.value));
+                  }
               }
           } else {
             batch.annotate(lw.p_attn_core);
@@ -2543,7 +3521,31 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
       // kernel below, dispatched as a native command. A nullptr command is a real
       // error, not a fallback: create() proved the geometry and every input is
       // re-validated here with the DSL kernels' own contract.
-      if (_native_attn.valid() && d::qwen_native_attn_prefers_rows(rows)) {
+      // Vulkan cooperative-matrix FlashAttention (plan.md P1-1). Same buffers, causal
+        // window, cache layout and sigmoid gate as the DSL tiled kernel below; the bucket
+        // of the measured S table is picked from kv_len here, so the whole policy is one
+        // call. A nullptr command is a real error, not a fallback.
+        if (_vk_coopmat_attn.valid() && !_kv_fp8_append &&
+            d::qwen_vk_coopmat_attn_prefers_rows(rows)) {
+            const auto bucket = d::qwen_vk_attn_bucket_for(kv_len);
+            if (auto s = d::validate_qwen_vk_coopmat_attn_inputs(rows, pos0, kv_len, _max_context,
+                                                                _vk_coopmat_attn.config(bucket));
+                !s.ok()) {
+                return s;
+            }
+            luisa::string vk_attn_error;
+            auto command = _vk_coopmat_attn.build_dispatch(
+                bucket, _attn_q.view(), _attn_gate.view(), kc, vc, _attn_out.view(),
+                rows, _cfg.attn_scale(), pos0, kv_len, _max_context, &vk_attn_error);
+            if (command == nullptr) {
+                return err(StatusCode::internal_error,
+                           "VK cooperative-matrix attention dispatch failed",
+                           std::move(vk_attn_error));
+            }
+            batch.annotate(lw.p_attn_core);
+            batch << std::move(command);
+            _vk_coopmat_attn_launches++;
+        } else if (_native_attn.valid() && d::qwen_native_attn_prefers_rows(rows)) {
           if (auto s = d::validate_qwen_native_attn_inputs(rows, pos0, kv_len, _max_context,
                                                           _native_attn.config()); !s.ok()) {
               return s;
@@ -2615,6 +3617,14 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     // per-layer build-time fact: the recorded body stays argument-invariant for the static
     // CUDA graph, and prefill (rows > 1) keeps the ordinary per-projection path.
     const bool merged_proj = rows == 1u && _merged_decode && lw.merged_gdn != nullptr;
+    // MULTI-BUFFER fused GDN input projection + gates (plan.md P2-1 item 1): ONE
+    // launch over the four SEPARATE packed projections (qkv | z | alpha | beta), each
+    // warp writing its scalar into the segment's real destination. `_gdn_in_fused` is
+    // a create-time fact (the kernel compiled for this format/geometry), so the
+    // recorded body stays argument-invariant for the static CUDA graph. It replaces
+    // the qkv GEMV, the z GEMV AND the fused alpha/beta gate launch, and its per-row
+    // dot is the unmerged realization, so the results are bit-identical.
+    const bool fused_gdn_in = !merged_proj && rows == 1u && _gdn_in_fused && !_calibration_active;
     if (merged_proj) {
         batch.annotate(lw.p_merged_proj);
         auto planned = d::plan_qwen35_merged_gdn_gemv_dispatch(
@@ -2631,14 +3641,40 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                                   lw.merged_qkv_rows, lw.merged_z_rows, lw.merged_gate_heads,
                                   _cfg.softplus_threshold)
                     .dispatch(d::qwen_dispatch_threads(*planned.value));
+    } else if (fused_gdn_in) {
+        // Same arithmetic, four separate weight buffers: qkv rows -> _proj_a,
+        // z rows -> _proj_b, alpha/beta rows -> g/beta through the fused gate
+        // epilogue, so the alpha/beta GEMVs AND the gate launch below are replaced.
+        batch.annotate(lw.p_merged_proj);
+        auto planned = d::plan_qwen35_fused_gdn_in_gemv_dispatch(
+            _cfg.gdn_qkv_n(), _cfg.gdn_v_n(), _cfg.gdn_v_heads, _cfg.hidden, _format,
+            _decode_group);
+        if (!planned.ok()) { return planned.status; }
+        batch << _gemv_fused_gdn_in(_normed.view(),
+                                    packed_view_of(*lw.gdn_qkv),
+                                    lw.gdn_qkv->scales ? scales_view_of(*lw.gdn_qkv) : _dummy_f.view(),
+                                    packed_view_of(*lw.gdn_gate),
+                                    lw.gdn_gate->scales ? scales_view_of(*lw.gdn_gate) : _dummy_f.view(),
+                                    packed_view_of(*lw.gdn_alpha),
+                                    lw.gdn_alpha->scales ? scales_view_of(*lw.gdn_alpha) : _dummy_f.view(),
+                                    packed_view_of(*lw.gdn_beta),
+                                    lw.gdn_beta->scales ? scales_view_of(*lw.gdn_beta) : _dummy_f.view(),
+                                    lw.gdn_a->f32.view(), lw.gdn_dt_bias->f32.view(),
+                                    _proj_a.view(), _proj_b.view(),
+                                    _gdn_beta.view(), _gdn_g.view(),
+                                    _cfg.hidden, _decode_group,
+                                    _cfg.gdn_qkv_n(), _cfg.gdn_v_n(), _cfg.gdn_v_heads,
+                                    _cfg.softplus_threshold)
+                  .dispatch(d::qwen_dispatch_threads(*planned.value));
     } else {
         if (auto s = project(batch, _normed, *lw.gdn_qkv, _proj_a, rows, nullptr, "proj"); !s.ok()) { return s; }
         if (auto s = project(batch, _normed, *lw.gdn_gate, _proj_b, rows, nullptr, "proj"); !s.ok()) { return s; }
     }
     // z
-    if (merged_proj) {
-        // The alpha/beta GEMVs and the fused gate epilogue are inside the merged launch
-        // above; the raw alpha/beta scratch buffers are deliberately not written.
+    if (merged_proj || fused_gdn_in) {
+        // The alpha/beta GEMVs and the fused gate epilogue are inside the merged /
+        // multi-buffer launch above; the raw alpha/beta scratch buffers are
+        // deliberately not written.
     } else if (rows == 1u && _decode_specialized) {
         batch.annotate(lw.p_gates);
         auto plan = d::plan_qwen_gdn_decode_gates_dispatch(vh, _cfg.hidden, _format, _decode_group);
@@ -2699,7 +3735,7 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
          }
      }
  }
- if (rows == 1u && _decode_specialized && _decode_packed) {
+ if (rows == 1u && _decode_specialized && _decode_packed && !merged_proj && !fused_gdn_in) {
      // 128-bit realization of the same T=1 alpha/beta fusion (opt_plan/09 N2).
      batch.annotate(lw.p_gates);
      const auto elems = d::qwen_packed_vec_elements(_format);
@@ -2716,7 +3752,7 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                                       _gdn_beta.view(), _gdn_g.view(),
                                       _cfg.hidden, vh, _decode_group, _cfg.softplus_threshold, vecs)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
- } else if (rows != 1u || !_decode_specialized) {
+ } else if ((rows != 1u || !_decode_specialized) && !merged_proj && !fused_gdn_in) {
 // Reference gates: beta = sigmoid(b), g = ssm_a*softplus(a+dt_bias).
      batch.annotate(lw.p_gates);
      auto plan = d::plan_qwen_gdn_gates_dispatch(rows, vh);
@@ -2770,7 +3806,33 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                                  _gdn_beta.view(), _gdn_g.view(), state.view(), _gdn_out.view(),
                                  rows, vh, hd, qkh, v_offset)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
-    } else if (rows > 1u && _gdn_wy_ut_active) {
+    } else if (rows > 1u && _native_gdn.valid() &&
+                 rows >= d::qwen_native_gdn_min_rows) {
+          // CUDA tensor-core WY/UT recurrence (plan P1-2). Same buffers, same five
+          // scalars and the same in-place state as the DSL recurrent kernel below, so
+          // the numerical contract (and the differential test) is unchanged; the
+          // dispatch is one native command over v_heads * head_dim/vslice blocks that
+          // sweep the whole chunk, i.e. it also replaces the per-token loop of the
+          // fallback. `_gdn_w`/`_gdn_vnew` are NOT touched, which is why
+          // prefill_prefers_large_chunk() can stay on the large-chunk rule.
+          if (auto s = d::validate_qwen_native_gdn_inputs(rows, vh, qkh, hd, v_offset,
+                                                          _native_gdn.config());
+              !s.ok()) {
+              return s;
+          }
+          batch.annotate(lw.p_recurrent);
+          luisa::string error;
+          auto command = _native_gdn.build_dispatch(
+              _gdn_q.view(), _gdn_k.view(), _gdn_conv.view(), _gdn_beta.view(),
+              _gdn_g.view(), state.view(), _gdn_out.view(),
+              rows, vh, hd, qkh, v_offset, &error);
+          if (command == nullptr) {
+              return err(StatusCode::internal_error,
+                         "native tensor GDN dispatch failed", std::move(error));
+          }
+          batch << std::move(command);
+          _native_gdn_launches++;
+      } else if (rows > 1u && _gdn_wy_ut_active) {
         if (auto s = d::validate_qwen_gdn_chunk_inputs(rows, vh, qkh, hd); !s.ok()) { return s; }
         if (d::qwen_gdn_chunk_shared_bytes() > 32ull * 1024ull) {
             return err(StatusCode::unsupported, "WY/UT chunk-64 shared-memory budget exceeded");
@@ -2857,17 +3919,85 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                              lw.ffn_up->packed.view(), us, _ffn_act.view(),
                              ffn, hidden, _decode_group)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
-    } else {
-        // Reference/prefill route: separate gate/up projections and SwiGLU.
-        if (auto s = project(batch, _normed, *lw.ffn_gate, _ffn_gate, rows, nullptr, "proj"); !s.ok()) { return s; }
-        if (auto s = project(batch, _normed, *lw.ffn_up, _ffn_up, rows, nullptr, "proj"); !s.ok()) { return s; }
-        batch.annotate(lw.p_swiglu);
-        const uint32_t count = rows * ffn;
-        auto plan = d::plan_qwen_swiglu_dispatch(count);
-        if (!plan.ok()) { return plan.status; }
-        batch << _swiglu(_ffn_gate.view(), _ffn_up.view(), _ffn_act.view(), count)
-                  .dispatch(d::qwen_dispatch_threads(*plan.value));
-    }
+} else {
+          // ---- FUSED FFN gate+up prefill GEMM with the SwiGLU epilogue (P1-3) ------
+          // ONE launch computes both projections of the FFN pair and applies
+          // `silu(gate_row) * up_row` in its epilogue, instead of two GEMMs plus the
+          // separate SwiGLU pass: the activation tile is staged once, the two
+          // [rows, ffn] intermediates never round-trip through global memory and two
+          // launches per layer disappear.
+          //
+          // Eligibility is the MEASURED envelope of the accelerator it rides on plus
+          // the fact that this session really compiled the fused kernel (has_swiglu()),
+          // so `false` here is the documented fallback and never a half-applied mode:
+          //  * prefill rows (rows > 1) that the GEMM family serves (>= 16) and a wide
+          //    enough FFN (>= 256, the same rule the prefill GEMM uses),
+          //  * the CUDA native tensor-core GEMM with its fused kernel (BF16 / FP8 E4M3
+          //    / Q8_0 bf16_widen), or the VK cooperative-matrix one,
+          //  * no CUDA native-Tile prefill override: that route owns its own GEMM, and
+          //    silently fusing around it would make the report a lie.
+          const bool native_fused = _native_gemm.valid() && _native_gemm.has_swiglu() &&
+                                    rows >= d::qwen_native_gemm_min_rows &&
+                                    d::qwen_native_gemm_prefers_columns(ffn);
+          // The Vulkan arm additionally needs the measured/forced decision taken at
+          // create (`_fused_ffn_prefill_vk`), see qwen_vk_coopmat_swiglu_is_default.
+          const bool vk_fused = _fused_ffn_prefill_vk && _vk_coopmat_gemm.valid() &&
+                                _vk_coopmat_gemm.has_swiglu() &&
+                                rows >= d::qwen_vk_coopmat_gemm_min_rows &&
+                                d::qwen_vk_coopmat_gemm_prefers_columns(ffn);
+          if (_fused_ffn_prefill && rows > 1u && !_cuda_tile_gemm.valid() &&
+              (native_fused || vk_fused)) {
+              // Plan option (c): a dual-copy session consumes the 8-BIT PREFILL copy,
+              // exactly like project() does - one resolution point, same pointers.
+              const QwenDeviceTensor *wg = lw.ffn_gate;
+              const QwenDeviceTensor *wu = lw.ffn_up;
+              if (_dual_prefill) {
+                  wg = lw.pf.ffn_gate;
+                  wu = lw.pf.ffn_up;
+                  if (wg == nullptr || wu == nullptr) {
+                      return invalid("dual-copy W4 session has no prefill partner for the FFN pair",
+                                     lw.ffn_gate->name);
+                  }
+              }
+              // The calibration statistics must see the same activation the fused
+              // kernel reads, so the two accumulators are recorded here exactly as the
+              // two project() calls would have done (the identity is the DECODE tensor).
+              if (auto s = record_calibration(batch, _normed, *lw.ffn_gate, rows, hidden); !s.ok()) { return s; }
+              if (auto s = record_calibration(batch, _normed, *lw.ffn_up, rows, hidden); !s.ok()) { return s; }
+              batch.annotate(lw.p_swiglu);
+              const auto gs = wg->scales ? scales_view_of(*wg) : _dummy_f.view();
+              const auto us = wu->scales ? scales_view_of(*wu) : _dummy_f.view();
+              luisa::string error;
+              auto command = native_fused
+                                 ? _native_gemm.build_swiglu_dispatch(
+                                       _normed.view(), packed_view_of(*wg), gs,
+                                       packed_view_of(*wu), us, _ffn_act.view(),
+                                       rows, ffn, hidden, &error)
+                                 : _vk_coopmat_gemm.build_swiglu_dispatch(
+                                       _normed.view(), packed_view_of(*wg), gs,
+                                       packed_view_of(*wu), us, _ffn_act.view(),
+                                       rows, ffn, hidden, &error);
+              if (command == nullptr) {
+                  // create() proved the geometry and the kernel, so a nullptr here is a
+                  // real engine error, not a fallback: silently running the 3-launch
+                  // chain would make the reported path a lie.
+                  return err(StatusCode::internal_error,
+                             "fused FFN gate+up SwiGLU dispatch failed", std::move(error));
+              }
+              batch << std::move(command);
+              _fused_ffn_prefill_launches++;
+          } else {
+              // Reference/prefill route: separate gate/up projections and SwiGLU.
+              if (auto s = project(batch, _normed, *lw.ffn_gate, _ffn_gate, rows, nullptr, "proj"); !s.ok()) { return s; }
+              if (auto s = project(batch, _normed, *lw.ffn_up, _ffn_up, rows, nullptr, "proj"); !s.ok()) { return s; }
+              batch.annotate(lw.p_swiglu);
+              const uint32_t count = rows * ffn;
+              auto plan = d::plan_qwen_swiglu_dispatch(count);
+              if (!plan.ok()) { return plan.status; }
+              batch << _swiglu(_ffn_gate.view(), _ffn_up.view(), _ffn_act.view(), count)
+                        .dispatch(d::qwen_dispatch_threads(*plan.value));
+          }
+      }
     // Down projection with residual: hidden = hidden + down(act).
     if (auto s = project(batch, _ffn_act, *lw.ffn_down, _hidden, rows, &_hidden, "proj_res"); !s.ok()) { return s; }
     return Status::success();
@@ -2893,7 +4023,24 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     // commands and keeping decode graphs free of host-upload staging.
     // Embedding gather: hidden = table[ids].
     batch.annotate("embedding");
-    {
+    // FUSED embedding gather + layer-0 input RMSNorm + residual snapshot (plan.md
+    // P2-1): ONE launch writes the pre-norm residual stream AND the normalized
+    // layer-0 input, so neither the gathered row nor its sum of squares round-trips
+    // through global memory. Bit-identical to the pair it replaces (same per-thread
+    // element order, same warp+block reduction, same rsqrt(mean+eps)*w epilogue), and
+    // it is armed only when the register RMSNorm specialization compiled for this
+    // hidden size -- otherwise the two launches below stay exactly as they were.
+    const bool fused_embedding_norm = _layers > 0u && _embedding_rmsnorm;
+    if (fused_embedding_norm) {
+        auto plan = d::plan_qwen35_embedding_rmsnorm_dispatch(rows, hidden, 256u);
+        if (!plan.ok()) { return plan.status; }
+        const auto emb_scales = _token_embd->scales ? _token_embd->scales.view() : _dummy_f.view();
+        batch << _embedding_rmsnorm_sh(_ids.view(), _token_embd->packed.view(), emb_scales,
+                                      _layer_weights[0].attn_norm->f32.view(),
+                                      _normed.view(), _residual.view(),
+                                      rows, hidden, _cfg.vocab, _decode_group, _cfg.norm_eps)
+                      .dispatch(d::qwen_dispatch_threads(*plan.value));
+    } else {
         auto plan = d::plan_qwen_embedding_dispatch(rows, hidden);
         if (!plan.ok()) { return plan.status; }
         const auto scales = _token_embd->scales ? _token_embd->scales.view() : _dummy_f.view();
@@ -2907,8 +4054,11 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
         // writes the ORIGINAL hidden values to _residual during its sum pass,
         // then normalizes those exact values into _normed. This replaces two
         // launches and removes one full activation read.
-        batch.layer(l).annotate(lw.p_input_norm);
-        {
+        // Layer 0 is skipped when the fused embedding+RMSNorm launch above already
+        // produced _residual AND _normed for it.
+        batch.layer(l);
+        if (!(fused_embedding_norm && l == 0u)) {
+            batch.annotate(lw.p_input_norm);
             auto plan = d::plan_qwen35_rmsnorm_dispatch(rows, hidden, 256u);
             if (!plan.ok()) { return plan.status; }
             batch << _rmsnorm_snapshot(_hidden.view(), lw.attn_norm->f32.view(), _dummy_f.view(),
@@ -2979,16 +4129,56 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
 // ---------------------------------------------------------------------------
 // prefill
 // ---------------------------------------------------------------------------
+[[nodiscard]] bool QwenDslEngine::prefill_prefers_large_chunk() const noexcept {
+    // Plan P0-3. The LARGE-chunk rule is taken when the prefill projection GEMM
+    // really is a tensor-core kernel that keeps scaling with rows (_native_gemm, or
+    // the opt-in Tile arm) AND the prompt does not take the GDN WY/UT realization
+    // (its serial 64-token sub-chunks want short activations, and it is only
+    // selected above the measured crossover). Everything else - the Tile engine,
+    // the FP32 DSL MT GEMM, WY/UT - keeps the small-chunk rule, whose 64-row floor
+    // and rows/4 growth are what those kernels were measured to need.
+    // Plan P0-2 adds the Vulkan cooperative-matrix prefill GEMM to the same list: it
+    // is a real tensor-core kernel (16x16x16 BF16 configurations) whose weight-tile
+    // reuse grows with the chunk, so a Vulkan session that dispatches it takes the
+    // large-chunk rule too (up to prefill_chunk_max).
+    // The DP4A Q8_0 GEMM is in the same class: it re-reads the weight tile once per
+    // 64-row block (its BM), so its weight traffic is weight_bytes * ceil(rows / 64)
+    // and the large-chunk rule is exactly what it wants too (measured: 64-row chunks
+    // 942 ms -> one 1024-row chunk on the same prompt).
+    return (_native_gemm.valid() || _cuda_tile_gemm.valid() || _vk_coopmat_gemm.valid() ||
+            _prefill_gemm_dp4a) &&
+           !_gdn_wy_ut_active;
+}
+
 [[nodiscard]] uint32_t QwenDslEngine::prefill_chunk_for(uint64_t rows) const noexcept {
     if (!_prefill_chunk_adaptive) { return _prefill_chunk; }
+    const bool prefer_large_chunk = prefill_prefers_large_chunk();
     const auto plan = d::qwen_plan_prefill_chunks(rows, _prefill_chunk_max,
-                                                  _prefill_chunk_backend_limit);
+    _prefill_chunk_backend_limit, prefer_large_chunk);
     // Never exceed the workspace row capacity sized at create().
     return std::max(1u, std::min(plan.chunk, _prefill_chunk));
 }
 
-[[nodiscard]] Status QwenDslEngine::prefill(Stream &stream, luisa::span<const uint32_t> prompt_tokens,
-                                            luisa::vector<float> &logits_out) {
+[[nodiscard]] Status QwenDslEngine::prefill(Stream &stream,
+                                                 luisa::span<const uint32_t> prompt_tokens,
+                                                 luisa::vector<float> &logits_out) {
+      if (auto s = prefill_resident(stream, prompt_tokens); !s.ok()) { return s; }
+      // Download the resident logits (single synchronize at the end) through the
+      // SELECTED realization: pinned staging when PinnedMemoryExt is available and
+      // selected, otherwise the same pageable copy as before.
+      const auto total = static_cast<uint32_t>(prompt_tokens.size());
+      auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
+                                    QwenBenchmarkPhase::prefill, total - 1u, 1u};
+      batch.layer(UINT32_MAX).set_context(QwenBenchmarkPhase::prefill, total - 1u, 1u);
+      if (auto s = download_logits(stream, batch, logits_out); !s.ok()) {
+          _has_session = false;
+          return s;
+      }
+      return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::prefill_resident(
+    Stream &stream, luisa::span<const uint32_t> prompt_tokens) {
     if (prompt_tokens.empty()) { return invalid("prefill prompt must be nonempty"); }
     if (prompt_tokens.size() > _max_context) {
         return invalid("prompt exceeds max_context");
@@ -2998,36 +4188,158 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     // Fresh report for this public call; reset() below may append its samples
     // (benchmark mode) and they are intentionally kept.
     if (_benchmark) { _report.clear(); }
-    // A prefill always starts a fresh session.
-    if (auto s = reset(stream); !s.ok()) {
-        _has_session = false;
-        return s;
+    // ---- prefix reuse planning (plan P3-1) ----------------------------------
+    // ZERO work when the option is off: the historical "a prefill always starts a
+    // fresh session" path below runs verbatim, `reuse_len` stays 0 and every
+    // mirror/checkpoint path is skipped by the same flag.
+    uint32_t reuse_len = 0u;
+    bool prefill_exact_hit = false;
+    if (_prefix_cache_reuse) {
+        _prefix_cache_last_reused = 0u;
+        QwenPrefixReuseRequest request;
+        request.kv_epoch = _kv_epoch;
+        request.total = total;
+        request.fp8_kv = _kv_fp8_append;
+        request.live_usable = prefix_live_usable();
+        request.live_position = _position;
+        request.live_tokens = luisa::span<const uint32_t>{_consumed_tokens.data(),
+                                                          _consumed_tokens.size()};
+        request.logits_position = _logits_position;
+        request.prompt = prompt_tokens;
+        luisa::vector<QwenPrefixCheckpointView> views;
+        views.reserve(_prefix_checkpoints.size());
+        for (const auto &ckpt : _prefix_checkpoints) {
+            views.emplace_back(QwenPrefixCheckpointView{
+                ckpt.kv_epoch, ckpt.position, ckpt.has_logits,
+                luisa::span<const uint32_t>{ckpt.tokens.data(), ckpt.tokens.size()}});
+        }
+        const auto plan = qwen_plan_prefix_reuse(
+            request, luisa::span<const QwenPrefixCheckpointView>{views.data(), views.size()});
+        reuse_len = plan.reuse_len;
+        prefill_exact_hit = plan.exact_hit;
+        if (plan.restore) {
+            if (auto s = restore_prefix_checkpoint(stream, _prefix_checkpoints[plan.checkpoint_index],
+                                                   plan.restore_logits);
+                !s.ok()) {
+                _has_session = false;
+                return s;
+            }
+        }
+        _prefix_cache_last_reused = reuse_len;
+        if (reuse_len > 0u) {
+            _prefix_cache_hits++;
+            _prefix_cache_reused_tokens += reuse_len;
+        } else {
+            _prefix_cache_misses++;
+        }
+        _prefix_cache_computed_tokens += total - reuse_len;
+    }
+    if (reuse_len == 0u) {
+        // A prefill that cannot reuse anything always starts a fresh session.
+        if (auto s = reset(stream); !s.ok()) {
+            _has_session = false;
+            return s;
+        }
+    }
+    // ---- exact hit: no forward pass at all ----------------------------------
+    if (prefill_exact_hit) {
+        _prefill_chunk_selected = 0u;
+        _prefill_chunks = 0u;
+        _position = total;
+        _has_session = true;
+        _greedy_next_valid = false;
+        _dev_state_synced = false;
+        _logits_position = total;
+        // The state is exactly the live/saved one, so the token mirror is exact too.
+        _consumed_tokens.resize(total);
+        std::memcpy(_consumed_tokens.data(), prompt_tokens.data(),
+                    static_cast<size_t>(total) * sizeof(uint32_t));
+        _consumed_tokens_valid = true;
+        _pending_slot_positions.clear();
+        // Make sure an END-OF-PREFILL checkpoint with logits exists at `total`: a
+        // live exact hit may be the first time this prompt ends here, and the next
+        // turn (or the next process) then restores it with ZERO compute.
+        bool have_logits_checkpoint = false;
+        for (const auto &ckpt : _prefix_checkpoints) {
+            if (ckpt.kv_epoch == _kv_epoch && ckpt.position == total && ckpt.has_logits &&
+                ckpt.tokens.size() == total &&
+                std::memcmp(ckpt.tokens.data(), prompt_tokens.data(),
+                            static_cast<size_t>(total) * sizeof(uint32_t)) == 0) {
+                have_logits_checkpoint = true;
+                break;
+            }
+        }
+        if (!have_logits_checkpoint) {
+            if (auto s = save_prefix_checkpoint(stream, total, true); !s.ok()) { return s; }
+        }
+        return Status::success();
     }
     // Chunking for THIS prompt (opt_plan/02 section 4). A fixed chunk keeps the
     // historical single size; the adaptive rule picks per prompt and reports the
     // selection in QwenEngineInfo so a benchmark log can attribute TTFT.
+    // The suffix length (prompt tokens that still need a forward) is what decides
+    // the schedule: with prefix reuse off it always equals the prompt length, so
+    // every historical selection below is unchanged by construction.
+    const uint32_t suffix_len = total - reuse_len;
 
     // Per-prompt GDN prefill selection (opt_plan/09 V4 follow-up). Decided ONCE
     // for the whole prompt -- every chunk of a prompt must stay on one numerical
     // path -- from the MEASURED crossover, never from the chunk size:
     //   128..8192 tokens: exact per-token recurrence, 15-17 % faster TTFT
     //   above 8192:      WY/UT chunk-64 (unmeasured region keeps the old default)
-    _gdn_wy_ut_active = _gdn_auto ? total > _gdn_auto_threshold : _gdn_wy_ut;
-    if (_gdn_auto) {
-        LUISA_INFO("qwen dsl: GDN prefill for {} tokens -> {}", total,
-                   _gdn_wy_ut_active ? "WY/UT chunk-64" : "exact per-token recurrence");
-    }
-    const uint32_t chunk = prefill_chunk_for(total);
+_gdn_wy_ut_active = _gdn_auto ? suffix_len > _gdn_auto_threshold : _gdn_wy_ut;
+        // plan.md P1-2: when the CUDA tensor-core WY/UT recurrence is compiled and the
+        // prompt reaches its measured crossover, IT replaces both DSL schedules for the
+        // whole prompt, so the WY/UT flag stops meaning anything and must not keep the
+        // small-chunk rule alive (`prefill_prefers_large_chunk()` is exactly
+        // `!... && !_gdn_wy_ut_active`).
+        const bool native_gdn_active =
+            _native_gdn.valid() && suffix_len >= d::qwen_native_gdn_min_rows;
+        if (native_gdn_active && _gdn_wy_ut_active) { _gdn_wy_ut_active = false; }
+        if (_gdn_auto || native_gdn_active) {
+            LUISA_INFO("qwen dsl: GDN prefill for {} tokens -> {}", suffix_len,
+                       native_gdn_active ? "tensor-core WY/UT (native)" :
+                       _gdn_wy_ut_active  ? "WY/UT chunk-64" :
+                                            "exact per-token recurrence");
+        }
+    _prefill_large_chunk = prefill_prefers_large_chunk();
+    const uint32_t chunk = prefill_chunk_for(suffix_len);
     _prefill_chunk_selected = chunk;
-    _prefill_chunks = (total + chunk - 1u) / chunk;
+    _prefill_chunks = (suffix_len + chunk - 1u) / chunk;
+    // INTERMEDIATE stride checkpoints (plan P3-1). A long prompt is checkpointed
+    // every `stride` tokens so a later turn that only shares a prefix can restore a
+    // NEARBY state instead of recomputing the whole prompt. The stride is rounded up
+    // to 64 when the FP8 online-scale append is active (it owns a whole 64-position
+    // block) and the whole mechanism is off when either bound is 0 or the suffix is
+    // no longer than one stride.
+    uint32_t stride = _prefix_cache_reuse ? _prefix_checkpoint_stride : 0u;
+    if (_kv_fp8_append && stride != 0u) { stride = ((stride + 63u) / 64u) * 64u; }
+    const bool stride_checkpoints = _prefix_cache_reuse && stride != 0u &&
+                                    _prefix_cache_max_checkpoints != 0u && suffix_len > stride;
+    // EXCEPTION (plan P0-2): the Vulkan native-shader route allows at most 256
+    // dispatches of ONE native shader per command buffer (vk/native_shader.cpp), and
+    // the cooperative-matrix prefill GEMM records ~200 per 1024-row chunk, so a
+    // MULTI-chunk prompt would exhaust that pool. When that accelerator is active the
+    // batch is submitted once per chunk (without an extra synchronize, so the single
+    // logits download still ends the prefill): one command buffer per chunk, each well
+    // inside the limit.
+    const bool vk_native_prefill_submit_per_chunk = _vk_coopmat_gemm.valid();
     // ONE command batch for ALL chunks: normal mode submits once, then the
     // logits download synchronizes. Each chunk stages a DISTINCT host span.
     _staged = 0;
     auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
                                   QwenBenchmarkPhase::prefill, 0u, total};
-    uint32_t done = 0;
+    uint32_t done = reuse_len;
     while (done < total) {
-        const uint32_t rows = std::min(chunk, total - done);
+        uint32_t rows = std::min(chunk, total - done);
+        // Stop cleanly on the next stride multiple so the checkpoint there is taken
+        // right after a chunk boundary (never inside one).
+        if (stride_checkpoints) {
+            const uint32_t next_stride = ((done / stride) + 1u) * stride;
+            if (next_stride < total && next_stride > done) {
+                rows = std::min(rows, next_stride - done);
+            }
+        }
         const uint32_t pos0 = done;
         batch.set_context(QwenBenchmarkPhase::prefill, pos0, rows);
         // Stage this chunk's token ids (persistent host buffer + device copy).
@@ -3039,33 +4351,59 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
             _has_session = false;// a partial forward may have advanced device state
             return s;
         }
+        done += rows;
+        const bool last_chunk = done == total;
         // Only the LAST chunk computes the LM head.
-        if (done + rows == total) {
+        if (last_chunk) {
             if (auto s = lm_head(batch, rows); !s.ok()) {
                 _has_session = false;
                 return s;
             }
         }
-        done += rows;
+        if (vk_native_prefill_submit_per_chunk && !last_chunk) { batch.flush(false); }
+        if (!last_chunk && stride_checkpoints && (done % stride) == 0u) {
+            // The checkpoint downloads the GDN state, so the batch must be on the
+            // stream first (flush, then save_prefix_checkpoint synchronizes).
+            batch.flush(false);
+            _position = done;
+            _consumed_tokens.resize(done);
+            std::memcpy(_consumed_tokens.data(), prompt_tokens.data(),
+                        static_cast<size_t>(done) * sizeof(uint32_t));
+            _consumed_tokens_valid = true;
+            _pending_slot_positions.clear();
+            if (auto s = save_prefix_checkpoint(stream, done, false); !s.ok()) {
+                _has_session = false;
+                return s;
+            }
+        }
     }
-    // Single submission of the whole prefill (no-op in per-command mode).
-    batch.flush(false);
-    // Download logits (single synchronize at end) through the SELECTED realization:
-    // pinned staging when PinnedMemoryExt is available and selected, otherwise the
-    // same pageable copy as before.
-    batch.layer(UINT32_MAX).set_context(QwenBenchmarkPhase::prefill, total - 1u, 1u);
-    if (auto s = download_logits(stream, batch, logits_out); !s.ok()) {
-        _has_session = false;
-        return s;
-    }
-    _position = total;
-    _has_session = true;
-    _greedy_next_valid = false;
-    // The prefill advanced the position on the host-scalar path, so the device
-    // decode state no longer describes this session: force an upload before the
-    // first static-graph launch (the captured graph itself stays valid).
-    _dev_state_synced = false;
-    return Status::success();
+      // Single submission of the whole prefill (no-op in per-command mode). The
+      // logits stay RESIDENT in _logits: prefill() downloads them, and
+      // prefill_device_sampled() hands them to the sampler chain instead.
+      batch.flush(false);
+      _position = total;
+      _has_session = true;
+      _greedy_next_valid = false;
+      // The prefill advanced the position on the host-scalar path, so the device
+      // decode state no longer describes this session: force an upload before the
+      // first static-graph launch (the captured graph itself stays valid).
+      _dev_state_synced = false;
+      if (_prefix_cache_reuse) {
+          _consumed_tokens.resize(total);
+          std::memcpy(_consumed_tokens.data(), prompt_tokens.data(),
+                      static_cast<size_t>(total) * sizeof(uint32_t));
+          _consumed_tokens_valid = true;
+          _pending_slot_positions.clear();
+          // The LM head ran on the last row, so _logits now describes position total.
+          _logits_position = total;
+          // END-OF-PREFILL checkpoint (with logits): the exact repeated prompt then
+          // resolves with a restore and ZERO compute. An unmatched FP8 tail block is
+          // still saved on purpose: it is correct as long as nothing was appended
+          // after it, and the planner's 64-alignment gate refuses it the moment a
+          // decode grew that block (any 64-aligned stride checkpoint stays usable).
+          if (auto s = save_prefix_checkpoint(stream, total, true); !s.ok()) { return s; }
+      }
+      return Status::success();
 }
 
 // ---------------------------------------------------------------------------
@@ -3105,6 +4443,18 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     // A host-logits decode advanced _position without touching the device decode
     // state; the next device-greedy step must re-upload it.
     _dev_state_synced = false;
+    if (_prefix_cache_reuse) {
+        // Plan P3-1: extend the live token mirror, or fail closed when it no longer
+        // describes the device state (a caller that skipped a step or downloaded a
+        // device selection out of order).
+        if (_consumed_tokens_valid && _consumed_tokens.size() == pos0) {
+            _consumed_tokens.push_back(input_token);
+        } else {
+            _consumed_tokens_valid = false;
+        }
+        // The LM head ran on this row, so _logits describes position _position.
+        _logits_position = _position;
+    }
     return Status::success();
 }
 
@@ -3265,6 +4615,106 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     _cuda_graph_ext->launch(_device_greedy_graph_exec->handle().handle, stream.handle());
     _cuda_graph_steps++;
     return Status::success();
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan static replay graph (phase 3C) -- the VK twin of the CUDA capture above
+// ---------------------------------------------------------------------------
+// `VulkanReplayExt::record()` encodes the list ONCE into a dedicated
+// SIMULTANEOUS_USE command buffer, keeping every native object the recorded
+// commands name (command pool, descriptor pools/sets, argument staging, retained
+// `VkPipeline`s, interned pipeline/descriptor-set layouts) alive in a graph, and
+// `replay()` resubmits that buffer through the stream's ordinary timeline path:
+// one queue submission, no host encode, no argument planning, no descriptor work.
+//
+// That is exactly the shape the device-state decode body has: pure compute
+// dispatches over `BUFFER`/`UNIFORM` arguments, no `Constant<...>` UBO, no
+// bindless array, no texture, no printer, no indirect dispatch and no custom
+// command. The only thing that changes between two steps is the *content* of the
+// buffers it reads and writes (KV pages, hidden state, `_ids`, `_dev_state`), which
+// is precisely what a replay is allowed to change.
+[[nodiscard]] Status QwenDslEngine::capture_static_vk_replay(Stream &stream, QwenCommandBatch &batch) {
+    if (_vk_replay_ext == nullptr) {
+        return err(StatusCode::unsupported, "static Vulkan replay graph requires VulkanReplayExt");
+    }
+    if (_vk_replay_graph != 0u) {
+        return err(StatusCode::internal_error, "static Vulkan replay graph was recorded twice");
+    }
+    auto list = batch.take_commands();
+    if (list.empty()) { return invalid("static Vulkan replay graph command list is empty"); }
+    // `record` consumes the list whether it succeeds or rejects it (its destructor
+    // callbacks run inside `record` for a rejected list), so a rejection can never
+    // be executed later as a command list.
+    auto rec = _vk_replay_ext->record(stream.handle(), std::move(list));
+    if (rec.status != compute::VulkanReplayStatus::SUCCESS) {
+        luisa::string detail = luisa::format(
+            "Vulkan replay recording failed ({})", compute::vulkan_replay_status_name(rec.status));
+        if (rec.reason != compute::VulkanReplayRejectReason::NONE) {
+            detail += luisa::format(": {}", compute::vulkan_replay_reject_reason_name(rec.reason));
+        }
+        if (!rec.message.empty()) {
+            detail += luisa::format(" [{}]", rec.message);
+        }
+        return err(StatusCode::unsupported, std::move(detail));
+    }
+    _vk_replay_graph = rec.handle;
+    _vk_replay_stream_handle = stream.handle();
+    // Provenance in the log, with the recorded shape read back from the graph itself
+    // (the record result reports the handle and the status, not the counters).
+    auto graph_status = _vk_replay_ext->status(_vk_replay_graph);
+    LUISA_INFO("qwen dsl: Vulkan replay graph 0x{:x} recorded on stream 0x{:x} "
+               "({} dispatch(es), {} buffer copy(ies), {} interned layout(s))",
+               _vk_replay_graph, _vk_replay_stream_handle,
+               graph_status.recorded_dispatches, graph_status.recorded_buffer_copies,
+               graph_status.interned_pipeline_layouts);
+    return launch_static_vk_replay(stream);
+}
+
+[[nodiscard]] Status QwenDslEngine::launch_static_vk_replay(Stream &stream) {
+    if (_vk_replay_ext == nullptr || _vk_replay_graph == 0u) {
+        return err(StatusCode::internal_error, "static Vulkan replay graph is not recorded");
+    }
+    if (_vk_replay_stream_handle != stream.handle()) {
+        // Unreachable by construction: `decode_device_greedy` re-records the graph
+        // after a stream switch (see the synchronize/destroy/re-record block there).
+        // Kept as a hard error instead of a silent cross-stream submission, which
+        // would violate the graph's "one recording stream" contract.
+        return err(StatusCode::internal_error,
+                   "static Vulkan replay graph was recorded on a different stream");
+    }
+    auto sub = _vk_replay_ext->replay(_vk_replay_graph);
+    if (sub.status != compute::VulkanReplayStatus::SUCCESS) {
+        luisa::string detail = luisa::format(
+            "Vulkan replay submission failed ({})", compute::vulkan_replay_status_name(sub.status));
+        if (sub.invalidated_by != compute::VulkanReplayInvalidationReason::NONE) {
+            detail += luisa::format(": {}", compute::vulkan_replay_invalidation_reason_name(sub.invalidated_by));
+        }
+        if (!sub.message.empty()) {
+            detail += luisa::format(" [{}]", sub.message);
+        }
+        return err(StatusCode::unsupported, std::move(detail));
+    }
+    _vk_replay_steps++;
+    return Status::success();
+}
+
+void QwenDslEngine::destroy_vk_replay_graph(compute::Stream *sync_stream) noexcept {
+    if (_vk_replay_ext == nullptr || _vk_replay_graph == 0u) { return; }
+    // `destroy()` refuses with BUSY while the graph's latest replay has not retired
+    // on the host. Synchronizing the stream the caller replays on is what turns that
+    // into a completed submission; a foreign stream the caller never synchronized
+    // then still answers BUSY, which is reported and left to `~Device()` (it drains
+    // every graph of the device after its streams are synchronized).
+    if (sync_stream != nullptr) { sync_stream->synchronize(); }
+    auto status = _vk_replay_ext->destroy(_vk_replay_graph);
+    if (status == compute::VulkanReplayStatus::SUCCESS) {
+        _vk_replay_graph = 0u;
+        _vk_replay_stream_handle = 0u;
+    } else {
+        LUISA_WARNING("qwen dsl: could not destroy the Vulkan replay graph 0x{:x} "
+                      "({}); the device teardown will drain it",
+                      _vk_replay_graph, compute::vulkan_replay_status_name(status));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3435,11 +4885,41 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     const uint32_t pos0 = _position;
     if (_benchmark) { _report.clear(); }
     _staged = 0;
-    const bool static_graph = _cuda_graph_ext != nullptr;
+    // Plan P3-1: record what this step CONSUMES into the live token mirror. A host
+    // token is known immediately; a device selection (input_token == nullptr) is the
+    // argmax of history[history_slot - 1], whose id is only known once the caller
+    // downloads it -- so a placeholder is pushed here and
+    // download_device_greedy() backfills it. Until every placeholder is backfilled
+    // the mirror is NOT usable for reuse (prefix_live_usable()), so a caller that
+    // never downloads fails closed instead of reusing a wrong token.
+    if (_prefix_cache_reuse) {
+        if (input_token != nullptr) {
+            if (_consumed_tokens_valid && _consumed_tokens.size() == pos0) {
+                _consumed_tokens.push_back(*input_token);
+            } else {
+                _consumed_tokens_valid = false;
+            }
+        } else if (history_slot > 0u && _consumed_tokens_valid &&
+                   _consumed_tokens.size() == pos0) {
+            note_consumed_device_selection(history_slot - 1u, pos0);
+        } else {
+            _consumed_tokens_valid = false;
+        }
+    }
+    // The static-schedule path serves either a CUDA graph (CudaGraphExt) or a Vulkan
+    // replay graph (VulkanReplayExt, phase 3C). Exactly one of them can be present:
+    // the two extensions are backend-exclusive, and `create()` looks up at most one.
+    const bool cuda_static_graph = _cuda_graph_ext != nullptr;
+    const bool vk_static_graph = _vk_replay_ext != nullptr;
+    const bool static_graph = cuda_static_graph || vk_static_graph;
     if (static_graph) {
-        if (_cuda_graph_capture_failed) {
+        if (cuda_static_graph && _cuda_graph_capture_failed) {
             return err(StatusCode::unsupported,
                        "static CUDA decode graph is unavailable after a capture/instantiate failure");
+        }
+        if (vk_static_graph && _vk_replay_capture_failed) {
+            return err(StatusCode::unsupported,
+                       "static Vulkan replay graph is unavailable after a recording failure");
         }
         // (1) Host token upload: a plain stream command BEFORE the launch, never
         // part of the graph. Keeping it outside also avoids releasing replaced
@@ -3472,26 +4952,70 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
         }
         // (4) Capture once, then launch. The steady state records nothing at all:
         // that is where the ~438 host-side node records per token go away.
-        if (!_device_greedy_graph_exec.has_value()) {
-            auto batch = QwenCommandBatch{stream, nullptr,
-                                          QwenBenchmarkPhase::decode, pos0, 1u};
-            if (auto s = record_greedy_step(stream, batch, pos0, history_slot, true); !s.ok()) {
+        if (cuda_static_graph) {
+            if (!_device_greedy_graph_exec.has_value()) {
+                auto batch = QwenCommandBatch{stream, nullptr,
+                                              QwenBenchmarkPhase::decode, pos0, 1u};
+                if (auto s = record_greedy_step(stream, batch, pos0, history_slot, true); !s.ok()) {
+                    _has_session = false;
+                    return s;
+                }
+                if (auto s = capture_static_decode_graph(stream, batch); !s.ok()) {
+                    // The list was consumed by the capture attempt: fail closed, never
+                    // submit a partial sequence. A later reset() may retry.
+                    _cuda_graph_capture_failed = true;
+                    _has_session = false;
+                    LUISA_WARNING("qwen dsl: static CUDA decode graph unavailable ({}); "
+                                  "device greedy decode fails closed until reset",
+                        s.detail.empty() ? s.message : s.detail);
+                    return s;
+                }
+            } else if (auto s = launch_static_decode_graph(stream); !s.ok()) {
                 _has_session = false;
                 return s;
             }
-            if (auto s = capture_static_decode_graph(stream, batch); !s.ok()) {
-                // The list was consumed by the capture attempt: fail closed, never
-                // submit a partial sequence. A later reset() may retry.
-                _cuda_graph_capture_failed = true;
+        } else {
+            // Vulkan. A graph names the stream it was recorded on
+            // (`VulkanReplayExt`'s lifetime contract), so a caller that switched
+            // streams is served by synchronizing, dropping the old graph and
+            // re-recording it here - the buffers, shaders and layouts are unchanged,
+            // only the owning stream differs.
+            if (_vk_replay_graph != 0u && _vk_replay_stream_handle != stream.handle()) {
+                LUISA_INFO("qwen dsl: Vulkan replay graph 0x{:x} was recorded on stream 0x{:x} "
+                           "but the decode stream is 0x{:x}; re-recording",
+                           _vk_replay_graph, _vk_replay_stream_handle, stream.handle());
+                stream.synchronize();
+                if (_stream && _stream.handle() != stream.handle()) { _stream.synchronize(); }
+                destroy_vk_replay_graph(&stream);
+                if (_vk_replay_graph != 0u) {
+                    _has_session = false;
+                    return err(StatusCode::internal_error,
+                               "previous Vulkan replay graph is still busy on another stream; "
+                               "synchronize the previous stream before switching decode streams");
+                }
+            }
+            if (_vk_replay_graph == 0u) {
+                auto batch = QwenCommandBatch{stream, nullptr,
+                                              QwenBenchmarkPhase::decode, pos0, 1u};
+                if (auto s = record_greedy_step(stream, batch, pos0, history_slot, true); !s.ok()) {
+                    _has_session = false;
+                    return s;
+                }
+                if (auto s = capture_static_vk_replay(stream, batch); !s.ok()) {
+                    // Same fail-closed contract as CUDA: the list was consumed by the
+                    // recording attempt, so nothing partial can be submitted, and a
+                    // later reset() may retry.
+                    _vk_replay_capture_failed = true;
+                    _has_session = false;
+                    LUISA_WARNING("qwen dsl: static Vulkan replay graph unavailable ({}); "
+                                  "device greedy decode fails closed until reset",
+                        s.detail.empty() ? s.message : s.detail);
+                    return s;
+                }
+            } else if (auto s = launch_static_vk_replay(stream); !s.ok()) {
                 _has_session = false;
-                LUISA_WARNING("qwen dsl: static CUDA decode graph unavailable ({}); "
-                              "device greedy decode fails closed until reset",
-                    s.detail.empty() ? s.message : s.detail);
                 return s;
             }
-        } else if (auto s = launch_static_decode_graph(stream); !s.ok()) {
-            _has_session = false;
-            return s;
         }
         // Mirror the advance the finish kernel performed on the device.
         _dev_state_position = pos0 + 1u;
@@ -3517,6 +5041,8 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     }
     _position = pos0 + 1u;
     _greedy_next_valid = true;
+    // The LM head ran on the consumed row, so _logits describes position _position.
+    if (_prefix_cache_reuse) { _logits_position = _position; }
     return Status::success();
 }
 
@@ -3665,6 +5191,37 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     _greedy_next_valid = true;
     _while_tokens += executed;
     if (executed < count) { _while_early_exits++; }
+    // Plan P3-1: exactly `executed` tokens were consumed, so the live mirror can be
+    // extended with exactly that many placeholders. Step 0 consumes either the host
+    // token or history[history_slot - 1]; step s >= 1 consumes the selection the
+    // previous step wrote into history[history_slot + s - 1]. The ids themselves are
+    // backfilled by download_device_greedy (which is also what makes the mirror
+    // usable again), so an in-flight chunk fails closed until it is downloaded.
+    if (_prefix_cache_reuse) {
+        bool mirror_ok = _consumed_tokens_valid;
+        if (mirror_ok) {
+            if (input_token != nullptr) {
+                if (_consumed_tokens.size() == pos0) {
+                    _consumed_tokens.push_back(*input_token);
+                } else {
+                    mirror_ok = false;
+                }
+            } else if (history_slot > 0u && _consumed_tokens.size() == pos0) {
+                note_consumed_device_selection(history_slot - 1u, pos0);
+            } else {
+                mirror_ok = false;
+            }
+        }
+        for (uint32_t s = 1u; mirror_ok && s < executed; s++) {
+            if (_consumed_tokens.size() != pos0 + s) {
+                mirror_ok = false;
+                break;
+            }
+            note_consumed_device_selection(history_slot + s - 1u, pos0 + s);
+        }
+        _consumed_tokens_valid = mirror_ok;
+        if (mirror_ok) { _logits_position = _position; }
+    }
     return Status::success();
 }
 
@@ -3700,12 +5257,556 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
                        "device greedy selection rejected NaN or invalid logits");
         }
     }
+    // Plan P3-1: backfill the live mirror for every in-flight selection this range
+    // covers ([first_slot, first_slot + size)). The ids ARE the tokens that were
+    // consumed as input, so the mirror becomes exact again; entries the caller did
+    // not download stay pending (and keep reuse disabled).
+    if (_prefix_cache_reuse) {
+        pending_slot_backfill(first_slot, tokens_out);
+    }
     return Status::success();
 }
 
 // ---------------------------------------------------------------------------
 // info
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Device sampler chain (plan P1-4)
+//
+// A sampled decode step is the same in-flight body as a greedy one, except that the
+// argmax finish is replaced by the sampler chain (argmax partial -> block sums ->
+// optional radix select for top_k/top_p -> finalize -> block sums over the final
+// set -> draw). The selected token and a status word are written into the SAME
+// device history the greedy path uses, so the readback is 4 B/token plus ONE 4-byte
+// status word instead of the 993 KB logits vector.
+//
+// The chain's launch list is FIXED once the filter mode is known (a session stays in
+// one mode), so the body is argument-invariant exactly like the greedy one and is
+// captured ONCE into the static CUDA graph / Vulkan replay graph: CUDA advances the
+// per-step scalars (position, kv_len, history slot, draw index) on the device, and
+// the sampler's parameters are uploaded only when they actually change.
+// ---------------------------------------------------------------------------
+[[nodiscard]] Status QwenDslEngine::ensure_device_sampler(Stream &stream,
+                                                          const QwenSampleOptions &options) {
+    const bool want_k = options.top_k > 0u && uint64_t{options.top_k} < _cfg.vocab;
+    const bool want_p = options.top_p < 1.0f;
+    const bool mode_changed = _sample_ready &&
+                              (_sample_plan.top_k_active != want_k || _sample_plan.top_p_active != want_p);
+    if (_sample_ready && !mode_changed) { return Status::success(); }
+    d::QwenDeviceSampleParams params;
+    params.temperature = options.temperature;
+    params.min_p = options.min_p;
+    params.top_p = options.top_p;
+    params.top_k = options.top_k;
+    params.seed = options.seed;
+    auto plan = d::plan_qwen_device_sample(_cfg.vocab, params);
+    if (!plan.ok()) { return plan.status; }
+    _sample_plan = *plan.value;
+    if (!_sample_ready) {
+        // Compile ONCE, lazily: a greedy-only session never pays for these shaders.
+        compute::ShaderOption opt;
+        opt.enable_fast_math = false;
+        const auto compile1 = [&](auto kernel, auto &shader) -> Status {
+            shader = _device.compile(kernel, opt);
+            if (!shader || !shader.compile_ok()) {
+                return err(StatusCode::internal_error, "DSL sampler shader compile failed");
+            }
+            _shader_count++;
+            return Status::success();
+        };
+        if (auto s = compile1(d::make_qwen_sample_block_sum_kernel(), _sample_block_sum); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen_sample_draw_kernel(), _sample_draw); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen_sample_radix_hist_kernel(), _sample_radix_hist); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen_sample_radix_step_kernel(), _sample_radix_step); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen_sample_tie_count_kernel(), _sample_tie_count); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen_sample_tie_locate_kernel(), _sample_tie_locate); !s.ok()) { return s; }
+        if (auto s = compile1(d::make_qwen_sample_filter_finalize_kernel(), _sample_finalize); !s.ok()) { return s; }
+        // Initial filter state: every filter inactive, i.e. the fast-path fold. The
+        // device owns every other value, so this is uploaded ONCE per session and a
+        // recorded body never needs it re-uploaded. The upload has its own batch
+        // because copy_from borrows the host span until the encoder runs.
+        auto filter_u = d::host_pack_qwen_sample_filter_u();
+        auto filter_f = d::host_pack_qwen_sample_filter_f();
+        auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::decode, _position, 0u};
+        batch.layer(UINT32_MAX).annotate("sample_filter_init");
+        batch << _sample_filter_u.view().copy_from(luisa::span<const uint32_t>{filter_u})
+              << _sample_filter_f.view().copy_from(luisa::span<const float>{filter_f});
+        batch.flush(false);
+        _sample_ready = true;
+    }
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::upload_sample_params(Stream &stream, uint32_t pos0,
+                                                         const QwenSampleOptions &options,
+                                                         uint64_t draw_index) {
+    const bool same = _sample_options_valid &&
+                      _sample_options.temperature == options.temperature &&
+                      _sample_options.top_k == options.top_k &&
+                      _sample_options.top_p == options.top_p &&
+                      _sample_options.min_p == options.min_p &&
+                      _sample_options.seed == options.seed;
+    // The DRAW advances the device draw index once per executed step, so the mirror
+    // is what the device will use next; a caller that steps it (or changes any
+    // parameter) forces exactly one upload.
+    if (same && _sample_draw_next == draw_index) { return Status::success(); }
+    d::QwenDeviceSampleParams params;
+    params.temperature = options.temperature;
+    params.min_p = options.min_p;
+    params.top_p = options.top_p;
+    params.top_k = options.top_k;
+    params.seed = options.seed;
+    params.draw_index = draw_index;
+    auto f = d::host_pack_qwen_sample_f(params);
+    auto u = d::host_pack_qwen_sample_u(params);
+    auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
+                                  QwenBenchmarkPhase::decode, pos0, 1u};
+    batch.layer(UINT32_MAX).annotate("sample_params_upload");
+    batch << _sample_params_f.view().copy_from(luisa::span<const float>{f})
+          << _sample_params_u.view().copy_from(luisa::span<const uint32_t>{u});
+    // Commit immediately: copy_from borrows the host spans until the encoder runs.
+    batch.flush(false);
+    _sample_options = options;
+    _sample_options_valid = true;
+    _sample_draw_next = draw_index;
+    return Status::success();
+}
+
+void QwenDslEngine::record_sample_chain(QwenCommandBatch &batch) noexcept {
+    const auto vocab = _cfg.vocab;
+    // Stage 1: the greedy argmax partial kernel (block maxima + NaN flags). The
+    // sampler reuses it, so a session never compiles a second max reduction.
+    batch.layer(UINT32_MAX).annotate("sample_argmax_partial");
+    batch << _greedy_argmax_partial(_logits.view(), _greedy_values.view(),
+                                    _greedy_indices.view(), _greedy_invalid.view(), vocab)
+                 .dispatch(d::qwen_dispatch_threads(_sample_plan.partial));
+    const auto block_sum = [&](const char *label) {
+        batch.layer(UINT32_MAX).annotate(label);
+        batch << _sample_block_sum(_logits.view(), _greedy_values.view(), _greedy_invalid.view(),
+                                   _sample_block_sums.view(), _sample_params_f.view(),
+                                   _sample_params_u.view(), _sample_filter_u.view(),
+                                   _sample_filter_f.view(), vocab, _sample_plan.blocks)
+                     .dispatch(d::qwen_dispatch_threads(_sample_plan.block_sum));
+    };
+    // Stage 2: max, the min_p cutoff, the verdict, and the per-block weight sums.
+    block_sum("sample_block_sum");
+    if (!_sample_plan.fast_path) {
+        const auto passes = [&](uint32_t mode) {
+            for (uint32_t p = 0u; p < d::qwen_sample_radix_passes; p++) {
+                const uint32_t shift = 28u - 4u * p;
+                // Bits above `shift`: the already-decided nibbles. The host computes
+                // it so the kernel never shifts by 32.
+                const uint32_t mask = p == 0u ? 0u : (0xFFFFFFFFu << (32u - 4u * p));
+                batch.layer(UINT32_MAX).annotate("sample_radix_hist");
+                batch << _sample_radix_hist(_logits.view(), _sample_params_f.view(),
+                                           _sample_params_u.view(), _sample_filter_u.view(),
+                                           _sample_filter_f.view(), _sample_radix_cnt.view(),
+                                           _sample_radix_w.view(), vocab, shift, mask, mode)
+                             .dispatch(d::qwen_dispatch_threads(_sample_plan.radix_hist));
+                batch.layer(UINT32_MAX).annotate("sample_radix_step");
+                batch << _sample_radix_step(_logits.view(), _sample_params_f.view(),
+                                            _sample_params_u.view(), _sample_filter_u.view(),
+                                            _sample_filter_f.view(), _sample_radix_cnt.view(),
+                                            _sample_radix_w.view(), vocab, shift, mode)
+                             .dispatch(d::qwen_dispatch_threads(_sample_plan.radix_step));
+            }
+            batch.layer(UINT32_MAX).annotate("sample_tie_count");
+            batch << _sample_tie_count(_logits.view(), _sample_params_f.view(),
+                                       _sample_params_u.view(), _sample_filter_u.view(),
+                                       _sample_filter_f.view(), _sample_radix_cnt.view(), vocab, mode)
+                         .dispatch(d::qwen_dispatch_threads(_sample_plan.tie_count));
+            batch.layer(UINT32_MAX).annotate("sample_tie_locate");
+            batch << _sample_tie_locate(_logits.view(), _sample_params_f.view(),
+                                        _sample_params_u.view(), _sample_filter_u.view(),
+                                        _sample_filter_f.view(), _sample_radix_cnt.view(), vocab, mode)
+                         .dispatch(d::qwen_dispatch_threads(_sample_plan.tie_locate));
+        };
+        if (_sample_plan.top_k_active) { passes(d::qwen_sample_mode_top_k); }
+        if (_sample_plan.top_p_active) { passes(d::qwen_sample_mode_top_p); }
+        // The final cut (top_k and top_p combined into ONE predicate) ...
+        batch.layer(UINT32_MAX).annotate("sample_filter_finalize");
+        batch << _sample_finalize(_sample_filter_u.view())
+                     .dispatch(d::qwen_dispatch_threads(_sample_plan.finalize));
+        // ... and the per-block sums over the FINAL surviving set, which is what the
+        // draw totals.
+        block_sum("sample_block_sum_final");
+    }
+    batch.layer(UINT32_MAX).annotate("sample_draw");
+    batch << _sample_draw(_logits.view(), _sample_block_sums.view(), _ids.view(),
+                          _greedy_history.view(), _dev_state.view(), _sample_params_f.view(),
+                          _sample_params_u.view(), _sample_filter_u.view(),
+                          _sample_filter_f.view(), vocab, _sample_plan.blocks, _max_context)
+                 .dispatch(d::qwen_dispatch_threads(_sample_plan.draw));
+}
+
+[[nodiscard]] Status QwenDslEngine::record_sampled_step(Stream &stream, QwenCommandBatch &batch,
+                                                        uint32_t pos0, uint32_t history_slot,
+                                                        bool device_state) {
+    // The draw takes the history slot, the position and the KV length from the DEVICE
+    // state (the same four consumers the greedy body reads), so `device_state` must be
+    // true: that is what makes the recorded body per-token invariant.
+    if (!device_state) {
+        return err(StatusCode::internal_error,
+                   "the device sampler requires the device-state decode realizations");
+    }
+    if (auto s = forward_chunk(stream, batch, 1u, pos0, device_state); !s.ok()) { return s; }
+    if (auto s = lm_head(batch, 1u); !s.ok()) { return s; }
+    (void)history_slot;// owned by _dev_state, see above
+    record_sample_chain(batch);
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::retarget_decode_graph(Stream &stream, DecodeGraphKind kind) {
+    if (_decode_graph_kind == kind) { return Status::success(); }
+    const bool had_graph = _cuda_graph_ext != nullptr || _vk_replay_ext != nullptr;
+    if (had_graph && _decode_graph_kind != DecodeGraphKind::none) {
+        // The recorded body belongs to the previous mode. Drain the queue first: the
+        // graph may still be executing, and both destroy paths refuse to free a graph
+        // that is busy on a foreign stream.
+        stream.synchronize();
+        if (_stream && _stream.handle() != stream.handle()) { _stream.synchronize(); }
+        if (_cuda_graph_ext != nullptr) {
+            if (_device_greedy_graph_exec.has_value()) { _device_greedy_graph_exec.reset(); }
+            if (_device_greedy_graph.has_value()) { _device_greedy_graph.reset(); }
+        }
+        destroy_vk_replay_graph(&stream);
+        // A capture failure was about the PREVIOUS body; the new one gets its own
+        // attempt (the flags stay sticky within a mode, which is the documented
+        // fail-closed contract).
+        _cuda_graph_capture_failed = false;
+        _vk_replay_capture_failed = false;
+        // The WHILE graph is greedy-only and would be re-recorded by its own path.
+        _while_capture_failed = false;
+        LUISA_INFO("qwen dsl: static decode graph retargeted to {}",
+                   kind == DecodeGraphKind::greedy          ? "greedy" :
+                   kind == DecodeGraphKind::sampled_fast    ? "sampled (fast path)" :
+                   kind == DecodeGraphKind::sampled_filtered ? "sampled (filtered)" :
+                                                              "none");
+    }
+    _decode_graph_kind = kind;
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::decode_device_sampled(
+    Stream &stream, const uint32_t *input_token, uint32_t history_slot,
+    const QwenSampleOptions &options, uint64_t draw_index) {
+    if (!_has_session) { return invalid("device sampled decode requires a prior prefill"); }
+    if (history_slot >= _max_context) { return invalid("device sampled history slot exceeds max_context"); }
+    if (_position >= _max_context) { return invalid("device sampled decode would exceed max_context"); }
+    if (!(options.temperature > 0.0f) || !std::isfinite(options.temperature)) {
+        return err(StatusCode::invalid_argument,
+                   "device sampled decode needs a finite temperature > 0 "
+                   "(temperature 0 is the greedy path)",
+                   "options.temperature");
+    }
+    if (auto s = validate_qwen_sample_options(options); !s.ok()) { return s; }
+    if (input_token != nullptr) {
+        if (*input_token >= _cfg.vocab) {
+            return invalid("device sampled input token id out of vocabulary range");
+        }
+    } else if (!_greedy_next_valid) {
+        return invalid("device sampled decode has no device-resident input token");
+    }
+    if (auto s = ensure_device_sampler(stream, options); !s.ok()) {
+        _has_session = false;
+        return s;
+    }
+    const auto kind = _sample_plan.fast_path ? DecodeGraphKind::sampled_fast
+                                             : DecodeGraphKind::sampled_filtered;
+    if (auto s = retarget_decode_graph(stream, kind); !s.ok()) {
+        _has_session = false;
+        return s;
+    }
+    const uint32_t pos0 = _position;
+    if (_benchmark) { _report.clear(); }
+    _staged = 0;
+    // Plan P3-1: the sampled step consumes exactly what a greedy step consumes, so
+    // the live mirror is extended the same way (a device selection is a placeholder
+    // until download_device_sampled backfills it from the token history).
+    if (_prefix_cache_reuse) {
+        if (input_token != nullptr) {
+            if (_consumed_tokens_valid && _consumed_tokens.size() == pos0) {
+                _consumed_tokens.push_back(*input_token);
+            } else {
+                _consumed_tokens_valid = false;
+            }
+        } else if (history_slot > 0u && _consumed_tokens_valid &&
+                   _consumed_tokens.size() == pos0) {
+            note_consumed_device_selection(history_slot - 1u, pos0);
+        } else {
+            _consumed_tokens_valid = false;
+        }
+    }
+    const bool cuda_static_graph = _cuda_graph_ext != nullptr;
+    const bool vk_static_graph = _vk_replay_ext != nullptr;
+    const bool static_graph = cuda_static_graph || vk_static_graph;
+    // (1) Host token upload: a plain stream command BEFORE the launch, never part of
+    // the graph (the greedy contract, verbatim).
+    if (input_token != nullptr) {
+        auto upload = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::decode, pos0, 1u};
+        if (auto s = stage_ids(upload, luisa::span<const uint32_t>{input_token, 1}); !s.ok()) {
+            _has_session = false;
+            return s;
+        }
+        upload.flush(false);
+    }
+    // (2) Device decode state, uploaded only when the host mirror disagrees.
+    const uint32_t kv_len = pos0 + 1u;
+    if (!dev_state_matches(pos0, kv_len, history_slot)) {
+        if (auto s = upload_dev_state(stream, pos0, kv_len, history_slot); !s.ok()) {
+            _has_session = false;
+            return s;
+        }
+    }
+    // (3) Sparse KV growth stays outside the graph and out of the capture.
+    if (auto s = ensure_kv_for_decode(stream, kv_len); !s.ok()) {
+        _has_session = false;
+        return s;
+    }
+    // (4) Sampler parameters, ONLY when they (or the draw index) drifted. The draw
+    // advances the device draw index itself, so the steady state uploads nothing.
+    if (auto s = upload_sample_params(stream, pos0, options, draw_index); !s.ok()) {
+        _has_session = false;
+        return s;
+    }
+    // (5) Capture once per mode, then a bare launch.
+    if (static_graph) {
+        if (cuda_static_graph && _cuda_graph_capture_failed) {
+            _has_session = false;
+            return err(StatusCode::unsupported,
+                       "static CUDA decode graph is unavailable after a capture/instantiate failure");
+        }
+        if (vk_static_graph && _vk_replay_capture_failed) {
+            _has_session = false;
+            return err(StatusCode::unsupported,
+                       "static Vulkan replay graph is unavailable after a recording failure");
+        }
+        if (cuda_static_graph) {
+            if (!_device_greedy_graph_exec.has_value()) {
+                auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::decode, pos0, 1u};
+                if (auto s = record_sampled_step(stream, batch, pos0, history_slot, true); !s.ok()) {
+                    _has_session = false;
+                    return s;
+                }
+                if (auto s = capture_static_decode_graph(stream, batch); !s.ok()) {
+                    _cuda_graph_capture_failed = true;
+                    _has_session = false;
+                    LUISA_WARNING("qwen dsl: static CUDA sampled decode graph unavailable ({}); "
+                                  "device sampled decode fails closed until the mode changes",
+                        s.detail.empty() ? s.message : s.detail);
+                    return s;
+                }
+            } else if (auto s = launch_static_decode_graph(stream); !s.ok()) {
+                _has_session = false;
+                return s;
+            }
+        } else {
+            if (_vk_replay_graph != 0u && _vk_replay_stream_handle != stream.handle()) {
+                LUISA_INFO("qwen dsl: Vulkan replay graph 0x{:x} was recorded on stream 0x{:x} "
+                           "but the decode stream is 0x{:x}; re-recording",
+                           _vk_replay_graph, _vk_replay_stream_handle, stream.handle());
+                stream.synchronize();
+                if (_stream && _stream.handle() != stream.handle()) { _stream.synchronize(); }
+                destroy_vk_replay_graph(&stream);
+                if (_vk_replay_graph != 0u) {
+                    _has_session = false;
+                    return err(StatusCode::internal_error,
+                               "previous Vulkan replay graph is still busy on another stream; "
+                               "synchronize the previous stream before switching decode streams");
+                }
+            }
+            if (_vk_replay_graph == 0u) {
+                auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::decode, pos0, 1u};
+                if (auto s = record_sampled_step(stream, batch, pos0, history_slot, true); !s.ok()) {
+                    _has_session = false;
+                    return s;
+                }
+                if (auto s = capture_static_vk_replay(stream, batch); !s.ok()) {
+                    _vk_replay_capture_failed = true;
+                    _has_session = false;
+                    LUISA_WARNING("qwen dsl: static Vulkan sampled replay graph unavailable ({}); "
+                                  "device sampled decode fails closed until the mode changes",
+                        s.detail.empty() ? s.message : s.detail);
+                    return s;
+                }
+            } else if (auto s = launch_static_vk_replay(stream); !s.ok()) {
+                _has_session = false;
+                return s;
+            }
+        }
+    } else {
+        // No static graph on this session: the SAME body, recorded fresh per token.
+        // The device-state realizations are used here too, so the two paths cannot
+        // produce different tokens (only the launch count differs).
+        auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
+                                      QwenBenchmarkPhase::decode, pos0, 1u};
+        if (input_token != nullptr) {
+            if (auto s = stage_ids(batch, luisa::span<const uint32_t>{input_token, 1}); !s.ok()) {
+                _has_session = false;
+                return s;
+            }
+        }
+        if (auto s = record_sampled_step(stream, batch, pos0, history_slot, true); !s.ok()) {
+            _has_session = false;
+            return s;
+        }
+        batch.flush(false);
+    }
+    // Mirror the advance the draw performed on the device.
+    _position = pos0 + 1u;
+    _dev_state_position = pos0 + 1u;
+    _dev_state_kv_len = pos0 + 2u;
+    _dev_state_slot = history_slot + 1u;
+    _dev_state_synced = true;
+    _greedy_next_valid = true;
+    _sample_valid = true;
+    _sample_draw_next = draw_index + 1u;
+    _sample_steps++;
+    // The LM head ran on the consumed row, so _logits describes position _position.
+    if (_prefix_cache_reuse) { _logits_position = _position; }
+    return Status::success();
+}
+
+[[nodiscard]] Status QwenDslEngine::download_device_sampled(Stream &stream, uint32_t first_slot,
+                                                            luisa::span<uint32_t> tokens_out) {
+    if (tokens_out.empty()) { return Status::success(); }
+    if (!_sample_valid) { return invalid("device sampled download has no completed selection"); }
+    if (first_slot >= _max_context || tokens_out.size() > _max_context - first_slot) {
+        return invalid("device sampled download range exceeds history");
+    }
+    uint32_t words[2] = {d::qwen_sample_status_ok, 0u};// [0] = status, [1] = token
+    if (_pinned_selection.selected && _pinned.valid()) {
+        // 4 B status + 4 B/token through the page-locked ring: the whole readback of a
+        // sampled decode step, which is what makes the pinned-bytes/token number of a
+        // temperature session the same as a greedy one.
+        // ONLY the status word: the tokens come from the history ring below, so the
+        // whole readback of one sampled step is 4 B/token + 4 B.
+        if (auto s = _pinned.download_tokens(stream, _sample_params_u.view(d::qwen_sample_u_status, 1u),
+                                             0u, luisa::span<uint32_t>{words, 1u}, _pinned_stats);
+            !s.ok()) {
+            return s;
+        }
+        if (auto s = _pinned.download_tokens(stream, _greedy_history.view(), first_slot, tokens_out,
+                                             _pinned_stats);
+            !s.ok()) {
+            return s;
+        }
+    } else {
+        auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
+                                      QwenBenchmarkPhase::decode, _position, 1u};
+        batch.layer(UINT32_MAX).annotate("sample_status_download");
+        batch << _sample_params_u.view(d::qwen_sample_u_status, 1u)
+                     .copy_to(luisa::span<uint32_t>{words, 1u});
+        batch.layer(UINT32_MAX).annotate("sample_tokens_download");
+        batch << _greedy_history.view(first_slot, tokens_out.size()).copy_to(tokens_out);
+        batch.flush(true);
+    }
+    if (words[0] != d::qwen_sample_status_ok) {
+        _sample_valid = false;
+        _has_session = false;
+        _greedy_next_valid = false;
+        const auto *why = words[0] == d::qwen_sample_status_nan ? "a NaN logit exists" :
+                          words[0] == d::qwen_sample_status_zero_mass ? "the distribution has zero mass" :
+                          words[0] == d::qwen_sample_status_params ? "the sampler parameters were rejected" :
+                                                                     "the draw found no surviving token";
+        return err(StatusCode::internal_error,
+                   luisa::string{"device sampler rejected the step: "} + why,
+                   "params_u[qwen_sample_u_status]");
+    }
+    for (auto token : tokens_out) {
+        if (token >= _cfg.vocab) {
+            _sample_valid = false;
+            _has_session = false;
+            _greedy_next_valid = false;
+            return err(StatusCode::internal_error,
+                       "device sampler produced an out-of-vocabulary token");
+        }
+    }
+    // Plan P3-1: the downloaded ids ARE the tokens that were consumed as input, so
+    // they backfill the live mirror exactly like the greedy download does.
+    if (_prefix_cache_reuse) { pending_slot_backfill(first_slot, tokens_out); }
+    return Status::success();
+}
+
+[[nodiscard]] Result<uint32_t> QwenDslEngine::prefill_device_sampled(
+    Stream &stream, luisa::span<const uint32_t> prompt_tokens,
+    const QwenSampleOptions &options, uint64_t draw_index) {
+    using R = Result<uint32_t>;
+    if (prompt_tokens.empty()) {
+        return R::failure(StatusCode::invalid_argument, "prefill prompt must be nonempty", "tokens");
+    }
+    if (!(options.temperature > 0.0f) || !std::isfinite(options.temperature)) {
+        return R::failure(StatusCode::invalid_argument,
+                          "device sampled prefill needs a finite temperature > 0", "options.temperature");
+    }
+    if (auto s = validate_qwen_sample_options(options); !s.ok()) {
+        return R::failure(std::move(s));
+    }
+    // The whole prompt forward, with the last-position logits left RESIDENT so the
+    // 993 KB download of prefill() never happens.
+    if (auto s = prefill_resident(stream, prompt_tokens); !s.ok()) { return R::failure(std::move(s)); }
+    if (auto s = ensure_device_sampler(stream, options); !s.ok()) {
+        _has_session = false;
+        return R::failure(std::move(s));
+    }
+    const auto total = static_cast<uint32_t>(prompt_tokens.size());
+    if (total >= _max_context) {
+        _has_session = false;
+        return R::failure(StatusCode::invalid_argument,
+                          "device sampled prefill needs room for one generated token", "tokens");
+    }
+    // The first sampled token is generated at position `total`, so the device state
+    // must describe that step (kv_len = total + 1, history slot 0) BEFORE the draw.
+    if (auto s = upload_dev_state(stream, total, total + 1u, 0u); !s.ok()) {
+        _has_session = false;
+        return R::failure(std::move(s));
+    }
+    if (auto s = upload_sample_params(stream, total, options, draw_index); !s.ok()) {
+        _has_session = false;
+        return R::failure(std::move(s));
+    }
+    uint32_t words[2] = {d::qwen_sample_status_ok, 0u};// [0] = status, [1] = token
+    if (_pinned_selection.selected && _pinned.valid()) {
+        auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::decode, total, 1u};
+        record_sample_chain(batch);
+        batch.flush(false);
+        if (auto s = _pinned.download_tokens(stream, _sample_params_u.view(d::qwen_sample_u_status, 2u),
+                                             0u, luisa::span<uint32_t>{words, 2u}, _pinned_stats);
+            !s.ok()) {
+            _has_session = false;
+            return R::failure(std::move(s));
+        }
+    } else {
+        auto batch = QwenCommandBatch{stream, nullptr, QwenBenchmarkPhase::decode, total, 1u};
+        record_sample_chain(batch);
+        batch.layer(UINT32_MAX).annotate("sample_token_download");
+        batch << _sample_params_u.view(d::qwen_sample_u_status, 2u)
+                     .copy_to(luisa::span<uint32_t>{words, 2u});
+        batch.flush(true);
+    }
+    if (words[0] != d::qwen_sample_status_ok) {
+        _has_session = false;
+        return R::failure(StatusCode::internal_error,
+                          luisa::string{"device sampler rejected the prefill step (status "} +
+                              std::to_string(words[0]).c_str() + ")");
+    }
+    if (words[1] >= _cfg.vocab) {
+        _has_session = false;
+        return R::failure(StatusCode::internal_error,
+                          "device sampler produced an out-of-vocabulary token");
+    }
+    // The draw advanced the device state, so the mirror follows it.
+    _position = total + 1u;
+    _dev_state_position = total + 1u;
+    _dev_state_kv_len = total + 2u;
+    _dev_state_slot = 1u;
+    _dev_state_synced = true;
+    _greedy_next_valid = true;
+    _sample_valid = true;
+    _sample_draw_next = draw_index + 1u;
+    _sample_steps++;
+    return R::success(words[1]);
+}
 [[nodiscard]] QwenEngineInfo QwenDslEngine::info() const noexcept {
     QwenEngineInfo i;
       i.kernel = QwenKernelKind::dsl;
@@ -3740,7 +5841,12 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
     i.workspace_pool_floats_per_row = _workspace_pool_floats_per_row;
     i.compiled_shader_count = _shader_count;
       i.cuda_graph_steps = _cuda_graph_steps;
-      i.cuda_graph_updates = _cuda_graph_updates;
+    i.cuda_graph_updates = _cuda_graph_updates;
+    // Vulkan static replay graph (phase 3C): the extension lookup plus the number of
+    // bare replays that actually succeeded, so a benchmark line can prove the
+    // accelerator engaged instead of claiming it.
+    i.vk_replay_available = _vk_replay_ext != nullptr;
+    i.vk_replay_steps = _vk_replay_steps;
       // Conditional WHILE decode chunk (opt_plan/09 N4.2): the SELECTED state, whether
       // the dedicated probe ran, and the counters that prove what actually launched.
       i.cuda_graph_while = _while_selected && !_while_capture_failed;
@@ -3759,6 +5865,12 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
       i.pinned_bytes = _pinned_stats.bytes;
       i.pinned_host_copies = _pinned_stats.host_copies;
       i.pinned_reason = _pinned_selection.reason;
+      i.device_sampler_active = _sample_ready;
+      i.device_sampler_filtered = _sample_ready && !_sample_plan.fast_path;
+      i.device_sampler_steps = _sample_steps;
+      i.device_sampler_reason = !_sample_ready
+          ? luisa::string{"not used (no sampled decode step on this session)"}
+          : luisa::string{"radix-select chain on the device (zero atomics, fixed shape)"};
       // PDL: refresh the live counters (the extension owns them) so a log reports the
       // launches THIS session made instead of the creation-time snapshot.
       i.pdl = _pdl;
@@ -3797,9 +5909,38 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
  i.decode_packed = _decode_packed;
  i.decode_packed_fp8 = _decode_packed && _format == d::QwenWeightFormat::fp8_e4m3;
  i.attn_prepare_model = _attn_prepare_model;
+ // ADJACENT-NODE FUSION CATALOGUE (plan.md P2-1): the SELECTED state plus exactly
+ // which fusions the compiled session runs. `kv_packed_append` names the SEPARATE
+ // packed-word append launch, so it is false when the model prepare appends the
+ // BF16 words itself (attn_prepare_inline_bf16).
+ i.decode_fusion = _decode_fusion &&
+                   (_gdn_in_fused || _attn_qkv_fused || _embedding_rmsnorm ||
+                    _attn_prepare_inline_bf16 || _attn_decode_unified);
+ i.attn_prepare_inline_bf16 = _attn_prepare_inline_bf16;
+ i.attn_decode_unified = _attn_decode_unified;
+ i.embedding_rmsnorm_fused = _embedding_rmsnorm;
+ i.gdn_in_fused = _gdn_in_fused;
+ i.attn_qkv_fused = _attn_qkv_fused;
+ if (_attn_prepare_inline_bf16) { i.kv_packed_append = false; }
  i.gdn_auto = _gdn_auto;
  i.gdn_auto_threshold = _gdn_auto ? _gdn_auto_threshold : 0u;
     i.prefill_gemm_mt_rows = (_prefill_gemm_mt || _prefill_gemm_mt_pf) ? _gemm_mt_cfg.mt : 0u;
+    // MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2): the COMPILED
+    // selection of either format set, plus the dispatches that really happened.
+    i.multirow_gemv = _multirow_gemv || _multirow_gemv_pf;
+    i.multirow_gemv_launches = _multirow_gemv_launches;
+    i.vk_coopmat_attn = _vk_coopmat_attn.valid();
+    if (i.vk_coopmat_attn) {
+        const auto &b0 = _vk_coopmat_attn.config(0u);
+        i.vk_coopmat_attn_buckets = d::qwen_vk_attn_bucket_count;
+        i.vk_coopmat_attn_min_rows = d::qwen_vk_coopmat_attn_min_rows;
+        i.vk_coopmat_attn_q_tile = b0.q_tile;
+        i.vk_coopmat_attn_kv_tile = b0.kv_tile;
+        i.vk_coopmat_attn_heads_per_block = b0.heads_per_block;
+        i.vk_coopmat_attn_shared_bytes = _vk_coopmat_attn.shared_bytes(0u);
+        i.vk_coopmat_attn_jit_ms = _vk_coopmat_attn.jit_ms();
+    }
+    i.vk_coopmat_attn_launches = _vk_coopmat_attn_launches;
     i.native_prefill_attn = _native_attn.valid();
       if (i.native_prefill_attn) {
           i.native_prefill_attn_q_tile = _native_attn.config().q_tile;
@@ -3810,6 +5951,14 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
           i.native_prefill_attn_jit_ms = _native_attn.jit_ms();
       }
       i.native_prefill_attn_launches = _native_attn_launches;
+        i.native_gdn_active = _native_gdn.valid();
+        if (i.native_gdn_active) {
+            i.native_gdn_chunk = _native_gdn.config().chunk;
+            i.native_gdn_vslice = _native_gdn.config().vslice;
+            i.native_gdn_min_rows = d::qwen_native_gdn_min_rows;
+            i.native_gdn_jit_ms = _native_gdn.jit_ms();
+        }
+        i.native_gdn_launches = _native_gdn_launches;
       i.native_prefill_gemm = _native_gemm.valid();
     if (i.native_prefill_gemm) {
         i.native_prefill_gemm_min_rows = d::qwen_native_gemm_min_rows;
@@ -3819,6 +5968,48 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
         i.native_prefill_gemm_jit_ms = _native_gemm.jit_ms();
     }
     i.native_prefill_gemm_launches = _native_gemm_launches;
+    // Q8_0 realizations (plan P0-1): the kernels compiled at create, the one the
+    // last Q8_0 prefill dispatch ran, and one counter per realization.
+    if (_native_gemm.valid() && _native_gemm.is_q8()) {
+        for (auto mode : {d::QwenNativeQ8Mode::int8_mma, d::QwenNativeQ8Mode::dp4a,
+                          d::QwenNativeQ8Mode::bf16_widen}) {
+            auto entry = _native_gemm.entry_point(mode);
+            if (!entry.empty()) { i.native_q8_modes.emplace_back(luisa::string{entry}); }
+        }
+    }
+i.native_q8_last_mode = _native_q8_last_mode;
+  i.native_q8_dp4a_launches = _native_q8_dp4a_launches;
+  i.native_q8_int8_mma_launches = _native_q8_int8_mma_launches;
+  i.native_q8_widen_launches = _native_q8_widen_launches;
+  // VULKAN MATRIX CORES (plan P0-2): what was compiled, for which weight format and
+  // with which tile, plus the dispatch counter that proves it engaged. `vk_dot4x8`
+  // is the CAPABILITY answer, not a request: it is true exactly when the device
+  // enabled VK_KHR_shader_integer_dot_product.
+  i.vk_dot4x8 = _caps.vk_integer_dot_product;
+  i.vk_coopmat = _vk_coopmat_gemm.valid();
+  if (i.vk_coopmat) {
+      i.vk_coopmat_block_m = _vk_coopmat_gemm.config().block_m;
+      i.vk_coopmat_block_n = _vk_coopmat_gemm.config().block_n;
+      i.vk_coopmat_block_k = _vk_coopmat_gemm.config().block_k;
+      i.vk_coopmat_warps = _vk_coopmat_gemm.config().warps;
+      i.vk_coopmat_min_rows = d::qwen_vk_coopmat_gemm_min_rows;
+      i.vk_coopmat_min_columns = d::qwen_vk_coopmat_gemm_min_columns;
+      i.vk_coopmat_format = luisa::string{d::qwen_weight_format_name(_vk_coopmat_gemm.format())};
+      i.vk_coopmat_q8_widen = d::qwen_vk_coopmat_q8_widen_is_default && _vk_coopmat_gemm.is_q8();
+      i.vk_coopmat_jit_ms = _vk_coopmat_gemm.jit_ms();
+  }
+  i.vk_coopmat_launches = _vk_coopmat_launches;
+  i.vk_dp4a = _prefill_gemm_dp4a;
+  i.vk_dp4a_launches = _vk_dp4a_launches;
+  // FUSED FFN gate+up prefill GEMM (plan.md P1-3): ACTIVE means the selected prefill
+  // accelerator compiled its fused kernel, so every eligible FFN block of a prefill
+  // chunk really took the 1-launch path; `launches` proves how many did. Neither is
+  // derived from the request, so a --fused-ffn-prefill 1 run whose kernel failed to
+  // compile reports active=false with the reason in the create() log above.
+  i.fused_ffn_prefill_active = (_fused_ffn_prefill && _native_gemm.has_swiglu()) ||
+                               (_fused_ffn_prefill_vk && _vk_coopmat_gemm.has_swiglu());
+  i.fused_ffn_prefill_launches = _fused_ffn_prefill_launches;
+    i.prefill_chunk_large = _prefill_chunk_adaptive && _prefill_large_chunk;
     // EXPERIMENTAL CUDA native-Tile typed-FP8 prefill GEMM. `valid()` is only true
     // when the caller requested it AND the whole create-time gate passed, so the
     // default report states false/zero and can never claim the Tile realization
@@ -3879,6 +6070,22 @@ if (auto s = compile1(norm_snapshot, _rmsnorm_snapshot); !s.ok()) { return s; }
         i.prefill_attn_shared_bytes = d::qwen35_attn_prefill_tiled_shared_bytes(_attn_tiled_cfg);
     }
     i.caps = _caps;
+    // ---- hybrid prefix / KV cache reuse (plan P3-1) -------------------------
+    // `active` is the SELECTED state; the counters are session data and stay 0 for
+    // a session that never enabled the feature, so a report can never claim a reuse
+    // that did not happen (each prefill records exactly one hit or one miss).
+    i.prefix_cache_reuse = _prefix_cache_reuse;
+    if (_prefix_cache_reuse) {
+        i.prefix_cache_hits = _prefix_cache_hits;
+        i.prefix_cache_misses = _prefix_cache_misses;
+        i.prefix_cache_reused_tokens = _prefix_cache_reused_tokens;
+        i.prefix_cache_computed_tokens = _prefix_cache_computed_tokens;
+        i.prefix_cache_last_reused = _prefix_cache_last_reused;
+        i.prefix_cache_checkpoints = static_cast<uint32_t>(_prefix_checkpoints.size());
+        uint64_t host_bytes = 0u;
+        for (const auto &ckpt : _prefix_checkpoints) { host_bytes += ckpt.host_bytes(); }
+        i.prefix_cache_host_bytes = host_bytes;
+    }
     return i;
 }
 

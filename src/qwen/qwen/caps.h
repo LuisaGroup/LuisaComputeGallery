@@ -182,6 +182,37 @@ struct QwenBackendCaps {
     // cores".
     bool cooperative_matrix{false};
     luisa::string cooperative_matrix_extension{};
+    // ---- Vulkan MATRIX CORES (plan P0-2) -----------------------------------
+    // Everything below is read from the SAME VulkanExtensionStatusExt::
+    // cooperative_status() record as the two fields above, so a report can state
+    // which Vulkan matrix-core kernels a run could have taken instead of guessing
+    // from the device name.
+    //
+    // VK_KHR_shader_integer_dot_product (core in Vulkan 1.3) is ENABLED on the
+    // logical device, i.e. dsl::dot4x8 lowers to OpSDot (not the portable bitfield
+    // fallback) and a DP4A GEMM is worth attempting. False = the instruction would
+    // be emulated, which the plan's `--vk-dp4a` gate refuses to call a fast path.
+    bool vk_integer_dot_product{false};
+    // VK_KHR_cooperative_matrix is enabled on the logical device AND the driver
+    // enumerated at least one configuration. "enabled but 0 configurations" is a
+    // device on which no cooperative-matrix kernel can be built.
+    bool vk_coopmat_enabled{false};
+    uint32_t vk_coopmat_config_count{0};
+    // A usable 16x16x16 BF16*BF16 + FP32->FP32 subgroup-scope configuration exists
+    // AND shaderBFloat16CooperativeMatrix was enabled with it -- the conjunction a
+    // BF16 cooperative-matrix prefill GEMM has to gate on (the extension alone is
+    // not enough: the BF16 component type is its own feature).
+    bool vk_coopmat_bf16{false};
+    bool vk_coopmat_fp16{false};
+    // A SINT8*SINT8 + SINT32->SINT32 configuration exists (exact K reported below,
+    // 32 on NVIDIA, 16 elsewhere) and shaderInt8 is available.
+    bool vk_coopmat_int8{false};
+    uint32_t vk_coopmat_bf16_m{0};
+    uint32_t vk_coopmat_bf16_n{0};
+    uint32_t vk_coopmat_bf16_k{0};
+    uint32_t vk_coopmat_int8_m{0};
+    uint32_t vk_coopmat_int8_n{0};
+    uint32_t vk_coopmat_int8_k{0};
     // Short human-readable caveats (empty when nothing needs explaining).
     luisa::string notes{};
 };

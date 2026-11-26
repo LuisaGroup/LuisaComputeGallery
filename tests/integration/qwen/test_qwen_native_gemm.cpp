@@ -36,6 +36,8 @@
 #include "qwen/cuda_tile_gemm.h"
 #include "qwen/dsl_ops.h"
 #include "qwen/native_gemm.h"
+#include "qwen/vk_coopmat_gemm.h"
+#include <luisa/backends/ext/vk_extension_ext.h>
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
@@ -110,9 +112,57 @@ constexpr float kFp32Tol = 1e-1f;
     return rel_max <= tol;
 }
 
+// The generated translation unit carries ONE kernel per Q8_0 realization, each
+// behind its own `#if QN_Q8 == ...` guard, so NVRTC compiles exactly one of them.
+// A text assertion about "the kernel" therefore has to look at the text NVRTC
+// really sees: this drops the arms `q8` disables (guard/`#endif` sentinels are
+// `#if QN_Q8 == ...` and `#endif// QN_Q8 == ...` with the SAME condition text).
+[[nodiscard]] luisa::string q8_effective_source(luisa::string_view text, uint32_t q8) {
+    luisa::string out;
+    size_t begin = 0u;
+    bool dropping = false;
+    luisa::string dropped_condition;
+    while (begin <= text.size()) {
+        auto end = text.find('\n', begin);
+        if (end == luisa::string_view::npos) { end = text.size(); }
+        auto line = text.substr(begin, end - begin);
+        begin = end + 1u;
+        auto starts_with = [&](luisa::string_view prefix) {
+            return line.size() >= prefix.size() && line.substr(0u, prefix.size()) == prefix;
+        };
+        if (!dropping && starts_with("#if QN_Q8 ==")) {
+            auto condition = luisa::string{line.substr(4u)};// after "#if "
+            auto enabled = false;
+            for (auto needle = condition.find("QN_Q8 == ");
+                 needle != luisa::string::npos;
+                 needle = condition.find("QN_Q8 == ", needle + 1u)) {
+                // "QN_Q8 == " is nine characters, so the value is the NEXT one.
+                const auto digit = needle + 9u < condition.size() ? condition[needle + 9u] : '\0';
+                if (digit == static_cast<char>('0' + static_cast<int>(q8))) { enabled = true; }
+            }
+            if (!enabled) {
+                dropping = true;
+                dropped_condition = condition;
+                continue;
+            }
+        } else if (dropping && starts_with("#endif// ")) {
+            if (line.substr(9u) == dropped_condition) {
+                dropping = false;
+                dropped_condition.clear();
+                continue;
+            }
+        }
+        if (!dropping) {
+            out.append(line);
+            out.append("\n");
+        }
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // 1. device-free contract
-// ---------------------------------------------------------------------------
+
 void test_contract() {
     QwenNativeGemmConfig cfg{};
     check(validate_qwen_native_gemm_config(cfg).ok(), "native gemm default tiling accepted");
@@ -191,15 +241,19 @@ void test_contract() {
     // Generated source: the tiling is baked in and there is exactly one kernel.
     {
         auto source = qwen_native_gemm_cuda_source(cfg, false);
+        // One `__global__` per Q8_0 arm is in the TEMPLATE; QN_Q8 selects which
+        // survive the preprocessor, and this is the text NVRTC really compiles.
+        const auto effective = q8_effective_source(source, 0u);
         const auto count = [&](luisa::string_view needle) {
             size_t n = 0u;
-            for (auto pos = source.find(needle); pos != luisa::string::npos;
-                 pos = source.find(needle, pos + needle.size())) {
+            for (auto pos = effective.find(needle); pos != luisa::string::npos;
+                 pos = effective.find(needle, pos + needle.size())) {
                 n++;
             }
             return n;
         };
-        check(count("__global__") == 1u, "generated source declares exactly one __global__ kernel");
+        check(count("__global__") == 1u,
+              "the bf16 translation unit declares exactly one __global__ kernel");
         // The trailing space distinguishes the asm operand string from the same
         // text inside the sm_80 `#error` message.
         check(count("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 ") == 1u,
@@ -226,6 +280,325 @@ void test_contract() {
               "the fp8 source compiles the E4M3 widening and its scale group in");
         check(fp8_source.find("0x3C800000u") != luisa::string::npos,
               "the fp8 source decodes E4M3 with the branchless magic-constant identity");
+
+    // ---- Q8_0 realizations (plan P0-1) --------------------------------------
+    check(qwen_native_gemm_supported_format(QwenWeightFormat::q8_0),
+          "native gemm supports q8_0 weights (int8 tensor cores / dp4a / widened)");
+    check(!qwen_native_gemm_supported_format(QwenWeightFormat::w4),
+          "native gemm still refuses w4 storage");
+    check(validate_qwen_native_gemm_shape(16u, 1024u, 2560u, QwenWeightFormat::q8_0, 32u).ok(),
+          "native gemm shape gate accepts the q8_0 model geometry");
+    check(!validate_qwen_native_gemm_shape(16u, 1024u, 2560u, QwenWeightFormat::q8_0, 64u).ok(),
+          "native gemm shape gate refuses a q8_0 group that is not the 32-block");
+    check(!validate_qwen_native_gemm_shape(16u, 1024u, 2548u, QwenWeightFormat::q8_0, 32u).ok(),
+          "native gemm shape gate refuses q8_0 K % 32 != 0 (a k step must be a whole block)");
+    {
+        bool ok = qwen_native_q8_mode_name(QwenNativeQ8Mode::dp4a) == luisa::string_view{"dp4a"} &&
+                  qwen_native_q8_mode_name(QwenNativeQ8Mode::int8_mma) == luisa::string_view{"int8_mma"} &&
+                  qwen_native_q8_mode_name(QwenNativeQ8Mode::bf16_widen) == luisa::string_view{"bf16_widen"};
+        ok = ok && parse_qwen_native_q8_mode("auto").ok() &&
+             *parse_qwen_native_q8_mode("auto").value == QwenNativeQ8Mode::automatic &&
+             parse_qwen_native_q8_mode("bf16").ok() &&
+             *parse_qwen_native_q8_mode("bf16").value == QwenNativeQ8Mode::bf16_widen &&
+             parse_qwen_native_q8_mode("dp4a").ok() &&
+             *parse_qwen_native_q8_mode("dp4a").value == QwenNativeQ8Mode::dp4a &&
+             parse_qwen_native_q8_mode("int8").ok() &&
+             *parse_qwen_native_q8_mode("int8").value == QwenNativeQ8Mode::int8_mma;
+        ok = ok && !parse_qwen_native_q8_mode("fp8").ok() &&
+             !parse_qwen_native_q8_mode("").ok();
+        check(ok, "q8 realization names and the CLI parser round-trip");
+    }
+    check(qwen_native_gemm_entry_name(QwenWeightFormat::q8_0, QwenNativeQ8Mode::int8_mma) ==
+                  luisa::string_view{"qwen_native_gemm_q8_i8mma"} &&
+              qwen_native_gemm_entry_name(QwenWeightFormat::q8_0, QwenNativeQ8Mode::dp4a) ==
+                  luisa::string_view{"qwen_native_gemm_q8_dp4a"} &&
+              qwen_native_gemm_entry_name(QwenWeightFormat::q8_0, QwenNativeQ8Mode::bf16_widen) ==
+                  luisa::string_view{"qwen_native_gemm_q8_widen"},
+          "each q8 realization has its own entry point");
+    check(qwen_native_gemm_entry_name(QwenWeightFormat::q8_0, QwenNativeQ8Mode::automatic).empty(),
+          "the automatic q8 request names no single kernel");
+    {
+        // The three generated sources: each bakes in ITS realization, the widening
+        // arm reuses the BF16 m16n8k16 mma, the int8 arm issues the s8 m16n8k32 mma
+        // over cp.async weight words with the butterfly amax reduction, and the dp4a
+        // arm issues dp4a.s32.s32.
+        auto cfg_widen = cfg;
+        cfg_widen.q8_mode = QwenNativeQ8Mode::bf16_widen;
+        auto src_widen = qwen_native_gemm_cuda_source(cfg_widen, false, QwenWeightFormat::q8_0);
+        auto cfg_mma = cfg;
+        cfg_mma.q8_mode = QwenNativeQ8Mode::int8_mma;
+        auto src_mma = qwen_native_gemm_cuda_source(cfg_mma, false, QwenWeightFormat::q8_0);
+        auto cfg_dp = cfg;
+        cfg_dp.q8_mode = QwenNativeQ8Mode::dp4a;
+        auto src_dp = qwen_native_gemm_cuda_source(cfg_dp, false, QwenWeightFormat::q8_0);
+        const auto count = [](const luisa::string &text, luisa::string_view needle) {
+            size_t n = 0u;
+            for (auto pos = text.find(needle); pos != luisa::string::npos;
+                 pos = text.find(needle, pos + needle.size())) {
+                n++;
+            }
+            return n;
+        };
+        // The text NVRTC really compiles for each arm: the other two arms are
+        // preprocessed out, so an assertion about "the kernel" means the one that runs.
+        const auto widen_eff = q8_effective_source(src_widen, 1u);
+        const auto mma_eff = q8_effective_source(src_mma, 2u);
+        const auto dp_eff = q8_effective_source(src_dp, 3u);
+        check(src_widen.find("#define QN_Q8 1\n") != luisa::string::npos &&
+                  src_widen.find("#define QN_GROUP 32\n") != luisa::string::npos &&
+                  src_widen.find("qwen_native_gemm_q8_widen") != luisa::string::npos &&
+                  src_widen.find("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 ") !=
+                      luisa::string::npos,
+              "the q8 bf16_widen source reuses the BF16 m16n8k16 mma with the 32-block group");
+        check(src_mma.find("#define QN_Q8 2\n") != luisa::string::npos &&
+                  src_mma.find("qwen_native_gemm_q8_i8mma") != luisa::string::npos &&
+                  src_mma.find("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 ") !=
+                      luisa::string::npos &&
+                  // The dp4a/mma CALL SITES are what distinguishes the kernels: the asm helpers
+                  // themselves live in the shared int8 helper block and compile into every q8 arm.
+                  mma_eff.find("qn_mma_i8(d, a[mi], b[ni]);") != luisa::string::npos &&
+                  mma_eff.find("qn_dp4a(av[") == luisa::string::npos,
+              "the q8 int8_mma source issues the s8 m16n8k32 mma and no dp4a");
+        check(src_mma.find("cp.async.cg.shared.global") != luisa::string::npos &&
+                  src_mma.find("shfl.sync.bfly.b32") != luisa::string::npos &&
+                  src_mma.find("ldmatrix.sync.aligned.m8n8.x4") != luisa::string::npos,
+              "the q8 int8_mma source stages weights by cp.async and reduces amax by butterfly "
+              "shuffles");
+        check(src_dp.find("#define QN_Q8 3\n") != luisa::string::npos &&
+                  src_dp.find("qwen_native_gemm_q8_dp4a") != luisa::string::npos &&
+                  src_dp.find("dp4a.s32.s32") != luisa::string::npos &&
+                  dp_eff.find("qn_dp4a(av[") != luisa::string::npos &&
+                  dp_eff.find("qn_mma_i8(d, a[mi], b[ni]);") == luisa::string::npos,
+              "the q8 dp4a source issues dp4a.s32.s32 and no int8 mma");
+        check(count(widen_eff, "__global__") == 1u && count(mma_eff, "__global__") == 1u &&
+                  count(dp_eff, "__global__") == 1u,
+              "each q8 source declares exactly one __global__ kernel");
+        check(src_widen.find("@") == luisa::string::npos &&
+                  src_mma.find("@") == luisa::string::npos &&
+                  src_dp.find("@") == luisa::string::npos,
+              "the q8 sources have no unsubstituted token");
+        check(qwen_native_gemm_cuda_source(cfg, false, QwenWeightFormat::q8_0).empty(),
+              "the automatic q8 request has no single kernel (it is a host-side choice)");
+        // BF16/FP8 storage is unaffected by the selector.
+        auto cfg_bf16_nonauto = cfg;
+        cfg_bf16_nonauto.q8_mode = QwenNativeQ8Mode::dp4a;
+        check(qwen_native_gemm_cuda_source(cfg_bf16_nonauto, false, QwenWeightFormat::bf16)
+                      .find("#define QN_Q8 0\n") != luisa::string::npos,
+              "a bf16 source ignores the q8 selector");
+    }
+    {
+        // The dp4a realization is a FIXED 64-row tile, so its plan tiles M by 64
+        // while every other realization tiles by block_m.
+        auto mma_plan = plan_qwen_native_gemm_dispatch(130u, 256u, 2560u, cfg,
+                                                       QwenNativeQ8Mode::int8_mma);
+        auto dp_plan = plan_qwen_native_gemm_dispatch(130u, 256u, 2560u, cfg, QwenNativeQ8Mode::dp4a);
+        check(mma_plan.ok() && mma_plan.value->blocks_x == 2u,
+              "the int8_mma plan tiles M by block_m (128)");
+        check(dp_plan.ok() && dp_plan.value->blocks_x == 3u,
+              "the dp4a plan tiles M by its fixed 64 rows");
+        check(qwen_native_gemm_row_tile(cfg, QwenNativeQ8Mode::dp4a) == 64u &&
+                  qwen_native_gemm_row_tile(cfg, QwenNativeQ8Mode::int8_mma) == cfg.block_m,
+              "qwen_native_gemm_row_tile reports each realization's row tile");
+    }
+    check(qwen_native_q8_dp4a_max_rows == 64u,
+          "the automatic q8 rule keeps dp4a for rows <= 64 (llama.cpp's MMQ boundary)");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. device-free contract of the SHAPE-SPECIALIZED DISPATCH TABLES (plan P2-4)
+// ---------------------------------------------------------------------------
+// The tables are the measured policy, so they are pinned HERE, on the host, without
+// a device: every row must be a legal tiling and the shape rule must answer exactly
+// the rows the measurements selected. A drift in the rule changes which kernel runs
+// for the model's projections, which no device run would attribute to the rule.
+void test_dispatch_tables() {
+    using F = QwenWeightFormat;
+    const auto pinned = [](F f) {
+        return qwen_native_gemm_bucket_override(f) < qwen_native_gemm_tuning_table(f).size();
+    };
+    // Every index the rule can answer is inside the format's table.
+    {
+        bool all_valid = true;
+        for (auto f : {F::bf16, F::q8_0, F::fp8_e4m3}) {
+            const auto table = qwen_native_gemm_tuning_table(f);
+            all_valid = all_valid && !table.empty();
+            for (uint64_t m : {0ull, 1ull, 16ull, 32ull, 33ull, 64ull, 128ull, 129ull, 256ull,
+                               257ull, 1024ull, 4096ull}) {
+                for (uint64_t n : {32ull, 256ull, 1024ull, 2560ull, 2561ull, 4096ull, 9216ull}) {
+                    for (uint64_t k : {32ull, 2560ull, 9216ull}) {
+                        all_valid = all_valid && qwen_native_gemm_tile_index_for(f, m, n, k) <
+                                                     table.size();
+                    }
+                }
+            }
+        }
+        check(all_valid,
+              "qwen_native_gemm_tile_index_for always answers a legal row of the format's table");
+    }
+    // BF16: four rows, the measured geometries, every one legal.
+    {
+        const auto table = qwen_native_gemm_tuning_table(F::bf16);
+        check(table.size() == 4u, "the bf16 tuning table has the four measured tiles");
+        bool legal = true;
+        for (auto i = 0u; i < table.size(); i++) {
+            legal = legal && validate_qwen_native_gemm_config(table[i].cfg).ok();
+            legal = legal && table[i].name != nullptr && table[i].name[0] != '\0';
+        }
+        check(legal, "every bf16 tuning-table tile passes validate_qwen_native_gemm_config");
+        check(table.size() == 4u &&
+                  luisa::string_view{table[0].name} == "default_128x64" &&
+                  table[0].cfg.block_m == 128u && table[0].cfg.block_n == 64u &&
+                  table[0].cfg.block_k == 32u && table[0].cfg.warps == 8u &&
+                  luisa::string_view{table[1].name} == "wide_64x128" &&
+                  table[1].cfg.block_m == 64u && table[1].cfg.block_n == 128u &&
+                  table[1].cfg.warps == 8u &&
+                  luisa::string_view{table[2].name} == "med_64x64" &&
+                  table[2].cfg.block_m == 64u && table[2].cfg.block_n == 64u &&
+                  table[2].cfg.warps == 4u &&
+                  luisa::string_view{table[3].name} == "small_32x128" &&
+                  table[3].cfg.block_m == 32u && table[3].cfg.block_n == 128u &&
+                  table[3].cfg.warps == 4u,
+              "the bf16 table is default_128x64 / wide_64x128 / med_64x64 / small_32x128");
+    }
+    // BF16 shape rule: M = 16/64/128/1024 across N = 1024/2560/9216.
+    if (!pinned(F::bf16)) {
+        struct Case { uint64_t m, n; uint32_t want; const char *why; };
+        const Case cases[] = {
+            {16u, 1024u, 3u, "bf16 M=16 N=1024 takes the 32x128 tile (one m16 fragment row set)"},
+            {16u, 2560u, 3u, "bf16 M=16 N=2560 takes the 32x128 tile"},
+            {16u, 9216u, 3u, "bf16 M=16 N=9216 takes the 32x128 tile"},
+            {64u, 1024u, 3u, "bf16 M=64 N=1024 takes the 32x128 tile"},
+            {64u, 2560u, 3u, "bf16 M=64 N=2560 takes the 32x128 tile"},
+            {64u, 9216u, 2u, "bf16 M=64 N=9216 takes the 64x64 tile"},
+            {128u, 1024u, 3u, "bf16 M=128 N=1024 takes the 32x128 tile"},
+            {128u, 2560u, 3u, "bf16 M=128 N=2560 takes the 32x128 tile"},
+            {128u, 9216u, 0u, "bf16 M=128 N=9216 takes the 128x64 default tile"},
+            {1024u, 1024u, 0u, "bf16 M=1024 N=1024 keeps the 128x64 default tile"},
+            {1024u, 2560u, 1u, "bf16 M=1024 N=2560 takes the 64x128 tile"},
+            {1024u, 9216u, 1u, "bf16 M=1024 N=9216 takes the 64x128 tile"},
+        };
+        for (const auto &c : cases) {
+            const auto idx = qwen_native_gemm_tile_index_for(F::bf16, c.m, c.n, 2560u);
+            check(idx == c.want, c.why, luisa::format("row {} (expected {})", idx, c.want));
+        }
+    }
+    // Q8_0 and FP8 E4M3: three rows (no 32x128 - it was measured on BF16 only).
+    {
+        for (auto f : {F::q8_0, F::fp8_e4m3}) {
+            const auto table = qwen_native_gemm_tuning_table(f);
+            bool legal = table.size() == 3u;
+            for (auto i = 0u; i < table.size(); i++) {
+                legal = legal && validate_qwen_native_gemm_config(table[i].cfg).ok() &&
+                        luisa::string_view{table[i].name} != "";
+            }
+            legal = legal && luisa::string_view{table[0].name} == "default_128x64" &&
+                    luisa::string_view{table[1].name} == "wide_64x128" &&
+                    luisa::string_view{table[2].name} == "med_64x64";
+            check(legal, "the q8_0 / fp8 tuning tables are the three measured tiles and every "
+                         "one of them is legal",
+                  luisa::string{qwen_weight_format_name(f)});
+        }
+        check(qwen_native_gemm_tuning_table(F::w4).empty(),
+              "a format with no realization has no tuning table");
+    }
+    if (!pinned(F::q8_0)) {
+        struct Case { uint64_t m, n; uint32_t want; const char *why; };
+        const Case cases[] = {
+            {16u, 2560u, 2u, "q8_0 M=16 N=2560 takes the 64x64 tile"},
+            {128u, 2560u, 2u, "q8_0 M=128 N=2560 takes the 64x64 tile"},
+            {1024u, 2560u, 0u, "q8_0 M=1024 N=2560 takes the 128x64 default tile"},
+            {16u, 9216u, 1u, "q8_0 M=16 N=9216 takes the 64x128 tile"},
+            {128u, 9216u, 0u, "q8_0 M=128 N=9216 takes the 128x64 default tile"},
+            {1024u, 9216u, 0u, "q8_0 M=1024 N=9216 takes the 128x64 default tile"},
+        };
+        for (const auto &c : cases) {
+            const auto idx = qwen_native_gemm_tile_index_for(F::q8_0, c.m, c.n, 2560u);
+            check(idx == c.want, c.why, luisa::format("row {} (expected {})", idx, c.want));
+        }
+    }
+    if (!pinned(F::fp8_e4m3)) {
+        struct Case { uint64_t m, n; uint32_t want; const char *why; };
+        const Case cases[] = {
+            {16u, 9216u, 1u, "fp8 M=16 N=9216 takes the 64x128 tile"},
+            {16u, 1024u, 0u, "fp8 M=16 N=1024 keeps the 128x64 default tile"},
+            {128u, 1024u, 2u, "fp8 M=128 N=1024 takes the 64x64 tile"},
+            {256u, 1024u, 2u, "fp8 M=256 N=1024 takes the 64x64 tile"},
+            {512u, 1024u, 0u, "fp8 M=512 N=1024 keeps the 128x64 default tile"},
+            // The measured rule's `(m <= 128 || n <= 1024)` disjunct puts the 128-row
+            // boundary itself in the narrow-N bucket, so M=128 N=2560 takes the 64x64
+            // tile instead of the default one.
+            {128u, 2560u, 2u, "fp8 M=128 N=2560 takes the 64x64 tile (the 128-row boundary "
+                              "belongs to the narrow bucket)"},
+            {1024u, 9216u, 0u, "fp8 M=1024 N=9216 keeps the 128x64 default tile"},
+        };
+        for (const auto &c : cases) {
+            const auto idx = qwen_native_gemm_tile_index_for(F::fp8_e4m3, c.m, c.n, 2560u);
+            check(idx == c.want, c.why, luisa::format("row {} (expected {})", idx, c.want));
+        }
+    }
+    // Fused SwiGLU tiles: two rows (128x64x32/8 warps and 64x64x32/4 warps).
+    {
+        check(qwen_native_gemm_swiglu_config().block_m == 128u &&
+                  qwen_native_gemm_swiglu_config().block_n == 64u &&
+                  qwen_native_gemm_swiglu_config().warps == 8u,
+              "the shipped fused SwiGLU tile is 128x64x32 with 8 warps");
+        const auto q8_rule = [](uint64_t m) { return (m <= 64u || m >= 256u) ? 1u : 0u; };
+        const auto bf16_rule = [](uint64_t m) { return m <= 64u ? 1u : 0u; };
+        bool ok = true;
+        for (uint64_t m : {16ull, 32ull, 64ull, 65ull, 128ull, 255ull, 256ull, 1024ull}) {
+            ok = ok && qwen_native_gemm_swiglu_tile_index_for(F::q8_0, m) == q8_rule(m) &&
+                 qwen_native_gemm_swiglu_tile_index_for(F::bf16, m) == bf16_rule(m) &&
+                 qwen_native_gemm_swiglu_tile_index_for(F::fp8_e4m3, m) == bf16_rule(m);
+        }
+        check(ok, "the fused SwiGLU rule selects the 64x64 tile for a small M (and, for q8_0, "
+                  "for a large one)");
+    }
+    // ---- VULKAN cooperative-matrix table ---------------------------------------
+    {
+        const auto bf16 = qwen_vk_gemm_tuning_table(F::bf16);
+        check(bf16.size() == 3u, "the vk bf16 tuning table has the three measured tiles");
+        bool legal = true;
+        for (auto i = 0u; i < bf16.size(); i++) {
+            legal = legal && validate_qwen_vk_coopmat_config(bf16[i].cfg).ok();
+        }
+        legal = legal && luisa::string_view{bf16[0].name} == "default_64x64" &&
+                bf16[0].cfg.block_m == 64u && bf16[0].cfg.block_n == 64u &&
+                bf16[0].cfg.warps == 4u &&
+                luisa::string_view{bf16[1].name} == "small_32x64" &&
+                bf16[1].cfg.block_m == 32u && bf16[1].cfg.block_n == 64u &&
+                bf16[1].cfg.warps == 2u &&
+                luisa::string_view{bf16[2].name} == "wide_64x128" &&
+                bf16[2].cfg.block_m == 64u && bf16[2].cfg.block_n == 128u &&
+                bf16[2].cfg.warps == 8u;
+        check(legal, "every vk bf16 tuning-table tile is legal and is the measured geometry");
+        for (auto f : {F::q8_0, F::fp8_e4m3}) {
+            const auto table = qwen_vk_gemm_tuning_table(f);
+            check(table.size() == 1u && validate_qwen_vk_coopmat_config(table[0].cfg).ok() &&
+                      luisa::string_view{table[0].name} == "default_64x64",
+                  "the vk 8-bit tuning table has one legal default row",
+                  luisa::string{qwen_weight_format_name(f)});
+            check(qwen_vk_gemm_tile_index_for(f, 16u, 9216u, 2560u) == 0u &&
+                      qwen_vk_gemm_tile_index_for(f, 256u, 9216u, 2560u) == 0u,
+                  "every vk 8-bit shape keeps the default tile");
+        }
+        check(qwen_vk_gemm_tuning_table(F::w4).empty(),
+              "a format with no vk realization has no tuning table");
+        if (qwen_vk_gemm_bucket_override(F::bf16) == bf16.size()) {
+            const auto idx = [](uint64_t m, uint64_t n) {
+                return qwen_vk_gemm_tile_index_for(F::bf16, m, n, 2560u);
+            };
+            check(idx(16u, 4096u) == 1u,
+                  "vk bf16 M=16 N=4096 takes the 32x64 tile (twice the workgroups)");
+            check(idx(128u, 4096u) == 2u && idx(256u, 4096u) == 0u,
+                  "vk bf16 M=128 N=4096 takes the 64x128 tile; M=256 keeps 64x64");
+            check(idx(16u, 1024u) == 0u && idx(128u, 1024u) == 0u && idx(1024u, 9216u) == 0u,
+                  "every other vk bf16 shape keeps the 64x64 default tile");
+        }
+        // Pinned rows: an index and a row name both resolve, and a typo is ignored.
+        check(qwen_native_gemm_bucket_override(F::w4) == 0u &&
+                  qwen_vk_gemm_bucket_override(F::w4) == 0u,
+              "a format with no table pins nothing (an empty table answers size 0)");
     }
 }
 
@@ -282,7 +655,8 @@ bool dispatch_native(Stream &stream, QwenNativeGemm &gemm, const Sample &s, bool
 // FP32-activation oracle the engine's fallback path uses, and (fed the already
 // BF16-rounded activations) the exactness oracle of the tensor-core kernel.
 luisa::vector<float> run_dsl_gemm(Device &dev, Stream &stream, QwenWeightFormat format,
-                                  const Sample &s, luisa::span<const float> x, bool residual) {
+const Sample &s, luisa::span<const float> x, bool residual,
+uint32_t group = kGroup) {
     auto bx = upload(dev, stream, luisa::vector<float>{x.begin(), x.end()});
     auto bw = upload(dev, stream, s.words);
     auto bs = upload(dev, stream, s.scales);
@@ -293,9 +667,9 @@ luisa::vector<float> run_dsl_gemm(Device &dev, Stream &stream, QwenWeightFormat 
     auto plan = plan_qwen_gemm_dispatch(s.m, s.n, s.k);
     if (!plan.ok()) { return {}; }
     luisa::vector<float> out;
-    stream << shader(bx, bw, bs, br, by, s.m, s.n, s.k, kGroup, plan.value->padded_cols)
-                  .dispatch(plan.value->total_x, plan.value->total_y)
-           << synchronize();
+    stream << shader(bx, bw, bs, br, by, s.m, s.n, s.k, group, plan.value->padded_cols)
+     .dispatch(plan.value->total_x, plan.value->total_y)
+     << synchronize();
     out = download(stream, by, size_t(s.m) * s.n);
     return out;
 }
@@ -418,6 +792,92 @@ void test_model_shapes(QwenNativeGemm &gemm, Device &dev, Stream &stream, Rng &r
             check(false, (name + " mt plan").c_str(), mt_plan.status.detail);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. the SHAPE-SPECIALIZED TABLE in table mode (plan P2-4)
+// ---------------------------------------------------------------------------
+// One object, several tiles: every (M, N) below selects a DIFFERENT row of
+// qwen_native_gemm_tuning_table(bf16), and each dispatch must match the BF16-activation
+// oracle exactly like the single-tile arm does. This is what proves the table is
+// actually dispatched per shape instead of one tile serving everything.
+void test_table_tiles(QwenNativeGemm &gemm, Device &dev, Stream &stream, Rng &rng) {
+    if (gemm.tile_count() <= 1u) {
+        std::printf("SKIP: the shape-specialized GEMM table is off (LUISA_QWEN_CUDA_GEMM_TILE "
+                    "pins one tile), so there is no multi-tile dispatch to compare; the "
+                    "single-tile arms above already covered the kernel.\n");
+        return;
+    }
+    check(gemm.table_mode() && gemm.tile_count() == 4u,
+          "the default bf16 object compiled the four-row tuning table",
+          luisa::format("{} tile(s), table mode {}", gemm.tile_count(),
+                        gemm.table_mode() ? "on" : "off"));
+    struct Shape { uint32_t m, n, k; };
+    // Small K keeps the GPU work trivial; every N crosses a measured N boundary (1024 /
+    // 2560 / 4096) and every M a measured M boundary (32 / 64 / 128 / 256).
+    const Shape shapes[] = {
+        {16u, 1024u, 64u},
+        {16u, 4096u, 64u},
+        {64u, 1024u, 64u},
+        {64u, 4096u, 64u},
+        {128u, 1024u, 64u},
+        {128u, 4096u, 64u},
+        {256u, 1024u, 64u},
+        {256u, 2560u, 64u},
+        {256u, 4096u, 64u},
+    };
+    luisa::vector<uint32_t> tiles;// distinct (block_m, block_n) pairs, packed for the report
+    bool all_rows_legal = true;
+    for (const auto &shape : shapes) {
+        const auto &tile = gemm.tile_config_for(shape.m, shape.n, shape.k);
+        all_rows_legal = all_rows_legal && validate_qwen_native_gemm_config(tile).ok();
+        const auto key = tile.block_m * 1024u + tile.block_n;
+        bool known = false;
+        for (auto t : tiles) { known = known || t == key; }
+        if (!known) { tiles.emplace_back(key); }
+        auto s = make_sample(rng, shape.m, shape.n, shape.k);
+        auto bx = upload(dev, stream, s.x_bf16);
+        auto bw = upload(dev, stream, s.words);
+        auto bs = upload(dev, stream, s.scales);
+        auto br = upload(dev, stream, s.residual);
+        auto by = dev.create_buffer<float>(size_t(s.m) * s.n);
+        luisa::string name = luisa::format("native gemm table M={} N={} K={} tile {}x{}x{}",
+                                           s.m, s.n, s.k, tile.block_m, tile.block_n,
+                                           tile.block_k);
+        if (!dispatch_native(stream, gemm, s, false, bx, bw, bs, br, by, name.c_str())) {
+            continue;
+        }
+        auto got = download(stream, by, size_t(s.m) * s.n);
+        auto oracle = run_dsl_gemm(dev, stream, QwenWeightFormat::bf16, s, s.x_bf16, false);
+        if (oracle.empty()) {
+            check(false, (name + " dsl oracle").c_str(), "the reference GEMM did not run");
+            continue;
+        }
+        check_agreement(got, oracle, kOracleTol, (name + " vs bf16-x oracle").c_str());
+    }
+    check(all_rows_legal,
+          "every table row tile_config_for() selects for these shapes is a legal tiling");
+    check(tiles.size() == 4u,
+          "the table-mode object dispatched all four table rows over the shape set",
+          luisa::format("{} distinct tile(s): {}x{}, {}x{}, {}x{}, {}x{}", tiles.size(),
+                        tiles.empty() ? 0u : tiles[0] / 1024u,
+                        tiles.empty() ? 0u : tiles[0] % 1024u,
+                        tiles.size() < 2u ? 0u : tiles[1] / 1024u,
+                        tiles.size() < 2u ? 0u : tiles[1] % 1024u,
+                        tiles.size() < 3u ? 0u : tiles[2] / 1024u,
+                        tiles.size() < 3u ? 0u : tiles[2] % 1024u,
+                        tiles.size() < 4u ? 0u : tiles[3] / 1024u,
+                        tiles.size() < 4u ? 0u : tiles[3] % 1024u));
+    // The single-tile accessors keep their documented meaning in table mode: `config()`
+    // is the caller's (default) tiling, `tile_count()` the table size.
+    check(gemm.config().block_m == 128u && gemm.config().block_n == 64u &&
+              gemm.config().warps == 8u,
+          "config() still reports the default 128x64x32/8-warp tiling in table mode");
+    check(gemm.tile_config(0u).block_m == 128u && gemm.tile_config(1u).block_m == 64u &&
+              gemm.tile_config(2u).block_m == 64u && gemm.tile_config(3u).block_m == 32u,
+          "tile_config(idx) enumerates the compiled table rows in bucket order");
+    check(gemm.tile_config(gemm.tile_count()).block_m == gemm.config().block_m,
+          "tile_config() past the last row answers config() instead of reading out of range");
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +1083,243 @@ void test_fp8(Device &dev, Stream &stream, Rng &rng) {
     gemm.reset();
 }
 
+
+// ---------------------------------------------------------------------------
+// 5b. Q8_0 realizations (plan P0-1): bf16_widen, dp4a and int8_mma
+// ---------------------------------------------------------------------------
+// A Q8_0 sample in the packed ABI the engine's weight upload produces: `words`
+// holds 4 SIGNED int8 codes per uint32 (low byte first, the GGUF block payload
+// verbatim) and `scales` one exact FP32 scale per 32-element K block per row, so
+// the dequantized weight is int8(code) * scale[n * (k/32) + k/32]. Every 256-code
+// value occurs, so both signs and the -128 extreme are exercised.
+[[nodiscard]] Sample make_q8_sample(Rng &rng, uint32_t m, uint32_t n, uint32_t k) {
+    Sample s;
+    s.m = m;
+    s.n = n;
+    s.k = k;
+    s.x.resize(size_t(m) * k);
+    rng.fill(s.x, -1.f, 1.f);
+    s.x_bf16.resize(s.x.size());
+    for (size_t i = 0; i < s.x.size(); i++) { s.x_bf16[i] = bf16_round(s.x[i]); }
+    s.words.resize(size_t(n) * k / 4u);
+    for (auto &w : s.words) { w = rng.next(); }
+    s.scales.resize(size_t(n) * (k / 32u));
+    for (auto &v : s.scales) { v = rng.u(0.25f, 1.0f); }// strictly positive blocks
+    s.residual.resize(size_t(m) * n);
+    rng.fill(s.residual, -0.5f, 0.5f);
+    return s;
+}
+
+// The activation the two INT8 realizations quantize on the DEVICE, reproduced on
+// the host: for each intrinsic 32-element K block, amax over the block,
+// d = amax/127 (0 for an all-zero block), q = clamp(rint(x * 127/amax), -127, 127)
+// and the dequantized value q*d. Both divisions and the multiply are single FP32
+// operations and cvt.rni is round-to-nearest-even, so this vector is bit-identical
+// to what qn_store_a_i8 writes into the shared tile; a reference GEMM fed it is
+// therefore the kernel's EXACT oracle (accumulation order only).
+[[nodiscard]] luisa::vector<float> q8_quantize_activation(const luisa::vector<float> &x,
+                                                         uint32_t m, uint32_t k) {
+    luisa::vector<float> out(x.size(), 0.0f);
+    for (uint32_t row = 0; row < m; row++) {
+        for (uint32_t k0 = 0; k0 < k; k0 += 32u) {
+            float amax = 0.0f;
+            for (uint32_t j = 0; j < 32u; j++) {
+                const float v = std::fabs(x[size_t(row) * k + k0 + j]);
+                amax = v > amax ? v : amax;
+            }
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const float d = amax / 127.0f;
+            for (uint32_t j = 0; j < 32u; j++) {
+                const auto index = size_t(row) * k + k0 + j;
+                int q = static_cast<int>(std::nearbyint(x[index] * inv));
+                q = q > 127 ? 127 : (q < -127 ? -127 : q);
+                out[index] = static_cast<float>(q) * d;
+            }
+        }
+    }
+    return out;
+}
+
+// Q8_0 codes -> packed BF16 words, i.e. exactly the shared B tile of the
+// `bf16_widen` realization (qn_store_b_scaled_regs): BF16(int8(code) * scale),
+// two codes per little-endian word.
+[[nodiscard]] luisa::vector<uint32_t> widen_q8_words(const Sample &s) {
+    luisa::vector<uint32_t> words(size_t(s.n) * s.k / 2u, 0u);
+    for (uint32_t n = 0; n < s.n; n++) {
+        for (uint32_t k = 0; k < s.k; k += 2u) {
+            unsigned packed[2];
+            for (unsigned j = 0; j < 2u; j++) {
+                const auto index = size_t(n) * s.k + k + j;
+                const unsigned word = s.words[index >> 2u];
+                const unsigned code = (word >> ((index & 3u) * 8u)) & 0xFFu;
+                const int v = static_cast<int>(code & 0x7Fu) - static_cast<int>(code & 0x80u);
+                const float scale = s.scales[size_t(n) * (s.k / 32u) + (k + j) / 32u];
+                packed[j] = host_f32_to_bf16_bits(static_cast<float>(v) * scale);
+            }
+            words[size_t(n) * s.k / 2u + k / 2u] = packed[0] | (packed[1] << 16u);
+        }
+    }
+    return words;
+}
+
+// ---------------------------------------------------------------------------
+// 5c. One differential case of one Q8_0 realization
+// ---------------------------------------------------------------------------
+// Two gates per case, both tight:
+//  * the MODE's exact oracle, which isolates implementation error (code decode,
+//    scale index, fragment layout, the da*db fold) from the numerics each mode
+//    documents:
+//      - bf16_widen: reference GEMM on BF16(int8*scale) weights and the
+//        BF16-rounded activation,
+//      - dp4a / int8_mma: reference GEMM on the SAME per-32-block int8-quantized
+//        activation the device produced,
+//  * the DSL GEMM (`make_qwen_gemm_kernel`, an independent FP32 implementation
+//    that decodes each code) fed the same activation the device used.
+void run_q8_case(QwenNativeGemm &gemm, QwenNativeQ8Mode mode, Device &dev, Stream &stream,
+                 Rng &rng, uint32_t m, uint32_t n, uint32_t k, bool residual) {
+    auto s = make_q8_sample(rng, m, n, k);
+    auto bx = upload(dev, stream, s.x);
+    auto bw = upload(dev, stream, s.words);
+    auto bs = upload(dev, stream, s.scales);
+    auto br = upload(dev, stream, s.residual);
+    auto by = dev.create_buffer<float>(size_t(m) * n);
+    luisa::string name = luisa::format("native q8 {} M={} N={} K={} {}",
+                                       qwen_native_q8_mode_name(mode), m, n, k,
+                                       residual ? "residual" : "plain");
+    // The dispatch must take the realization this case names: that is the whole
+    // point of the explicit modes.
+    check(gemm.q8_mode_for_rows(m) == mode, (name + " selects its realization").c_str(),
+          luisa::format("selects {}", qwen_native_q8_mode_name(gemm.q8_mode_for_rows(m))));
+    if (!dispatch_native(stream, gemm, s, residual, bx, bw, bs, br, by, name.c_str())) {
+        return;
+    }
+    auto got = download(stream, by, size_t(m) * n);
+    const auto res_span = residual ? luisa::span<const float>{s.residual}
+                                   : luisa::span<const float>{};
+    luisa::vector<float> exact;
+    luisa::vector<float> device_activation;
+    luisa::string exact_label;
+    if (mode == QwenNativeQ8Mode::bf16_widen) {
+        const auto widened = widen_q8_words(s);
+        if (!ref_qwen_matmul(QwenWeightFormat::bf16, s.x_bf16, widened, {}, res_span,
+                             residual, m, n, k, 32u, exact)
+                 .ok()) {
+            check(false, (name + " widened oracle").c_str(), "ref_qwen_matmul refused the shape");
+            return;
+        }
+        device_activation = s.x_bf16;
+        exact_label = name + " vs widened-bf16 cpu oracle";
+    } else {
+        device_activation = q8_quantize_activation(s.x, m, k);
+        if (!ref_qwen_matmul(QwenWeightFormat::q8_0, device_activation, s.words, s.scales,
+                             res_span, residual, m, n, k, 32u, exact)
+                 .ok()) {
+            check(false, (name + " int8-activation oracle").c_str(),
+                  "ref_qwen_matmul refused the shape");
+            return;
+        }
+        exact_label = name + " vs int8-activation cpu oracle";
+    }
+    check_agreement(got, exact, kOracleTol, exact_label.c_str());
+    // The two INT8 arms consume the weights EXACTLY as stored, so the DSL GEMM (an
+    // independent implementation that decodes each code in FP32) run on the same
+    // quantized activation must agree with them to FP32 reassociation. The
+    // bf16_widen arm does not: it rounds int8*scale to BF16 in its shared tile, and
+    // that weight rounding is exactly what its widened-BF16 CPU oracle above
+    // reproduces, so comparing it with an exact int8 decode would only measure the
+    // documented widening.
+    if (mode != QwenNativeQ8Mode::bf16_widen) {
+        auto dsl = run_dsl_gemm(dev, stream, QwenWeightFormat::q8_0, s, device_activation,
+                                residual, 32u);
+        check_agreement(got, dsl, kOracleTol, (name + " vs q8 dsl gemm").c_str());
+    }
+    if (mode == QwenNativeQ8Mode::bf16_widen) {
+        auto dsl_fp32 = run_dsl_gemm(dev, stream, QwenWeightFormat::q8_0, s, s.x, residual, 32u);
+        check_agreement(got, dsl_fp32, kFp32Tol, (name + " vs fp32-activation dsl gemm").c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5d. All three Q8_0 realizations over ragged M/N/K, both epilogues
+// ---------------------------------------------------------------------------
+void test_q8_modes(Device &dev, Stream &stream, Rng &rng) {
+    struct Shape {
+        uint32_t m, n, k;
+    };
+    // Ragged on purpose and covering both sides of every arm boundary: one block of
+    // K, three blocks, a ragged M below/at/above the dp4a ceiling (64), a ragged N,
+    // two M blocks with the second ragged, and the model K = 2560.
+    const Shape shapes[] = {
+        {16u, 256u, 2560u},
+        {17u, 257u, 32u},
+        {31u, 260u, 96u},
+        {64u, 512u, 64u},
+        {65u, 300u, 128u},
+        {129u, 256u, 320u},
+        {16u, 1024u, 96u},
+    };
+    for (auto mode : {QwenNativeQ8Mode::bf16_widen, QwenNativeQ8Mode::dp4a,
+                      QwenNativeQ8Mode::int8_mma}) {
+        QwenNativeGemmConfig cfg{};
+        cfg.q8_mode = mode;
+        QwenNativeGemm gemm;
+        if (auto st = gemm.create(dev, QwenWeightFormat::q8_0, cfg); !st.ok()) {
+            check(false, (luisa::format("native q8 {} create", qwen_native_q8_mode_name(mode))).c_str(),
+                  luisa::format("{}: {}", st.message, st.detail));
+            continue;
+        }
+        check(gemm.valid() && gemm.is_q8(), (luisa::format("native q8 {} compiles", qwen_native_q8_mode_name(mode))).c_str());
+        check(gemm.variant_count() == 1u,
+              (luisa::format("native q8 {} compiles exactly one realization", qwen_native_q8_mode_name(mode))).c_str());
+        check(gemm.entry_point() == qwen_native_gemm_entry_name(QwenWeightFormat::q8_0, mode),
+              (luisa::format("native q8 {} reflects its own entry point", qwen_native_q8_mode_name(mode))).c_str());
+        std::printf("native q8 %s: entry '%s', cold JIT %.1f ms\n",
+                    luisa::string{qwen_native_q8_mode_name(mode)}.c_str(),
+                    luisa::string{gemm.entry_point()}.c_str(), gemm.jit_ms());
+        for (const auto &shape : shapes) {
+            for (bool residual : {false, true}) {
+                run_q8_case(gemm, mode, dev, stream, rng, shape.m, shape.n, shape.k, residual);
+            }
+        }
+        gemm.reset();
+        check(!gemm.valid(), (luisa::format("native q8 {} reset() destroys the shaders", qwen_native_q8_mode_name(mode))).c_str());
+    }
+    // The AUTOMATIC request: ONE compiled realization (the measured winner) that
+    // serves the whole prefill row range. A dispatch through it must still be exact,
+    // so both ends of the measured range are differentially checked here.
+    // selection cannot pass as "some kernel ran".
+    {
+        QwenNativeGemmConfig cfg{};
+        QwenNativeGemm gemm;
+        if (auto st = gemm.create(dev, QwenWeightFormat::q8_0, cfg); !st.ok()) {
+            check(false, "native q8 automatic create", luisa::format("{}: {}", st.message, st.detail));
+            return;
+        }
+        // The MEASURED default: one kernel (the widened-BF16 arm), which wins every
+        // row count and shape of the prefill-GEMM arm of benchmark_qwen_decode. The
+        // int8 tensor-core and dp4a arms stay explicit A/B requests.
+        check(gemm.variant_count() == 1u,
+              "native q8 automatic compiles exactly the measured realization");
+        check(gemm.q8_mode_for_rows(16u) == qwen_native_q8_auto_mode &&
+                  gemm.q8_mode_for_rows(1024u) == qwen_native_q8_auto_mode,
+              "native q8 automatic answers with the measured realization at every row count");
+        check(qwen_native_q8_auto_mode == QwenNativeQ8Mode::bf16_widen,
+              "the measured q8 default is the widened-BF16 arm (no activation quantization)");
+        check(gemm.entry_point(QwenNativeQ8Mode::bf16_widen) ==
+                  luisa::string_view{"qwen_native_gemm_q8_widen"} &&
+              gemm.entry_point(QwenNativeQ8Mode::int8_mma).empty() &&
+              gemm.entry_point(QwenNativeQ8Mode::dp4a).empty(),
+              "native q8 automatic compiles only the widened arm");
+        std::printf("native q8 auto: entry '%s', cold JIT %.1f ms\n",
+                    luisa::string{gemm.entry_point()}.c_str(), gemm.jit_ms());
+        // The same object must serve the whole prefill row range.
+        run_q8_case(gemm, QwenNativeQ8Mode::bf16_widen, dev, stream, rng, 16u, 256u, 2560u, false);
+        run_q8_case(gemm, QwenNativeQ8Mode::bf16_widen, dev, stream, rng, 129u, 256u, 320u, true);
+        check(gemm.q8_mode_for_rows(129u) == QwenNativeQ8Mode::bf16_widen,
+              "native q8 automatic still answers bf16_widen after dispatching");
+        gemm.reset();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 6. CUDA native Tile IR typed-FP8 prefill GEMM (qwen/cuda_tile_gemm.h)
@@ -1074,6 +1771,752 @@ void test_cuda_tile_cache_and_alias(QwenCudaTileGemm &gemm, Device &dev, Stream 
 }
 }// namespace
 
+
+// ---------------------------------------------------------------------------
+// VULKAN MATRIX CORES (plan P0-2): cooperative-matrix prefill GEMM + DP4A Q8_0 MT
+// GEMM.
+//
+// These arms do not exist on cuda/dx, so on every other backend the suite asserts
+// the FAIL-CLOSED contract instead: `create()` must reject a non-vk device with
+// `unsupported`, and the DP4A object's shape gate must reject a non-Q8_0 format.
+// On vk the two realizations are differential-tested against the CPU oracles the
+// rest of this file already uses:
+//  * cooperative matrix, BF16 storage: `ref_qwen_matmul` on the BF16-rounded
+//    activation (the kernel's only rounding is the activation's),
+//  * cooperative matrix, Q8_0: `ref_qwen_matmul` on the WIDENED weights (the exact
+//    bf16 rounding of int8 * block scale) and the BF16 activation, i.e. the same
+//    "widened-bf16" oracle the CUDA bf16_widen arm uses,
+//  * cooperative matrix, FP8 E4M3: the documented FP32-activation reference (the
+//    kernel rounds code * group-scale to bf16 on the way into its shared tile),
+//  * DP4A Q8_0: `ref_qwen_matmul` on the SAME per-32-block int8-quantized activation
+//    the kernel stages, plus the independent device-side DSL GEMM on it.
+// Every case runs both epilogues (plain and residual) over ragged M/N/K.
+void test_vk_coopmat_case(QwenVkCoopmatGemm &gemm, Device &dev, Stream &stream, Rng &rng,
+                          uint32_t m, uint32_t n, uint32_t k, bool residual) {
+    const bool q8 = gemm.format() == QwenWeightFormat::q8_0;
+    const bool fp8 = gemm.format() == QwenWeightFormat::fp8_e4m3;
+    const auto group = q8 ? 32u : (fp8 ? kGroup : 32u);
+    // A Q8_0 sample is required for the q8_0 realization (the generic
+    // make_sample() packs BF16), and its widened-BF16 oracle is the one the CUDA
+    // bf16_widen arm already uses.
+    Sample s{};
+    Sample sb{};
+    if (q8) {
+        s = make_q8_sample(rng, m, n, k);
+    } else if (fp8) {
+        // FP8 packs FOUR codes per word, so make_sample()'s BF16 packing is not the
+        // buffer this realization consumes: build it with the uploader's own packer,
+        // exactly like test_fp8() does.
+        sb.m = m;
+        sb.n = n;
+        sb.k = k;
+        sb.x.resize(size_t(m) * k);
+        rng.fill(sb.x, -1.f, 1.f);
+        sb.x_bf16.resize(sb.x.size());
+        for (size_t i = 0; i < sb.x.size(); i++) { sb.x_bf16[i] = bf16_round(sb.x[i]); }
+        luisa::vector<float> w(size_t(n) * k);
+        rng.fill(w, -0.5f, 0.5f);
+        if (!host_pack_matrix(QwenWeightFormat::fp8_e4m3, w, k, n, group, sb.words,
+                              sb.scales).ok()) {
+            check(false, "vk coopmat fp8 host pack", "host_pack_matrix refused the shape");
+            return;
+        }
+        sb.residual.resize(size_t(m) * n);
+        rng.fill(sb.residual, -0.25f, 0.25f);
+    } else {
+        sb = make_sample(rng, m, n, k);
+    }
+    const auto &words = q8 ? s.words : sb.words;
+    const auto &scales = q8 ? s.scales : sb.scales;
+    const auto &residual_host = q8 ? s.residual : sb.residual;
+    const auto &x_plain = q8 ? s.x : sb.x;
+    const auto &x_bf16 = q8 ? s.x_bf16 : sb.x_bf16;
+    auto bw = upload(dev, stream, words);
+    auto bs = upload(dev, stream, scales);
+    auto br = upload(dev, stream, residual_host);
+    // The tile this shape really dispatches (plan P2-4 table mode) is part of the
+    // check name, so a failure is attributable to one specialization.
+    const auto &tile = gemm.tile_config_for(m, n, k);
+    luisa::string name = luisa::format("vk coopmat {} M={} N={} K={} tile {}x{}x{} {}",
+                                       qwen_weight_format_name(gemm.format()), m, n, k,
+                                       tile.block_m, tile.block_n, tile.block_k,
+                                       residual ? "residual" : "plain");
+    const auto res_span = residual ? luisa::span<const float>{residual_host}
+                                   : luisa::span<const float>{};
+    const auto run = [&](luisa::span<const float> xh) {
+        auto bx = upload(dev, stream, luisa::vector<float>{xh.begin(), xh.end()});
+        auto by = dev.create_buffer<float>(size_t(m) * n);
+        luisa::string error;
+        auto command = gemm.build_dispatch(residual, bx.view(), bw.view(), bs.view(),
+                                          br.view(), by.view(), m, n, k, &error);
+        if (command == nullptr) {
+            check(false, name.c_str(), error);
+            return luisa::vector<float>{};
+        }
+        stream << std::move(command) << synchronize();
+        return download(stream, by, size_t(m) * n);
+    };
+    auto got = run(x_plain);
+    if (got.empty()) { return; }
+    luisa::vector<float> exact;
+    luisa::string label{name};
+    if (q8) {
+        const auto widened = widen_q8_words(s);
+        if (!ref_qwen_matmul(QwenWeightFormat::bf16, x_bf16, widened, {}, res_span, residual,
+                             m, n, k, 32u, exact)
+                 .ok()) {
+            check(false, (name + " widened oracle").c_str(), "ref_qwen_matmul refused the shape");
+            return;
+        }
+        label += " vs widened-bf16 cpu oracle";
+    } else if (fp8) {
+        // Exact oracle: the shared tile the kernel stages is BF16(code * group_scale),
+        // so `widen_fp8_words` reproduces it exactly and this gate isolates
+        // implementation error from the documented widening.
+        const auto widened = widen_fp8_words(sb, group);
+        if (!ref_qwen_matmul(QwenWeightFormat::bf16, x_bf16, widened, {}, res_span, residual,
+                             m, n, k, 32u, exact)
+                 .ok()) {
+            check(false, (name + " widened fp8 oracle").c_str(),
+                  "ref_qwen_matmul refused the shape");
+            return;
+        }
+        label += " vs widened-bf16 fp8 cpu oracle";
+    } else {
+        if (!ref_qwen_matmul(QwenWeightFormat::bf16, x_bf16, words, scales, res_span, residual,
+                             m, n, k, 32u, exact)
+                 .ok()) {
+            check(false, (name + " bf16 oracle").c_str(), "ref_qwen_matmul refused the shape");
+            return;
+        }
+        label += " vs bf16-x cpu oracle";
+    }
+    check_agreement(got, exact, kOracleTol, label.c_str());
+    // The kernel must consume the activation it is handed: feeding the plain FP32
+    // activation reproduces the same result to reassociation bound by the BF16
+    // staging (only q8/bf16 have a bf16-only staging; fp8 rounds the weight too).
+    auto got_bf = run(x_bf16);
+    if (!got_bf.empty() && !fp8) {
+        check_agreement(got_bf, got, kOracleTol, (name + " bf16-x reproduces the result").c_str());
+    }
+}
+
+void test_vk_coopmat(Device &dev, Stream &stream, Rng &rng, const luisa::string &backend) {
+    struct Shape { uint32_t m, n, k; };
+    // Ragged everything: M below/above one 64-row block, N not a multiple of 64,
+    // K a multiple of 8 that is not a multiple of the 32-element k step. The last two
+    // rows are WIDE N (>= 4096) at a narrow/mid M, which is what selects the 32x64 and
+    // the 64x128 rows of the shape-specialized table (plan P2-4), so the multi-tile
+    // dispatch is differential-tested, not only compiled.
+    const Shape bf16_shapes[] = {
+        {16u, 256u, 2560u}, {17u, 256u, 64u}, {31u, 257u, 40u},
+        {65u, 259u, 72u},   {129u, 256u, 64u}, {16u, 1024u, 96u},
+        {16u, 4096u, 64u},  {128u, 4096u, 64u},
+    };
+    const Shape q8_shapes[] = {
+        {16u, 256u, 2560u}, {17u, 320u, 64u}, {65u, 259u, 96u}, {129u, 256u, 128u},
+    };
+    // FP8 needs K % 8 == 0 (the bf16 staging) AND group(64) | K.
+    const Shape fp8_shapes[] = {
+        {16u, 256u, 2560u}, {17u, 320u, 64u}, {65u, 259u, 128u}, {129u, 256u, 576u},
+    };
+    const auto caps_supported = [](Device &d) {
+        auto *st = d.extension<compute::VulkanExtensionStatusExt>();
+        return st != nullptr && st->cooperative_status().matrix_bf16_supported &&
+               st->cooperative_status().bfloat16_coopmat_enabled &&
+               st->cooperative_status().matrix_bf16_m == 16u;
+    };
+    for (auto format : {QwenWeightFormat::bf16, QwenWeightFormat::q8_0, QwenWeightFormat::fp8_e4m3}) {
+        QwenVkCoopmatGemm gemm;
+        QwenVkCoopmatConfig cfg{};
+        if (dev.extension<compute::VulkanExtensionStatusExt>() == nullptr) {
+            auto st = gemm.create(dev, format, cfg);
+            check(!st.ok() && st.code == StatusCode::unsupported &&
+                      !gemm.valid(),
+                  "vk coopmat gemm fails closed on a non-vk backend");
+            continue;
+        }
+        cfg.fp8_group = kGroup;
+        if (auto st = gemm.create(dev, format, cfg); !st.ok()) {
+            const auto fmt_name = luisa::string{qwen_weight_format_name(format)};
+            std::printf("SKIP: vk cooperative-matrix GEMM (%s): %s%s%s\n",
+                        fmt_name.c_str(), st.message.c_str(),
+                        st.detail.empty() ? "" : ": ", st.detail.c_str());
+            check(!gemm.valid(), "vk coopmat gemm is invalid after a failed create");
+            continue;
+        }
+        check(caps_supported(dev), "vk coopmat gemm created only with a usable 16x16x16 bf16 config");
+        check(gemm.valid() && gemm.has_residual(), "vk coopmat gemm compiled both epilogues");
+        check(gemm.bindings().size() == 5u, "vk coopmat gemm reflects five buffer bindings");
+        check(gemm.bindings().size() == 5u &&
+                  gemm.bindings()[0].usage == Usage::READ &&
+                  gemm.bindings()[1].usage == Usage::READ &&
+                  gemm.bindings()[2].usage == Usage::READ &&
+                  gemm.bindings()[3].usage == Usage::READ &&
+                  gemm.bindings()[4].usage == Usage::READ_WRITE,
+              "vk coopmat gemm binding usages are x/w/scales/residual READ and y READ_WRITE");
+        const auto fmt_name = luisa::string{qwen_weight_format_name(gemm.format())};
+        std::printf("vk coopmat gemm: %s %u tile(s) %ux%ux%u default, %u warps, table mode %s, "
+                    "cold JIT %.1f ms\n",
+                    fmt_name.c_str(), gemm.tile_count(), gemm.config().block_m,
+                    gemm.config().block_n, gemm.config().block_k, gemm.config().warps,
+                    gemm.table_mode() ? "on" : "off", gemm.jit_ms());
+        {
+            // Table mode compiles one (plain, residual) pair per tuning-table row; a
+            // pinned LUISA_QWEN_VK_GEMM_TILE compiles exactly that one tile instead.
+            const auto vk_table = qwen_vk_gemm_tuning_table(format);
+            check(gemm.tile_count() >= 1u &&
+                      (!gemm.table_mode() || gemm.tile_count() == vk_table.size()),
+                  "vk coopmat gemm compiled every tuning-table row (or exactly the pinned tile)",
+                  luisa::format("{} tile(s), table {} row(s)", gemm.tile_count(),
+                                vk_table.size()));
+        }
+        // The source is what glslang compiled: assert the tokens really substituted.
+        auto source = qwen_vk_coopmat_gemm_glsl_source(cfg, true, format);
+        check(source.find("GL_KHR_cooperative_matrix") != luisa::string::npos,
+              "vk coopmat source requires GL_KHR_cooperative_matrix");
+        check(source.find("@") == luisa::string::npos,
+              "vk coopmat source has every placeholder substituted");
+        check(source.find("coopMatMulAdd") != luisa::string::npos,
+              "vk coopmat source emits coopMatMulAdd");
+        const auto shapes = format == QwenWeightFormat::bf16 ? luisa::span<const Shape>{bf16_shapes}
+                            : format == QwenWeightFormat::q8_0 ? luisa::span<const Shape>{q8_shapes}
+                                                               : luisa::span<const Shape>{fp8_shapes};
+        for (const auto &shape : shapes) {
+            for (bool residual : {false, true}) {
+                test_vk_coopmat_case(gemm, dev, stream, rng, shape.m, shape.n, shape.k, residual);
+            }
+        }
+        stream << synchronize();
+        gemm.reset();
+        check(!gemm.valid(), "vk coopmat gemm reset() destroys the shader instances");
+    }
+}
+
+void test_vk_dp4a(Device &dev, Stream &stream, Rng &rng, const luisa::string &backend) {
+    struct Shape { uint32_t m, n, k; };
+    const Shape shapes[] = {
+        {16u, 256u, 2560u}, {17u, 320u, 64u}, {65u, 259u, 96u}, {129u, 256u, 128u},
+    };
+    QwenGemmDp4aConfig cfg{};
+    // Device-free contract first: the DP4A GEMM has a Q8_0 realization ONLY, so any
+    // other storage must be refused instead of silently running another GEMM.
+    check(!validate_qwen35_gemm_mt_dp4a_shape(64u, 256u, 2560u, QwenWeightFormat::bf16, 32u).ok(),
+          "dp4a gemm refuses BF16 weights");
+    check(!validate_qwen35_gemm_mt_dp4a_shape(64u, 256u, 104u, QwenWeightFormat::q8_0, 32u).ok(),
+          "dp4a gemm refuses a K that is not a whole number of Q8_0 blocks");
+    check(validate_qwen35_gemm_mt_dp4a_shape(64u, 256u, 128u, QwenWeightFormat::q8_0, 32u).ok(),
+          "dp4a gemm accepts K = 4 whole Q8_0 blocks");
+    QwenGemmDp4aConfig bad{};
+    bad.block_m = 32u;
+    check(!validate_qwen35_gemm_mt_dp4a_config(bad).ok(),
+          "dp4a gemm refuses a tiling other than its measured one");
+    // The host reference the self-test CLI uses must agree with the type contract.
+    for (uint32_t i = 0u; i < 64u; i++) {
+        const uint32_t a = 0x01020304u * (i + 1u) ^ 0xA5A5A5A5u;
+        const uint32_t b = 0x0F0F0F0Fu * (i + 7u);
+        const int32_t acc = static_cast<int32_t>(i) - 32;
+        int32_t expect = acc;
+        for (uint32_t byte = 0u; byte < 4u; byte++) {
+            const auto sa = static_cast<int32_t>((a >> (byte * 8u)) & 0x7Fu) -
+                            static_cast<int32_t>((a >> (byte * 8u)) & 0x80u);
+            const auto sbv = static_cast<int32_t>((b >> (byte * 8u)) & 0x7Fu) -
+                             static_cast<int32_t>((b >> (byte * 8u)) & 0x80u);
+            expect += sa * sbv;
+        }
+        check(qwen_dot4x8_reference_signed(a, b, acc) == expect,
+              "dot4x8 host reference matches the byte decomposition");
+    }
+    if (dev.extension<compute::VulkanExtensionStatusExt>() == nullptr) {
+        std::printf("SKIP: the DP4A Q8_0 MT GEMM is exercised on vk only (its realization "
+                    "requires the integer dot product the Vulkan backend enables)\n");
+        return;
+    }
+    auto *st = dev.extension<compute::VulkanExtensionStatusExt>();
+    if (st == nullptr || !st->cooperative_status().integer_dot_product_enabled) {
+        std::printf("SKIP: the device did not enable VK_KHR_shader_integer_dot_product\n");
+        return;
+    }
+    auto shader = dev.compile(make_qwen35_gemm_mt_dp4a_kernel(cfg, QwenMatmulEpilogue::none));
+    auto shader_res = dev.compile(make_qwen35_gemm_mt_dp4a_kernel(cfg, QwenMatmulEpilogue::residual));
+    check(shader.compile_ok() && shader_res.compile_ok(), "dp4a gemm compiles on vk");
+    if (!shader.compile_ok() || !shader_res.compile_ok()) { return; }
+    for (const auto &shape : shapes) {
+        for (bool residual : {false, true}) {
+            auto s = make_q8_sample(rng, shape.m, shape.n, shape.k);
+            auto bx = upload(dev, stream, s.x);
+            auto bw = upload(dev, stream, s.words);
+            auto bs = upload(dev, stream, s.scales);
+            auto br = upload(dev, stream, s.residual);
+            auto by = dev.create_buffer<float>(size_t(shape.m) * shape.n);
+            auto plan = plan_qwen35_gemm_mt_dp4a_dispatch(shape.m, shape.n, shape.k,
+                                                           QwenWeightFormat::q8_0, 32u, cfg);
+            if (!plan.ok()) {
+                check(false, "dp4a gemm plan", plan.status.message);
+                continue;
+            }
+            luisa::string name = luisa::format("dp4a gemm M={} N={} K={} {}", shape.m,
+                                               shape.n, shape.k, residual ? "residual" : "plain");
+            const auto &p = *plan.value;
+            if (residual) {
+                stream << shader_res(bx, bw, bs, br, by, shape.m, shape.n, shape.k, 32u,
+                                     p.column_blocks)
+                              .dispatch(p.total_x, p.total_y)
+                       << synchronize();
+            } else {
+                stream << shader(bx, bw, bs, br, by, shape.m, shape.n, shape.k, 32u,
+                                 p.column_blocks)
+                              .dispatch(p.total_x, p.total_y)
+                       << synchronize();
+            }
+            auto got = download(stream, by, size_t(shape.m) * shape.n);
+            const auto activation = q8_quantize_activation(s.x, shape.m, shape.k);
+            const auto res_span = residual ? luisa::span<const float>{s.residual}
+                                           : luisa::span<const float>{};
+            luisa::vector<float> exact;
+            if (!ref_qwen_matmul(QwenWeightFormat::q8_0, activation, s.words, s.scales, res_span,
+                                 residual, shape.m, shape.n, shape.k, 32u, exact)
+                     .ok()) {
+                check(false, (name + " int8-activation oracle").c_str(),
+                      "ref_qwen_matmul refused the shape");
+                continue;
+            }
+            check_agreement(got, exact, kOracleTol, (name + " vs int8 cpu oracle").c_str());
+            // ... and the independent device DSL GEMM on the same activation, which is
+            // the engine's own fallback path.
+            auto dsl = run_dsl_gemm(dev, stream, QwenWeightFormat::q8_0, s, activation, residual, 32u);
+            check_agreement(got, dsl, kOracleTol, (name + " vs q8 dsl gemm").c_str());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5e. FUSED FFN gate+up SwiGLU GEMM (plan.md P1-3)
+// ---------------------------------------------------------------------------
+// One launch computes y = silu(x . w_gate) * (x . w_up) instead of two GEMMs plus
+// the separate SwiGLU pass. The CUDA native kernel (QwenNativeGemm) and the Vulkan
+// cooperative-matrix one (QwenVkCoopmatGemm) expose the SAME six-buffer
+// build_swiglu_dispatch(), so every differential case below is written ONCE and
+// instantiated for both.
+//
+// Gates, in increasing looseness:
+//  * the UNFUSED pair: the SAME object's plain GEMM dispatched twice on the SAME
+//    activation, then the SwiGLU on the host (`ref_qwen_swiglu`). Both arms share
+//    weights, activation rounding and accumulation order, so agreement isolates the
+//    epilogue arithmetic and the pair staging - this is the gate that fails if the
+//    fused kernel reads w_up where w_gate belongs, pairs the wrong rows, or writes
+//    `y` twice.
+//  * the CPU double oracle on the WIDENED weights and the BF16 activation, for the
+//    shapes small enough to afford it (the FP32-activation deviation of each
+//    realization is documented in native_gemm_kernel.h / vk_coopmat_gemm_kernel.h and
+//    is measured by the prefill-GEMM arm, not re-derived here).
+void test_swiglu_contract() {
+    // The fused CUDA tiling is a measured choice between two candidates; both must
+    // obey the single-weight kernel's warp-grid rule, and the SHIPPED one must be one
+    // of them (a typo in the default would otherwise only show up as an NVRTC error).
+    const auto cfg = qwen_native_gemm_swiglu_config();
+    check(validate_qwen_native_gemm_config(cfg).ok(),
+          "fused swiglu tile obeys the native GEMM tile rules");
+    const bool is_candidate =
+        (cfg.block_m == 128u && cfg.block_n == 64u && cfg.warps == 8u) ||
+        (cfg.block_m == 64u && cfg.block_n == 64u && cfg.warps == 4u);
+    check(is_candidate && cfg.block_k == 32u,
+          "fused swiglu tile is one of the two measured candidates",
+          luisa::format("{}x{}x{}/{} warps", cfg.block_m, cfg.block_n, cfg.block_k, cfg.warps));
+    // The shared-memory budget the fused kernel needs: 2 activation tiles + 2x2 weight
+    // tiles of 20 words per row.
+    const auto fused_smem = 2ull * cfg.block_m * (cfg.block_k / 2ull + 4ull) * 4ull +
+                            4ull * cfg.block_n * (cfg.block_k / 2ull + 4ull) * 4ull;
+    check(fused_smem <= 48ull * 1024ull, "fused swiglu shared-memory budget fits 48 KiB",
+          luisa::format("{} B", fused_smem));
+    // Which realizations have a fused variant, and which must answer "no kernel".
+    check(qwen_native_gemm_swiglu_supported(QwenWeightFormat::bf16, QwenNativeQ8Mode::automatic),
+          "fused swiglu supports bf16 storage");
+    check(qwen_native_gemm_swiglu_supported(QwenWeightFormat::fp8_e4m3, QwenNativeQ8Mode::automatic),
+          "fused swiglu supports fp8 E4M3 storage");
+    check(qwen_native_gemm_swiglu_supported(QwenWeightFormat::q8_0, QwenNativeQ8Mode::bf16_widen),
+          "fused swiglu supports the Q8_0 bf16_widen realization");
+    check(!qwen_native_gemm_swiglu_supported(QwenWeightFormat::q8_0, QwenNativeQ8Mode::int8_mma) &&
+              !qwen_native_gemm_swiglu_supported(QwenWeightFormat::q8_0, QwenNativeQ8Mode::dp4a),
+          "the two int8 Q8_0 realizations have no fused swiglu variant (they keep 3 launches)");
+    check(!qwen_native_gemm_swiglu_supported(QwenWeightFormat::w4, QwenNativeQ8Mode::automatic),
+          "fused swiglu has no w4 realization");
+    // Entry names are part of the contract (NVRTC reflects by name).
+    check(qwen_native_gemm_swiglu_entry_name(QwenWeightFormat::bf16, QwenNativeQ8Mode::automatic) ==
+              luisa::string_view{"qwen_native_gemm_swiglu_bf16"},
+          "fused swiglu bf16 entry name");
+    check(qwen_native_gemm_swiglu_entry_name(QwenWeightFormat::fp8_e4m3, QwenNativeQ8Mode::automatic) ==
+              luisa::string_view{"qwen_native_gemm_swiglu_fp8"},
+          "fused swiglu fp8 entry name");
+    check(qwen_native_gemm_swiglu_entry_name(QwenWeightFormat::q8_0, QwenNativeQ8Mode::bf16_widen) ==
+              luisa::string_view{"qwen_native_gemm_swiglu_q8_widen"},
+          "fused swiglu q8_widen entry name");
+    check(qwen_native_gemm_swiglu_entry_name(QwenWeightFormat::q8_0, QwenNativeQ8Mode::dp4a).empty() &&
+              qwen_native_gemm_swiglu_entry_name(QwenWeightFormat::q8_0,
+                                                 QwenNativeQ8Mode::automatic)
+                  .empty(),
+          "fused swiglu has no entry for an int8 or unresolved Q8_0 realization");
+    // Generated source: exactly ONE kernel, the tiling baked in, no leftover token, and
+    // the same closed (one-space) declaration order the launcher binds.
+    const auto count_in = [](luisa::string_view text, luisa::string_view needle) {
+        size_t n = 0u;
+        for (auto pos = text.find(needle); pos != luisa::string::npos;
+             pos = text.find(needle, pos + needle.size())) {
+            n++;
+        }
+        return n;
+    };
+    {
+        auto bf16_source = qwen_native_gemm_swiglu_cuda_source(cfg, QwenWeightFormat::bf16);
+        check(!bf16_source.empty() && bf16_source.find("@") == luisa::string::npos,
+              "fused swiglu bf16 source has every placeholder substituted");
+        check(count_in(bf16_source, "__global__") == 1u,
+              "fused swiglu source declares exactly one kernel");
+        check(bf16_source.find(luisa::format("#define QN_BM {}\n", cfg.block_m)) !=
+                  luisa::string::npos &&
+                  bf16_source.find(luisa::format("#define QN_BN {}\n", cfg.block_n)) !=
+                      luisa::string::npos &&
+                  bf16_source.find(luisa::format("#define QN_WARPS {}\n", cfg.warps)) !=
+                      luisa::string::npos,
+              "fused swiglu source bakes in the measured tiling");
+        check(bf16_source.find("#define QN_FP8 0\n") != luisa::string::npos &&
+                  bf16_source.find("#define QN_Q8 0\n") != luisa::string::npos,
+              "fused swiglu bf16 source selects neither widening");
+        check(bf16_source.find("qwen_native_gemm_swiglu_bf16") != luisa::string::npos,
+              "fused swiglu source carries its entry name");
+        // The SwiGLU epilogue itself: FP32 divide by (1 + exp2(-g*log2e)), written once.
+        check(bf16_source.find("qn_swiglu") != luisa::string::npos &&
+                  bf16_source.find("ex2.approx.f32") != luisa::string::npos,
+              "fused swiglu epilogue computes silu with the ex2 substitution");
+        // Exactly ONE write per output element: the pair helper assigns p[0]/p[1] of
+        // each (row-half, column-pair) position and nothing else stores to `y`.
+        check(count_in(bf16_source, "p[0] = qn_swiglu(") == 2u &&
+                  count_in(bf16_source, "p[1] = qn_swiglu(") == 2u &&
+                  count_in(bf16_source, "y[(size_t)") == 0u,
+              "fused swiglu epilogue writes each output element exactly once");
+        // The single-weight source must be UNCHANGED by the fused template's existence.
+        auto plain_source = qwen_native_gemm_cuda_source(QwenNativeGemmConfig{}, false,
+                                                         QwenWeightFormat::bf16);
+        check(q8_effective_source(plain_source, 0u).find("__global__") != luisa::string::npos &&
+                  q8_effective_source(plain_source, 0u).find("qn_swiglu") == luisa::string::npos,
+              "the single-weight source does not carry the fused kernel");
+    }
+    {
+        auto fp8_source = qwen_native_gemm_swiglu_cuda_source(cfg, QwenWeightFormat::fp8_e4m3);
+        check(fp8_source.find("#define QN_FP8 1\n") != luisa::string::npos &&
+                  fp8_source.find("0x3C800000u") != luisa::string::npos,
+              "fused swiglu fp8 source bakes in the branchless E4M3 decode");
+        auto q8_cfg = cfg;
+        q8_cfg.q8_mode = QwenNativeQ8Mode::bf16_widen;
+        auto q8_source = qwen_native_gemm_swiglu_cuda_source(q8_cfg, QwenWeightFormat::q8_0);
+        check(q8_source.find("#define QN_Q8 1\n") != luisa::string::npos &&
+                  q8_source.find("qn_sext8") != luisa::string::npos,
+              "fused swiglu q8 source bakes in the widened-int8 staging");
+        // Fail closed: an unresolved ("automatic") Q8_0 request is never one kernel, and
+        // an int8 realization has no fused source at all.
+        check(qwen_native_gemm_swiglu_cuda_source(cfg, QwenWeightFormat::q8_0).empty(),
+              "fused swiglu refuses an unresolved Q8_0 realization");
+        auto int8_cfg = cfg;
+        int8_cfg.q8_mode = QwenNativeQ8Mode::int8_mma;
+        check(qwen_native_gemm_swiglu_cuda_source(int8_cfg, QwenWeightFormat::q8_0).empty(),
+              "fused swiglu has no source for the int8 tensor-core realization");
+    }
+    // Vulkan: the shared-memory layout the fused cooperative-matrix kernel needs is the
+    // 38,912 B of the plan (three bf16 staging tiles + two FP32 epilogue tiles).
+    {
+        QwenVkCoopmatConfig vk_cfg{};
+        check(qwen_vk_coopmat_gemm_swiglu_shared_bytes(vk_cfg) == 38912u,
+              "fused vk swiglu shares exactly 38,912 B",
+              luisa::format("{} B", qwen_vk_coopmat_gemm_swiglu_shared_bytes(vk_cfg)));
+        check(qwen_vk_coopmat_gemm_swiglu_shared_bytes(vk_cfg) <= 48u * 1024u,
+              "fused vk swiglu fits the 48 KiB static shared budget");
+        // MEASURED per-backend default: the Vulkan fused kernel loses 4-13 % at the
+        // model's prefill shapes because its shared footprint halves the occupancy, so
+        // the engine keeps the 3-launch chain unless the caller forces it. This asserts
+        // the DECISION stays recorded (a silent flip would change every VK prefill).
+        check(!qwen_vk_coopmat_swiglu_is_default,
+              "the fused vk kernel is documented as NOT the measured default");
+        check(qwen_vk_coopmat_gemm_swiglu_supported(QwenWeightFormat::bf16) &&
+                  qwen_vk_coopmat_gemm_swiglu_supported(QwenWeightFormat::fp8_e4m3) &&
+                  qwen_vk_coopmat_gemm_swiglu_supported(QwenWeightFormat::q8_0) &&
+                  !qwen_vk_coopmat_gemm_swiglu_supported(QwenWeightFormat::w4),
+              "fused vk swiglu supports bf16/fp8/q8_0 and nothing else");
+        auto vk_source = qwen_vk_coopmat_gemm_swiglu_glsl_source(vk_cfg, QwenWeightFormat::bf16);
+        check(!vk_source.empty() && vk_source.find("@") == luisa::string::npos,
+              "fused vk swiglu source has every placeholder substituted");
+        check(count_in(vk_source, "binding = ") == 6u,
+              "fused vk swiglu declares six buffer bindings");
+        check(vk_source.find("QvWg") != luisa::string::npos &&
+                  vk_source.find("QvWu") != luisa::string::npos &&
+                  vk_source.find("QvSg") != luisa::string::npos &&
+                  vk_source.find("QvSu") != luisa::string::npos,
+              "fused vk swiglu binds both weight streams and both scale streams");
+        check(count_in(vk_source, "void main()") == 1u,
+              "fused vk swiglu source declares exactly one entry point");
+        // Eight coopMatMulAdds: four fragments for the gate, four for the up projection.
+        check(count_in(vk_source, "coopMatMulAdd(") == 8u,
+              "fused vk swiglu issues four gate + four up cooperative-matrix multiplies");
+        // The two driver hazards P1-1 found: no bf16vec4 and no arrays of coopmat.
+        check(vk_source.find("bf16vec4") == luisa::string::npos,
+              "fused vk swiglu uses no bf16vec4 (NVIDIA 621.01 background crash)");
+        check(vk_source.find("coopmat<") == luisa::string::npos ||
+                  vk_source.find("] ag") == luisa::string::npos,
+              "fused vk swiglu keeps its accumulators as scalar coopmat variables");
+        // The single-weight source must be UNCHANGED by the fused template's existence.
+        auto plain_vk = qwen_vk_coopmat_gemm_glsl_source(vk_cfg, false, QwenWeightFormat::bf16);
+        check(plain_vk.find("qv_swiglu") == luisa::string::npos &&
+                  count_in(plain_vk, "binding = ") == 5u,
+              "the single-weight vk source does not carry the fused kernel");
+    }
+}
+
+// The packed BF16 word stream that reproduces exactly what each realization stages
+// into its shared tile (see the per-format widening helpers above).
+[[nodiscard]] luisa::vector<uint32_t> swiglu_widened_words(const Sample &s, QwenWeightFormat format,
+                                                          uint32_t group) {
+    switch (format) {
+        case QwenWeightFormat::fp8_e4m3: return widen_fp8_words(s, group);
+        case QwenWeightFormat::q8_0: return widen_q8_words(s);
+        default: return s.words;// bf16: the stored codes ARE the bf16 operands
+    }
+}
+
+[[nodiscard]] Sample make_swiglu_sample(Rng &rng, QwenWeightFormat format, uint32_t m, uint32_t n,
+                                        uint32_t k) {
+    switch (format) {
+        case QwenWeightFormat::q8_0: return make_q8_sample(rng, m, n, k);
+        case QwenWeightFormat::fp8_e4m3: return make_fp8_sample(rng, m, n, k);
+        default: return make_sample(rng, m, n, k);
+    }
+}
+
+// One differential case of the fused kernel: `gemm` is a QwenNativeGemm or a
+// QwenVkCoopmatGemm (same build_swiglu_dispatch signature).
+template <typename Gemm>
+void run_swiglu_case(Gemm &gemm, Device &dev, Stream &stream, Rng &rng, QwenWeightFormat format,
+                     uint32_t group, uint32_t m, uint32_t n, uint32_t k, bool cpu_oracle) {
+    auto gate = make_swiglu_sample(rng, format, m, n, k);
+    auto up = make_swiglu_sample(rng, format, m, n, k);
+    // The fused kernel reads ONE activation matrix for both projections.
+    up.x = gate.x;
+    up.x_bf16 = gate.x_bf16;
+    const auto name = luisa::format("fused swiglu {} M={} N={} K={}",
+                                    qwen_weight_format_name(format), m, n, k);
+    auto bx = upload(dev, stream, gate.x);
+    auto bwg = upload(dev, stream, gate.words);
+    auto bsg = upload(dev, stream, gate.scales);
+    auto bwu = upload(dev, stream, up.words);
+    auto bsu = upload(dev, stream, up.scales);
+    auto by = dev.create_buffer<float>(size_t(m) * n);
+    luisa::string error;
+    auto command = gemm.build_swiglu_dispatch(bx.view(), bwg.view(), bsg.view(), bwu.view(),
+                                              bsu.view(), by.view(), m, n, k, &error);
+    if (command == nullptr) {
+        check(false, (name + " dispatch").c_str(), error);
+        return;
+    }
+    stream << std::move(command) << synchronize();
+    auto got = download(stream, by, size_t(m) * n);
+    // ---- the UNFUSED arm: the same GEMM twice + SwiGLU on the host ---------------
+    const auto run_plain = [&](Buffer<uint32_t> &w, Buffer<float> &sc, const char *label) {
+        auto y = dev.create_buffer<float>(size_t(m) * n);
+        luisa::string e;
+        auto cmd = gemm.build_dispatch(false, bx.view(), w.view(), sc.view(), bx.view(), y.view(),
+                                       m, n, k, &e);
+        if (cmd == nullptr) {
+            check(false, (name + " " + label + " dispatch").c_str(), e);
+            return luisa::vector<float>{};
+        }
+        stream << std::move(cmd) << synchronize();
+        return download(stream, y, size_t(m) * n);
+    };
+    auto gate_dev = run_plain(bwg, bsg, "gate");
+    auto up_dev = run_plain(bwu, bsu, "up");
+    if (!gate_dev.empty() && !up_dev.empty()) {
+        luisa::vector<float> unfused;
+        if (ref_qwen_swiglu(gate_dev, up_dev, unfused).ok()) {
+            check_agreement(got, unfused, kOracleTol,
+                            (name + " vs 2-GEMM + SwiGLU").c_str());
+        } else {
+            check(false, (name + " unfused").c_str(), "ref_qwen_swiglu refused the operands");
+        }
+    }
+    // ---- CPU double oracle on the widened weights + BF16 activation --------------
+    if (cpu_oracle) {
+        const auto wg = swiglu_widened_words(gate, format, group);
+        const auto wu = swiglu_widened_words(up, format, group);
+        luisa::vector<float> gate_ref;
+        luisa::vector<float> up_ref;
+        luisa::vector<float> exact;
+        const auto ok =
+            ref_qwen_matmul(QwenWeightFormat::bf16, gate.x_bf16, wg, {}, {}, false, m, n, k, group,
+                            gate_ref)
+                .ok() &&
+            ref_qwen_matmul(QwenWeightFormat::bf16, gate.x_bf16, wu, {}, {}, false, m, n, k, group,
+                            up_ref)
+                .ok();
+        if (!ok || !ref_qwen_swiglu(gate_ref, up_ref, exact).ok()) {
+            check(false, (name + " cpu oracle").c_str(), "the reference matmul refused the shape");
+            return;
+        }
+        check_agreement(got, exact, kOracleTol, (name + " vs widened-bf16 cpu oracle").c_str());
+    }
+}
+
+// Shapes: every prefill row count the accelerator takes (1..1024, aligned and ragged),
+// every N convention of the model (256/300/1024/9216) and three K blocks, plus the
+// real FFN geometry (N = 9216, K = 2560) which only gets the device oracle (a CPU
+// double pass over 24 G products would dominate the suite).
+struct SwigluShape {
+    uint32_t m, n, k;
+    bool cpu;
+};
+constexpr SwigluShape kSwigluShapes[] = {
+    {1u, 256u, 256u, true},
+    {15u, 300u, 512u, true},
+    {16u, 256u, 256u, true},
+    {17u, 300u, 512u, true},
+    {63u, 256u, 256u, true},
+    {64u, 300u, 256u, true},
+    {65u, 256u, 256u, true},
+    {129u, 256u, 128u, true},
+    {256u, 300u, 64u, true},
+    {1024u, 128u, 64u, true},
+    {64u, 9216u, 2560u, false},
+    {256u, 1024u, 2560u, false},
+    {1024u, 9216u, 2560u, false},
+};
+
+void test_swiglu_cuda(Device &dev, Stream &stream, Rng &rng) {
+    // BF16 (the stored codes ARE the mma operands).
+    {
+        QwenNativeGemm gemm;
+        QwenNativeGemmConfig cfg{};
+        if (auto status = gemm.create(dev, QwenWeightFormat::bf16, cfg); !status.ok()) {
+            check(false, "fused swiglu bf16 create",
+                  luisa::format("{}: {}", status.message, status.detail));
+            return;
+        }
+        check(gemm.has_swiglu(), "native gemm compiles the fused SwiGLU kernel for bf16");
+        std::printf("fused swiglu bf16: tile %ux%ux%u, %u warps, cold JIT %.1f ms\n",
+                    gemm.swiglu_config().block_m, gemm.swiglu_config().block_n,
+                    gemm.swiglu_config().block_k, gemm.swiglu_config().warps,
+                    gemm.swiglu_jit_ms());
+        for (const auto &shape : kSwigluShapes) {
+            run_swiglu_case(gemm, dev, stream, rng, QwenWeightFormat::bf16, kGroup, shape.m,
+                            shape.n, shape.k, shape.cpu);
+        }
+        gemm.reset();
+        check(!gemm.has_swiglu(), "native gemm reset() drops the fused SwiGLU kernel");
+    }
+    // FP8 E4M3 (codes widened and group-scaled on the way into the shared tile).
+    {
+        QwenNativeGemm gemm;
+        QwenNativeGemmConfig cfg{};
+        if (auto status = gemm.create(dev, QwenWeightFormat::fp8_e4m3, cfg); !status.ok()) {
+            check(false, "fused swiglu fp8 create",
+                  luisa::format("{}: {}", status.message, status.detail));
+        } else {
+            check(gemm.has_swiglu(), "native gemm compiles the fused SwiGLU kernel for fp8");
+            for (const auto &shape : kSwigluShapes) {
+                run_swiglu_case(gemm, dev, stream, rng, QwenWeightFormat::fp8_e4m3, kGroup, shape.m,
+                                shape.n, shape.k, shape.cpu);
+            }
+            gemm.reset();
+        }
+    }
+    // Q8_0: the measured `bf16_widen` realization (what `auto` resolves to) has a fused
+    // variant; the two int8 realizations must report NO fused kernel, so the engine
+    // keeps the 3-launch chain for them.
+    {
+        QwenNativeGemm gemm;
+        QwenNativeGemmConfig cfg{};
+        if (auto status = gemm.create(dev, QwenWeightFormat::q8_0, cfg); !status.ok()) {
+            check(false, "fused swiglu q8 create",
+                  luisa::format("{}: {}", status.message, status.detail));
+        } else {
+            check(gemm.has_swiglu() && gemm.q8_mode_for_rows(16u) == QwenNativeQ8Mode::bf16_widen,
+                  "native gemm compiles the fused SwiGLU kernel for Q8_0 (bf16_widen)");
+            for (const auto &shape : kSwigluShapes) {
+                run_swiglu_case(gemm, dev, stream, rng, QwenWeightFormat::q8_0, 32u, shape.m,
+                                shape.n, shape.k, shape.cpu);
+            }
+            gemm.reset();
+        }
+        for (auto mode : {QwenNativeQ8Mode::int8_mma, QwenNativeQ8Mode::dp4a}) {
+            auto explicit_cfg = cfg;
+            explicit_cfg.q8_mode = mode;
+            QwenNativeGemm int8_gemm;
+            if (auto status = int8_gemm.create(dev, QwenWeightFormat::q8_0, explicit_cfg);
+                !status.ok()) {
+                check(false, (luisa::format("fused swiglu q8 {} create",
+                                            qwen_native_q8_mode_name(mode)))
+                                 .c_str(),
+                      luisa::format("{}: {}", status.message, status.detail));
+                continue;
+            }
+            check(!int8_gemm.has_swiglu(),
+                  (luisa::format("native q8 {} has no fused SwiGLU kernel (3-launch fallback)",
+                                 qwen_native_q8_mode_name(mode)))
+                      .c_str());
+            luisa::string error;
+            auto bx = dev.create_buffer<float>(size_t(16u) * 64u);
+            auto bw = dev.create_buffer<uint32_t>(size_t(256u) * 64u / 4u);
+            auto bs = dev.create_buffer<float>(size_t(256u) * (64u / 32u));
+            auto by = dev.create_buffer<float>(size_t(16u) * 256u);
+            auto command = int8_gemm.build_swiglu_dispatch(bx.view(), bw.view(), bs.view(),
+                                                           bw.view(), bs.view(), by.view(), 16u,
+                                                           256u, 64u, &error);
+            check(command == nullptr && !error.empty(),
+                  "build_swiglu_dispatch refuses an object without the fused kernel");
+            int8_gemm.reset();
+        }
+    }
+}
+
+void test_vk_coopmat_swiglu(Device &dev, Stream &stream, Rng &rng) {
+    for (auto format : {QwenWeightFormat::bf16, QwenWeightFormat::q8_0, QwenWeightFormat::fp8_e4m3}) {
+        const auto fmt_name = luisa::string{qwen_weight_format_name(format)};
+        QwenVkCoopmatGemm gemm;
+        QwenVkCoopmatConfig cfg{};
+        cfg.fp8_group = kGroup;
+        if (dev.extension<compute::VulkanExtensionStatusExt>() == nullptr) {
+            // Non-VK backend: the object must fail closed and build no fused command.
+            auto status = gemm.create(dev, format, cfg);
+            check(!status.ok() && !gemm.valid(),
+                  "vk coopmat fused swiglu fails closed on a non-vk backend");
+            check(!gemm.has_swiglu(), "a failed vk coopmat create has no fused kernel");
+            continue;
+        }
+        if (auto status = gemm.create(dev, format, cfg); !status.ok()) {
+            std::printf("SKIP: vk coopmat fused swiglu (%s): %s%s%s\n", fmt_name.c_str(),
+                        status.message.c_str(), status.detail.empty() ? "" : ": ",
+                        status.detail.c_str());
+            check(!gemm.valid() && !gemm.has_swiglu(),
+                  "vk coopmat fused swiglu is invalid after a failed create");
+            continue;
+        }
+        check(gemm.has_swiglu(), (luisa::format("vk coopmat compiles the fused SwiGLU kernel ({})",
+                                                fmt_name))
+                                     .c_str());
+        check(qwen_vk_coopmat_gemm_swiglu_shared_bytes(gemm.config()) == 38912u,
+              "vk coopmat fused swiglu keeps its 38,912 B shared footprint");
+        std::printf("fused swiglu vk %s: tile %ux%ux%u, %u warps, %u B shared, cold JIT %.1f ms\n",
+                    fmt_name.c_str(), gemm.config().block_m, gemm.config().block_n,
+                    gemm.config().block_k, gemm.config().warps,
+                    qwen_vk_coopmat_gemm_swiglu_shared_bytes(gemm.config()),
+                    gemm.swiglu_jit_ms());
+        const auto group = format == QwenWeightFormat::q8_0 ? 32u : kGroup;
+        for (const auto &shape : kSwigluShapes) {
+            // The FP8 realization needs group | K, which every measured shape satisfies.
+            run_swiglu_case(gemm, dev, stream, rng, format, group, shape.m, shape.n, shape.k,
+                            shape.cpu);
+        }
+        stream << synchronize();
+        gemm.reset();
+        check(!gemm.has_swiglu(), "vk coopmat reset() drops the fused SwiGLU kernel");
+    }
+}
 int main(int argc, char **argv) {
     unbuffered_output();
     if (argc < 2 || argv[1][0] == '\0') {
@@ -1086,6 +2529,12 @@ int main(int argc, char **argv) {
     }
     // The device-free contract is checked on every backend.
     test_contract();
+    // SHAPE-SPECIALIZED DISPATCH TABLES (plan P2-4): the measured tile tables and the
+    // shape rules that select a row, on the host.
+    test_dispatch_tables();
+    // FUSED FFN gate+up SwiGLU GEMM (plan.md P1-3): device-free contract of both the
+    // CUDA and the Vulkan fused kernels (sources, entry names, shared budget).
+    test_swiglu_contract();
     test_cuda_tile_contract();
 
     Context ctx{argv[0]};
@@ -1098,6 +2547,20 @@ int main(int argc, char **argv) {
     auto stream = device.create_stream();
     const auto backend = luisa::string{device.backend_name()};
     std::printf("backend: %s\n", backend.c_str());
+    // ---- VULKAN MATRIX CORES (plan P0-2) -------------------------------------
+    // Runs on EVERY backend: on vk it differential-tests the cooperative-matrix
+    // prefill GEMM and the DP4A Q8_0 MT GEMM against the CPU oracles above; on
+    // cuda/dx it asserts that both fail closed instead of silently running
+    // something else.
+    {
+        Rng vk_rng{0x5eed1234u};
+        test_vk_coopmat(device, stream, vk_rng, backend);
+        test_vk_dp4a(device, stream, vk_rng, backend);
+        // FUSED FFN gate+up SwiGLU GEMM (plan.md P1-3), Vulkan arm: on vk it
+        // differential-tests the fused cooperative-matrix kernel, off vk it asserts
+        // the fail-closed answer.
+        test_vk_coopmat_swiglu(device, stream, vk_rng);
+    }
 
     if (backend != "cuda" || device.extension<NativeShaderExt>() == nullptr) {
         // The CUDA native Tile IR FP8 GEMM must ALSO answer fail-closed here, and
@@ -1132,16 +2595,28 @@ int main(int argc, char **argv) {
               gemm.bindings()[3].usage == Usage::READ &&
               gemm.bindings()[4].usage == Usage::READ_WRITE,
           "native gemm binding usages are x/w/scales/residual READ and y READ_WRITE");
-    std::printf("native gemm: %s tile %ux%ux%u, %u warps, cold JIT %.1f ms\n",
-                qwen_weight_format_name(gemm.format()), gemm.config().block_m,
-                gemm.config().block_n, gemm.config().block_k, gemm.config().warps,
-                gemm.jit_ms());
+    std::printf("native gemm: %s %u tile(s) %ux%ux%u default, %u warps, table mode %s, "
+                "cold JIT %.1f ms\n",
+                qwen_weight_format_name(gemm.format()), gemm.tile_count(),
+                gemm.config().block_m, gemm.config().block_n, gemm.config().block_k,
+                gemm.config().warps, gemm.table_mode() ? "on" : "off", gemm.jit_ms());
 
     Rng rng;
     test_ragged(gemm, device, stream, rng);
     test_model_shapes(gemm, device, stream, rng);
+    // The shape-specialized table itself: several tiles from one object, each against
+    // the BF16-activation oracle (plan P2-4).
+    test_table_tiles(gemm, device, stream, rng);
     test_sequence_and_lifetime(gemm, device, stream, rng);
     test_fp8(device, stream, rng);
+    
+    // Q8_0 realizations (plan P0-1): the three arms, each on its own object and
+    // then the automatic pair, over ragged M/N/K in both epilogues.
+    test_q8_modes(device, stream, rng);
+      // FUSED FFN gate+up SwiGLU GEMM (plan.md P1-3), CUDA arm: bf16, fp8 and Q8_0
+      // (bf16_widen) differential cases, plus the fail-closed answer of the two int8
+      // realizations.
+      test_swiglu_cuda(device, stream, rng);
 
     // ---------------------------------------------------------------------
     // CUDA native Tile IR FP8 GEMM: a SEPARATE accelerator on a separate route.

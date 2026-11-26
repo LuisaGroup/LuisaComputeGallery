@@ -72,6 +72,7 @@
 //       [--ffn] [--attention] [--shape NAME]
 //   benchmark_qwen_decode <backend> --prefill-gemm [--prefill-gemm-m 64,256,1024]
 //       [--prefill-gemm-iters N] [--format ...] [--cuda-tile-fp8]
+//       [--q8-prefill-mode auto|bf16|dp4a|int8]
 //       [--cuda-tile-m N] [--cuda-tile-n N]
 //   benchmark_qwen_decode <backend> --calibrate
 //       [--calibrate-iters N] [--calibrate-copy-mib N] [--calibrate-triad-mib N]
@@ -90,7 +91,10 @@
 #include "qwen/cuda_tile_gemm.h"
 #include "qwen/dsl_ops.h"
 #include "qwen/native_attn.h"
+#include "qwen/native_gdn.h"
+#include "qwen/vk_coopmat_attn.h"
 #include "qwen/native_gemm.h"
+#include "qwen/vk_coopmat_gemm.h"
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -129,9 +133,9 @@ constexpr Shape kLmHead{"lm_head", 248320u, 2560u};
   // format_group(format) stays the FP8 value for every existing arm.
 constexpr uint32_t kGroup = 64u;
 [[nodiscard]] constexpr uint32_t format_group(QwenWeightFormat format) noexcept {
-          return format == QwenWeightFormat::q8_0 ? kQwenQ8BlockSize
-             : format == QwenWeightFormat::w4  ? kQwenW4DefaultGroup
-                                               : kGroup;
+    return format == QwenWeightFormat::q8_0 ? kQwenQ8BlockSize
+           : format == QwenWeightFormat::w4  ? kQwenW4DefaultGroup
+                                                : kGroup;
 }
   // 4 codes per word for the 8-bit formats, 8 for W4, 2 for bf16.
   [[nodiscard]] constexpr uint32_t format_pack(QwenWeightFormat format) noexcept {
@@ -175,7 +179,20 @@ struct Options {
     // --prefill-gemm: isolated prefill GEMM arm (opt_plan/02 section 3).
     bool prefill_gemm{false};
     luisa::vector<uint32_t> prefill_gemm_m{64u, 256u, 1024u};
-    uint32_t prefill_gemm_iters{0u};
+uint32_t prefill_gemm_iters{0u};
+      // --ffn-prefill: isolated FUSED gate+up SwiGLU FFN prefill arm (plan.md P1-3).
+      // Compares the 3-launch chain (gate GEMM + up GEMM + SwiGLU) with the single
+      // fused gate+up GEMM at the model's FFN geometry (N = 9216, K = 2560).
+      bool ffn_prefill{false};
+      luisa::vector<uint32_t> ffn_prefill_m{64u, 256u, 1024u};
+      uint32_t ffn_prefill_iters{0u};
+      // --q8-prefill-mode auto|bf16|dp4a|int8: which native Q8_0 prefill
+    // realization the CUDA tensor-core GEMM runs (plan P0-1). `auto` compiles the
+    // measured pair (int8_mma + dp4a) and picks by row count; an explicit value
+    // compiles exactly that one, so a single arm can be measured alone. Ignored by
+    // every other weight format.
+    QwenNativeQ8Mode q8_prefill_mode{QwenNativeQ8Mode::automatic};
+    bool have_q8_prefill_mode{false};
     // --cuda-tile-fp8: OPT-IN CUDA native Tile IR FP8 GEMM arm INSIDE the prefill
     // GEMM mode (qwen/cuda_tile_gemm.h, tile::compile(Lowering::NATIVE)). Off by
     // default, so an existing invocation runs the same kernels and prints the same
@@ -369,8 +386,16 @@ bool parse_options(int argc, char **argv, Options &o) {
             if (v.empty()) { return false; }
             o.prefill_gemm_iters = static_cast<uint32_t>(std::strtoul(std::string{v}.c_str(), nullptr, 10));
             if (o.prefill_gemm_iters == 0u || o.prefill_gemm_iters > 1000u) { return false; }
+        } else if (a == "--q8-prefill-mode") {
+            auto v = value();
+            if (v.empty()) { return false; }
+            auto parsed = parse_qwen_native_q8_mode(v);
+            if (!parsed.ok()) { return false; }
+            o.q8_prefill_mode = *parsed.value;
+            o.have_q8_prefill_mode = true;
         } else if (a == "--prefill-gemm-m") {
             auto v = value();
+            if (v.empty()) { return false; }
             luisa::vector<uint32_t> parsed;
             const std::string text{v};
             size_t begin = 0u;
@@ -386,7 +411,31 @@ bool parse_options(int argc, char **argv, Options &o) {
             }
             if (parsed.empty()) { return false; }
             o.prefill_gemm_m = std::move(parsed);
-        } else if (a == "--cuda-tile-fp8") {
+        } else if (a == "--ffn-prefill") {
+ o.ffn_prefill = true;
+ } else if (a == "--ffn-prefill-iters") {
+ auto v = value();
+ if (v.empty()) { return false; }
+ o.ffn_prefill_iters = static_cast<uint32_t>(std::strtoul(std::string{v}.c_str(), nullptr, 10));
+ if (o.ffn_prefill_iters == 0u || o.ffn_prefill_iters > 1000u) { return false; }
+ } else if (a == "--ffn-prefill-m") {
+ auto v = value();
+ luisa::vector<uint32_t> parsed;
+ const std::string text{v};
+ size_t begin = 0u;
+ for (;;) {
+ const auto comma = text.find(',', begin);
+ const auto piece = text.substr(begin, comma == std::string::npos ? std::string::npos : comma - begin);
+ if (piece.empty()) { return false; }
+ const auto rows = std::strtoul(piece.c_str(), nullptr, 10);
+ if (rows == 0u || rows > 4096u) { return false; }
+ parsed.emplace_back(static_cast<uint32_t>(rows));
+ if (comma == std::string::npos) { break; }
+ begin = comma + 1u;
+ }
+ if (parsed.empty()) { return false; }
+ o.ffn_prefill_m = std::move(parsed);
+ } else if (a == "--cuda-tile-fp8") {
             // The arm lives inside the prefill GEMM mode, so the flag implies it
             // instead of being silently ignored without --prefill-gemm.
             o.cuda_tile_fp8 = true;
@@ -548,6 +597,36 @@ uint32_t packed_word(QwenWeightFormat format, size_t i) {
     const uint32_t lo = 0x3800u | (h & 0xffu) | (((h >> 8u) & 1u) << 15u);
     const uint32_t hi = 0x3800u | ((h >> 11u) & 0xffu) | (((h >> 19u) & 1u) << 15u);
     return lo | (hi << 16u);
+}
+
+// The activation a Q8_0 int8 realization feeds its int8 tensor cores / dp4a
+// units, reproduced on the host: per intrinsic 32-element K block, amax over the
+// block, d = amax/127 (0 for an all-zero block), q = clamp(rint(x*127/amax),
+// -127, 127) and the dequantized value q*d. Both divisions and the multiply are
+// single FP32 operations and cvt.rni is round-to-nearest-even, so the vector is
+// bit-identical to what the kernel stages; a DSL GEMM fed it is the exact oracle
+// of the int8 arms (accumulation order only).
+[[nodiscard]] luisa::vector<float> q8_quantized_activation(const luisa::vector<float> &x,
+                                                           uint32_t m, uint32_t k) {
+    luisa::vector<float> out(x.size(), 0.0f);
+    for (uint32_t row = 0; row < m; ++row) {
+        for (uint32_t k0 = 0; k0 < k; k0 += 32u) {
+            float amax = 0.0f;
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const float v = std::fabs(x[size_t(row) * k + k0 + j]);
+                amax = v > amax ? v : amax;
+            }
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const float scale = amax / 127.0f;
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const auto index = size_t(row) * k + k0 + j;
+                int q = static_cast<int>(std::nearbyint(x[index] * inv));
+                q = q > 127 ? 127 : (q < -127 ? -127 : q);
+                out[index] = static_cast<float>(q) * scale;
+            }
+        }
+    }
+    return out;
 }
 
 double median(luisa::vector<double> v) {
@@ -1372,16 +1451,55 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
         // cold NVRTC cost is reported, never amortized into the timings below.
         QwenNativeGemm native_gemm;
         QwenNativeGemmConfig native_cfg{};
+        // VULKAN MATRIX CORES (plan P0-2): the cooperative-matrix prefill GEMM and the
+        // DP4A Q8_0 MT GEMM, created ONCE per weight format exactly like the CUDA native
+        // arm above. An unavailable arm prints one explicit `skipped` row per shape with
+        // the verbatim reason; it never substitutes another implementation.
+        QwenVkCoopmatGemm vk_cm;
+        QwenVkCoopmatConfig vk_cm_cfg{};
+        bool vk_cm_attempted = false;
+        luisa::string vk_cm_unavailable{"the arm was not created"};
+        QwenGemmDp4aConfig dp4a_cfg{};
+        compute::Shader<2, compute::Buffer<float>, compute::Buffer<uint32_t>,
+                        compute::Buffer<float>, compute::Buffer<float>,
+                        compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t,
+                        uint32_t> dp4a_shader;
+        bool dp4a_attempted = false;
+        luisa::string dp4a_unavailable{"the arm was not created"};
+        // MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2): one shader per
+        // row bucket, compiled lazily - only the buckets a measured M actually needs
+        // are ever compiled. The arm is measured over the SAME packed weights, the
+        // SAME FP32 activation and against the SAME reference GEMM as the mt row, so
+        // the two numbers are directly comparable.
+        using MrShader = compute::Shader<1, compute::Buffer<float>, compute::Buffer<uint32_t>,
+                                         compute::Buffer<float>, compute::Buffer<float>,
+                                         compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
+                                         uint32_t>;
+        MrShader mr_shader[3];
+        bool mr_attempted[3] = {false, false, false};
+        luisa::string mr_unavailable[3];
+        // Plan P0-1: the Q8_0 prefill realization request (auto = the measured pair).
+        native_cfg.q8_mode = options.q8_prefill_mode;
         if (auto s = native_gemm.create(device, format, native_cfg); !s.ok()) {
             std::printf("PREFILL-GEMM native: unavailable for %s (%s%s%s)\n",
                         format_label(format), s.message.c_str(),
                         s.detail.empty() ? "" : ": ", s.detail.c_str());
         } else {
-            std::printf("PREFILL-GEMM native: %s tile %ux%ux%u (%u warps, %u threads), "
-                        "cold JIT %.1f ms\n",
+            std::printf("PREFILL-GEMM native: %s tile %ux%ux%u (%u warps, %u threads) default, "
+                        "%u tile(s) [%s], %u realization(s) [%s], cold JIT %.1f ms\n",
                         format_label(format), native_cfg.block_m, native_cfg.block_n,
                         native_cfg.block_k, native_cfg.warps, native_cfg.block(),
-                        native_gemm.jit_ms());
+                        native_gemm.tile_count(),
+                        native_gemm.table_mode() ? "shape-specialized" : "single tile",
+                        native_gemm.variant_count(),
+                        luisa::string{native_gemm.entry_point()}.c_str(), native_gemm.jit_ms());
+            if (native_gemm.tile_count() > 1u) {
+                for (auto t = 0u; t < native_gemm.tile_count(); t++) {
+                    const auto &tc = native_gemm.tile_config(t);
+                    std::printf("PREFILL-GEMM native tile %u: %ux%ux%u (%u warps, %u threads)\n",
+                                t, tc.block_m, tc.block_n, tc.block_k, tc.warps, tc.block());
+                }
+            }
         }
         // CUDA native Tile IR FP8 GEMM, opt-in and FP8-ONLY. Created once per run
         // (its answer is shape independent); a failure is reported here, verbatim,
@@ -1433,25 +1551,37 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                 for (size_t i = 0; i < x_host.size(); ++i) {
                     x_host[i] = 0.01f * std::sin(0.013f * static_cast<float>(i));
                 }
-                // `x_bf16` is the SAME activation already rounded to BF16, i.e. the
-                // exact oracle of the tensor-core kernel's numerics: it converts x
-                // to BF16 at the shared-tile boundary and accumulates in FP32, so
-                // the DSL GEMM run on `x_bf16` differs from it only by FP32
-                // reassociation. The deviation from `y_legacy(x)` is the documented
-                // BF16-activation rounding, reported separately instead of being
-                // mixed into the correctness gate.
-                auto x_bf16_host = luisa::vector<float>(x_host.size());
-                for (size_t i = 0; i < x_host.size(); ++i) {
-                    x_bf16_host[i] = host_bf16_bits_to_f32(host_f32_to_bf16_bits(x_host[i]));
+                // `x_act` is the activation the tensor-core kernel really consumes at its
+                // shared-tile boundary, computed on the host: the DSL GEMM run on it differs
+                // from the kernel only by FP32 reassociation, which is what the gate below
+                // measures. For bf16/fp8 storage and for the q8 `bf16_widen` arm that is the
+                // BF16 rounding of x; for the two q8 INT8 arms (int8_mma, dp4a) it is the
+                // per-32-block int8 quantization the kernel performs on the device, so the same
+                // 1e-4 gate stays meaningful instead of comparing against a rounding the kernel
+                // does not do. The deviation from `y_legacy(x)` is the documented numerics of
+                // the arm and is reported separately.
+                const auto q8_mode_here = native_gemm.valid() && format == QwenWeightFormat::q8_0
+                                              ? native_gemm.q8_mode_for_rows(m)
+                                              : QwenNativeQ8Mode::automatic;
+                const bool int8_activation = format == QwenWeightFormat::q8_0 &&
+                                             native_gemm.valid() &&
+                                             q8_mode_here != QwenNativeQ8Mode::bf16_widen;
+                auto x_act_host = luisa::vector<float>(x_host.size());
+                if (int8_activation) {
+                    x_act_host = q8_quantized_activation(x_host, m, shape.k);
+                } else {
+                    for (size_t i = 0; i < x_host.size(); ++i) {
+                        x_act_host[i] = host_bf16_bits_to_f32(host_f32_to_bf16_bits(x_host[i]));
+                    }
                 }
                 auto x = device.create_buffer<float>(x_host.size());
-                auto x_bf16 = device.create_buffer<float>(x_bf16_host.size());
+                auto x_act = device.create_buffer<float>(x_act_host.size());
                 stream << x.copy_from(luisa::span<const float>{x_host})
-                       << x_bf16.copy_from(luisa::span<const float>{x_bf16_host}) << synchronize();
+                       << x_act.copy_from(luisa::span<const float>{x_act_host}) << synchronize();
                 x_host.clear();
                 x_host.shrink_to_fit();
-                x_bf16_host.clear();
-                x_bf16_host.shrink_to_fit();
+                x_act_host.clear();
+                x_act_host.shrink_to_fit();
                 auto y_mt = device.create_buffer<float>(size_t(m) * shape.n);
                 auto y_legacy = device.create_buffer<float>(size_t(m) * shape.n);
                 auto y_oracle = device.create_buffer<float>(size_t(m) * shape.n);
@@ -1468,7 +1598,9 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                 }
                 const bool native_ok =
                     native_gemm.valid() && m >= qwen_native_gemm_min_rows &&
-                    validate_qwen_native_gemm_shape(m, shape.n, shape.k, format).ok();
+                    validate_qwen_native_gemm_shape(m, shape.n, shape.k, format,
+                                                    format_group(format))
+                                            .ok();
                 luisa::string native_error;
                 const auto record = [&](bool use_mt, auto &dst, auto &src) {
                     auto list = CommandList::create(1u);
@@ -1500,7 +1632,7 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                 };
                 stream << record(true, y_mt, x).commit()
                        << record(false, y_legacy, x).commit()
-                       << record(false, y_oracle, x_bf16).commit() << synchronize();
+                       << record(false, y_oracle, x_act).commit() << synchronize();
                 auto host_mt = luisa::vector<float>(size_t(m) * shape.n);
                 auto host_legacy = luisa::vector<float>(size_t(m) * shape.n);
                 auto host_oracle = luisa::vector<float>(size_t(m) * shape.n);
@@ -1549,12 +1681,16 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                     // random-sign data and on the real model).
                     native_validated = oracle_rel_max <= 1e-4;
                     all_validated = all_validated && native_validated;
-                    std::printf("PREFILL-GEMM native check: %s %s M=%u | vs bf16-x oracle "
-                                "rel_rms=%.3e rel_max=%.3e (tol 1e-4) %s | vs fp32-x reference "
-                                "rel_rms=%.3e rel_max=%.3e\n",
-                                format_label(format), shape.name, m, oracle_rel_rms,
-                                oracle_rel_max, native_validated ? "ok" : "FAILED",
-                                fp32_rel_rms, fp32_rel_max);
+                    std::printf("PREFILL-GEMM native check: %s %s M=%u mode=%s | vs %s oracle "
+                    "rel_rms=%.3e rel_max=%.3e (tol 1e-4) %s | vs fp32-x reference "
+                    "rel_rms=%.3e rel_max=%.3e\n",
+                    format_label(format), shape.name, m,
+                    // A string_view is not a `char *`: printf needs the storage of a real string,
+                    // which lives until the end of this full expression.
+                    luisa::string{qwen_native_q8_mode_name(q8_mode_here)}.c_str(),
+                    int8_activation ? "int8-activation" : "bf16-x", oracle_rel_rms,
+                    oracle_rel_max, native_validated ? "ok" : "FAILED",
+                    fp32_rel_rms, fp32_rel_max);
                     std::fflush(stdout);
                     host_native.clear();
                     host_native.shrink_to_fit();
@@ -1565,11 +1701,25 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                 host_legacy.shrink_to_fit();
                 const double x_bytes = static_cast<double>(m) * shape.k * sizeof(float);
                 const double y_bytes = static_cast<double>(m) * shape.n * sizeof(float);
+                // GFLOP of one dispatch (2 * M * N * K); reported as TFLOP/s on its own line
+                // below and never as a new RESULT column.
                 const double gflop = 2.0 * double(m) * shape.n * shape.k * 1.0e-9;
                 const auto report = [&](const char *impl, uint32_t pass_rows,
                                         double min_ms, double med_ms, const char *ok_text) {
-                    const double passes = std::ceil(double(m) / double(pass_rows));
+                    const double passes = std::ceil(double(m) / double(pass_rows == 0u ? 1u : pass_rows));
                     const double bytes = weight_bytes * passes + x_bytes + y_bytes;
+                // TFLOP/s on its OWN line: the RESULT row format is parsed by
+                // scripts/benchmark_qwen.py and stays byte-identical, so the throughput
+                // figure the plan quotes is reported here instead of as a new column.
+                // Only the native row has a q8 realization; every other row prints "-" so a
+                // log cannot read as if the DSL GEMM also ran a tensor-core arm.
+                std::printf("PREFILL-GEMM tflops: %s %s M=%u impl=%s mode=%s "
+                            "%.2f TFLOP/s (min) %.2f TFLOP/s (median)\n",
+                            format_label(format), shape.name, m, impl,
+                            std::strcmp(impl, "native") == 0 && format == QwenWeightFormat::q8_0 ?
+                                luisa::string{qwen_native_q8_mode_name(q8_mode_here)}.c_str() :
+                                "-",
+                            gflop / min_ms, gflop / med_ms);
                     std::printf("RESULT,prefill-gemm,%s,%s,%s,%u,%u,%u,%u,%g,%.4f,%.9f,%.9f,"
                                 "%.3f,%.3f,%.3f,%s\n",
                                 format_label(format), shape.name, impl, m, shape.n, shape.k,
@@ -1596,6 +1746,96 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                 };
                 measure(true, y_mt, "mt", mt_cfg.mt);
                 measure(false, y_legacy, "legacy", 16u);
+                // ---- MULTI-ROW (2..8) GEMV arm (plan.md P2-2) ---------------------
+                // A 2..8-row batch is exactly the MTP verify shape, where the engine
+                // now routes every projection to this family instead of the mt GEMM.
+                // The arm is measured over the same `w`/`bw_scales`/`x` and gated
+                // against the SAME reference the mt row uses (the reference GEMM on the
+                // same FP32 activation, still resident in y_legacy), so mt and multirow
+                // are directly comparable. `pass_rows` is the bucket `mr`: one dispatch
+                // covers all m <= mr rows, i.e. ONE weight pass.
+                if (m >= qwen_multirow_gemv_min_rows && m <= qwen_multirow_gemv_max_rows) {
+                    const auto bucket = qwen_multirow_gemv_bucket_index(m);
+                    const auto mr = qwen_multirow_gemv_buckets[bucket];
+                    if (!mr_attempted[bucket]) {
+                        mr_attempted[bucket] = true;
+                        mr_shader[bucket] = device.compile(make_qwen35_gemv_multirow_kernel(
+                            mr, format, QwenMatmulEpilogue::none));
+                        if (!mr_shader[bucket] || !mr_shader[bucket].compile_ok()) {
+                            mr_unavailable[bucket] = "the multi-row GEMV shader failed to compile";
+                            mr_shader[bucket] = MrShader{};
+                        }
+                    }
+                    auto mr_plan = plan_qwen35_gemv_multirow_dispatch(
+                        m, shape.n, shape.k, format, format_group(format), mr);
+                    if (!mr_plan.ok()) {
+                        if (mr_unavailable[bucket].empty()) { mr_unavailable[bucket] = mr_plan.status.message; }
+                    }
+                    if (static_cast<bool>(mr_shader[bucket]) && mr_plan.ok() &&
+                        !mr_plan.value->empty()) {
+                        auto y_mr = device.create_buffer<float>(size_t(m) * shape.n);
+                        const uint32_t mr_threads = qwen_dispatch_threads(*mr_plan.value);
+                        const auto record_mr = [&]() {
+                            auto list = CommandList::create(1u);
+                            list << mr_shader[bucket](x.view(), w.view(), bw_scales.view(),
+                                                      x.view(), y_mr.view(), m, shape.n,
+                                                      shape.k, format_group(format))
+                                        .dispatch(mr_threads);
+                            return list;
+                        };
+                        stream << record_mr().commit() << synchronize();
+                        auto host_mr = luisa::vector<float>(size_t(m) * shape.n);
+                        auto host_ref = luisa::vector<float>(size_t(m) * shape.n);
+                        stream << y_mr.view().copy_to(luisa::span<float>{host_mr})
+                               << y_legacy.view().copy_to(luisa::span<float>{host_ref})
+                               << synchronize();
+                        double mr_max_diff = 0.0, mr_max_val = 0.0;
+                        bool mr_finite = true;
+                        for (size_t i = 0; i < host_mr.size(); ++i) {
+                            if (!std::isfinite(host_mr[i])) { mr_finite = false; }
+                            mr_max_diff = std::max(mr_max_diff,
+                                                   std::fabs(double(host_mr[i]) - double(host_ref[i])));
+                            mr_max_val = std::max(mr_max_val, std::fabs(double(host_ref[i])));
+                        }
+                        const bool mr_validated = mr_finite &&
+                                                  mr_max_diff <= 2e-3 * mr_max_val + 1e-3;
+                        std::printf("PREFILL-GEMM multirow check: %s %s M=%u mr=%u | vs fp32-x "
+                                    "reference GEMM finite=%s max_abs=%.3g value_scale=%.3g %s\n",
+                                    format_label(format), shape.name, m, mr,
+                                    mr_finite ? "yes" : "NO", mr_max_diff, mr_max_val,
+                                    mr_validated ? "ok" : "FAILED");
+                        std::fflush(stdout);
+                        host_mr.clear();
+                        host_mr.shrink_to_fit();
+                        host_ref.clear();
+                        host_ref.shrink_to_fit();
+                        stream << record_mr().commit() << synchronize();
+                        luisa::vector<double> mr_samples;
+                        mr_samples.reserve(iters);
+                        for (uint32_t it = 0; it < iters; ++it) {
+                            auto list = record_mr();
+                            Clock clock;
+                            clock.tic();
+                            stream << list.commit() << synchronize();
+                            mr_samples.emplace_back(clock.toc());
+                        }
+                        const auto mr_min = *std::min_element(mr_samples.begin(), mr_samples.end());
+                        const auto mr_med = median(mr_samples);
+                        report("multirow", mr, mr_min, mr_med, mr_validated ? "ok" : "FAILED");
+                        all_validated = all_validated && mr_validated;
+                    } else {
+                        std::printf("RESULT,prefill-gemm,%s,%s,multirow,%u,%u,%u,%u,0,%g,"
+                                    "-1,-1,0,0,0,skipped\n",
+                                    format_label(format), shape.name, m, shape.n, shape.k, mr,
+                                    gflop);
+                        std::printf("PREFILL-GEMM multirow skip: %s %s M=%u: %s\n",
+                                    format_label(format), shape.name, m,
+                                    mr_unavailable[bucket].empty()
+                                        ? "the multi-row GEMV cannot serve this shape"
+                                        : mr_unavailable[bucket].c_str());
+                        std::fflush(stdout);
+                    }
+                }
                 if (native_ok) {
                     auto warmup = record_native();
                     stream << warmup.commit() << synchronize();
@@ -1610,8 +1850,12 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                     }
                     const auto min_ms = *std::min_element(samples.begin(), samples.end());
                     const auto med_ms = median(samples);
-                    report("native", native_cfg.block_m, min_ms, med_ms,
-                           native_validated ? "ok" : "FAILED");
+                    // `pass_rows` is the row tile of the table row this (M, N, K) really
+                    // dispatched (plan P2-4), not a compile-time assumption: the model that
+                    // turns the measurement into a per-pass weight traffic figure must see
+                    // the tile that ran.
+                    report("native", native_gemm.tile_config_for(m, shape.n, shape.k).block_m,
+                           min_ms, med_ms, native_validated ? "ok" : "FAILED");
                 } else {
                     std::printf("RESULT,prefill-gemm,%s,%s,native,%u,%u,%u,0,0,%g,-1,-1,0,0,0,skipped\n",
                                 format_label(format), shape.name, m, shape.n, shape.k, gflop);
@@ -1664,9 +1908,232 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
                         all_validated = all_validated && tile_row.validated;
                     }
                 }
+ // ---- VULKAN MATRIX CORES (plan P0-2) --------------------------------
+ // Two ADDITIONAL impl rows over the same `w` / `bw_scales` / `x`, each
+ // validated against the DSL MT kernel run on the activation the kernel
+ // REALLY consumes:
+ //  * `vk_dp4a`: the DP4A Q8_0 MT GEMM, whose activation is quantized to
+ //    signed int8 per 32-element block, so its oracle is the MT kernel on
+ //    that int8 activation;
+ //  * `vk_coopmat`: the cooperative-matrix GEMM, which quantizes NO
+ //    activation (every Q8_0/FP8 code is widened exactly to bf16), so its
+ //    oracle is the MT kernel on the BF16-rounded activation - the same
+ //    1e-4 gate the CUDA native arm uses.
+ if (luisa::string_view{device.backend_name()} == "vk") {
+     // ---- DP4A Q8_0 MT GEMM ------------------------------------------
+     if (format == QwenWeightFormat::q8_0) {
+         if (!dp4a_attempted) {
+             dp4a_attempted = true;
+             if (auto st = validate_qwen35_gemm_mt_dp4a_shape(
+                     m, shape.n, shape.k, format, format_group(format));
+                 !st.ok()) {
+                 dp4a_unavailable = st.message;
+             } else {
+                 dp4a_shader = device.compile(make_qwen35_gemm_mt_dp4a_kernel(
+                     dp4a_cfg, QwenMatmulEpilogue::none));
+                 if (!dp4a_shader.compile_ok()) {
+                     dp4a_unavailable = "the DP4A shader failed to compile";
+                     dp4a_shader = decltype(dp4a_shader){};
+                 }
+             }
+         }
+         auto dp4a_plan = plan_qwen35_gemm_mt_dp4a_dispatch(
+             m, shape.n, shape.k, format, format_group(format), dp4a_cfg);
+         if (static_cast<bool>(dp4a_shader) && dp4a_plan.ok() &&
+             !dp4a_plan.value->empty()) {
+             // Oracle: the DSL MT kernel on the int8-quantized activation. The
+             // host vector is regenerated with the exact formula `x` was filled
+             // with (the same synthetic input), so no round trip is needed.
+             luisa::vector<float> xh(size_t(m) * shape.k);
+             for (size_t i = 0; i < xh.size(); ++i) {
+                 xh[i] = 0.01f * std::sin(0.013f * static_cast<float>(i));
+             }
+             auto xq_host = q8_quantized_activation(xh, m, shape.k);
+             xh.clear();
+             xh.shrink_to_fit();
+             auto x_i8 = device.create_buffer<float>(xq_host.size());
+             auto y_dp4a = device.create_buffer<float>(size_t(m) * shape.n);
+             auto y_dp4a_ref = device.create_buffer<float>(size_t(m) * shape.n);
+             stream << x_i8.copy_from(luisa::span<const float>{xq_host}) << synchronize();
+             xq_host.clear();
+             xq_host.shrink_to_fit();
+             const auto &p = *dp4a_plan.value;
+             const auto record_dp4a = [&]() {
+                 auto list = CommandList::create(1u);
+                 list << dp4a_shader(x.view(), w.view(), bw_scales.view(), x.view(),
+                                     y_dp4a.view(), m, shape.n, shape.k,
+                                     format_group(format), p.column_blocks)
+                             .dispatch(p.total_x, p.total_y);
+                 return list;
+             };
+             stream << record_dp4a().commit() << record(true, y_dp4a_ref, x_i8).commit()
+                    << synchronize();
+             auto host_dp4a = luisa::vector<float>(size_t(m) * shape.n);
+             auto host_dp4a_ref = luisa::vector<float>(size_t(m) * shape.n);
+             stream << y_dp4a.view().copy_to(luisa::span<float>{host_dp4a})
+                    << y_dp4a_ref.view().copy_to(luisa::span<float>{host_dp4a_ref})
+                    << synchronize();
+             double d_max = 0.0, ref_max = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+             for (size_t i = 0; i < host_dp4a.size(); ++i) {
+                 const double d = double(host_dp4a[i]) - double(host_dp4a_ref[i]);
+                 d_max = std::max(d_max, std::fabs(d));
+                 ref_max = std::max(ref_max, std::fabs(double(host_dp4a_ref[i])));
+                 sum_sq += d * d;
+                 ref_sq += double(host_dp4a_ref[i]) * double(host_dp4a_ref[i]);
+             }
+             const double rel_max = ref_max > 0.0 ? d_max / ref_max : d_max;
+             const double rel_rms = std::sqrt(sum_sq / (ref_sq + 1e-30));
+             // Gate: the DP4A kernel and the DSL MT reference compute the SAME int8
+            // products (both consume the identical int8-quantized activation and the
+            // exact FP32 block scales) and differ ONLY in how the 288 per-block FP32
+            // folds are summed for K = 9216: this kernel accumulates them serially in
+            // one register chain, the MT kernel splits K over 32 lanes and reduces in
+            // a tree. On this cancellation-dominated synthetic activation that
+            // reassociation reaches rel_max 1.2e-4 (rel_rms 2e-5), so the max gate is
+            // 1e-3 -- still two orders below the documented BF16 tolerance and far
+            // below the ~1e-2 an index/scale/layout error would produce -- while the
+            // RMS gate stays at the tight 1e-4.
+            const bool dp4a_ok = rel_max <= 1e-3 && rel_rms <= 1e-4;
+             host_dp4a.clear();
+             host_dp4a.shrink_to_fit();
+             host_dp4a_ref.clear();
+             host_dp4a_ref.shrink_to_fit();
+             std::printf("PREFILL-GEMM vk_dp4a check: %s %s M=%u | vs int8-activation DSL "
+                         "reference rel_rms=%.3e rel_max=%.3e (tol rms 1e-4 / max 1e-3) "
+                        "%s\n",
+                         format_label(format), shape.name, m, rel_rms, rel_max,
+                         dp4a_ok ? "ok" : "FAILED");
+             std::fflush(stdout);
+             stream << record_dp4a().commit() << synchronize();
+             luisa::vector<double> dp4a_samples;
+             dp4a_samples.reserve(iters);
+             for (uint32_t it = 0; it < iters; ++it) {
+                 auto list = record_dp4a();
+                 Clock clock;
+                 clock.tic();
+                 stream << list.commit() << synchronize();
+                 dp4a_samples.emplace_back(clock.toc());
+             }
+             const auto dp4a_min = *std::min_element(dp4a_samples.begin(), dp4a_samples.end());
+             const auto dp4a_med = median(dp4a_samples);
+             report("vk_dp4a", dp4a_cfg.block_m, dp4a_min, dp4a_med,
+                    dp4a_ok ? "ok" : "FAILED");
+             all_validated = all_validated && dp4a_ok;
+         } else {
+             std::printf("RESULT,prefill-gemm,%s,%s,vk_dp4a,%u,%u,%u,%u,0,%g,"
+                         "-1,-1,0,0,0,skipped\n",
+                         format_label(format), shape.name, m, shape.n, shape.k,
+                         dp4a_cfg.block_m, gflop);
+             std::printf("PREFILL-GEMM vk_dp4a skip: %s %s M=%u: %s\n",
+                         format_label(format), shape.name, m, dp4a_unavailable.c_str());
+             std::fflush(stdout);
+         }
+     }
+     // ---- cooperative-matrix prefill GEMM -----------------------------
+     if (!vk_cm_attempted) {
+         vk_cm_attempted = true;
+         vk_cm_cfg.fp8_group = format_group(format);
+         if (auto st = vk_cm.create(device, format, vk_cm_cfg); !st.ok()) {
+             vk_cm_unavailable = st.message;
+             if (!st.detail.empty()) {
+                 vk_cm_unavailable.append(": ");
+                 vk_cm_unavailable.append(st.detail);
+             }
+             vk_cm.reset();
+         } else {
+             std::printf("PREFILL-GEMM vk_coopmat: %s tile %ux%ux%u (%u warps) default, %u "
+                         "tile(s) [%s], cold JIT %.1f ms\n",
+                         format_label(format), vk_cm_cfg.block_m, vk_cm_cfg.block_n,
+                         vk_cm_cfg.block_k, vk_cm_cfg.warps, vk_cm.tile_count(),
+                         vk_cm.table_mode() ? "shape-specialized" : "single tile",
+                         vk_cm.jit_ms());
+             std::fflush(stdout);
+         }
+     }
+     if (vk_cm.valid() && m >= qwen_vk_coopmat_gemm_min_rows &&
+         qwen_vk_coopmat_gemm_prefers_columns(shape.n)) {
+         auto y_cm = device.create_buffer<float>(size_t(m) * shape.n);
+         auto y_cm_ref = device.create_buffer<float>(size_t(m) * shape.n);
+         const auto record_cm = [&]() {
+             auto list = CommandList::create(1u);
+             luisa::string cm_error;
+             auto command = vk_cm.build_dispatch(false, x.view(), w.view(),
+                                                 bw_scales.view(), x.view(), y_cm.view(),
+                                                 m, shape.n, shape.k, &cm_error);
+             if (command == nullptr) {
+                 std::fprintf(stderr, "vk_coopmat dispatch failed: %s\n", cm_error.c_str());
+                 return list;
+             }
+             list << std::move(command);
+             return list;
+         };
+         // Oracle: the DSL MT kernel on the BF16-rounded activation the
+         // cooperative-matrix kernel stages (`x_act`, the same buffer the CUDA
+         // native arm is validated against).
+         stream << record_cm().commit() << record(true, y_cm_ref, x_act).commit()
+                << synchronize();
+         auto host_cm = luisa::vector<float>(size_t(m) * shape.n);
+         auto host_cm_ref = luisa::vector<float>(size_t(m) * shape.n);
+         stream << y_cm.view().copy_to(luisa::span<float>{host_cm})
+                << y_cm_ref.view().copy_to(luisa::span<float>{host_cm_ref}) << synchronize();
+         double d_max = 0.0, ref_max = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+         size_t non_finite = 0u;
+         for (size_t i = 0; i < host_cm.size(); ++i) {
+             if (!std::isfinite(host_cm[i])) { non_finite++; }
+             const double d = double(host_cm[i]) - double(host_cm_ref[i]);
+             d_max = std::max(d_max, std::fabs(d));
+             ref_max = std::max(ref_max, std::fabs(double(host_cm_ref[i])));
+             sum_sq += d * d;
+             ref_sq += double(host_cm_ref[i]) * double(host_cm_ref[i]);
+         }
+         const double rel_max = ref_max > 0.0 ? d_max / ref_max : d_max;
+         const double rel_rms = std::sqrt(sum_sq / (ref_sq + 1e-30));
+         const bool cm_ok = non_finite == 0u && rel_max <= 1e-4;
+         host_cm.clear();
+         host_cm.shrink_to_fit();
+         host_cm_ref.clear();
+         host_cm_ref.shrink_to_fit();
+         // The tile that really ran for this (M, N, K) - the table row, not the default.
+         const auto &cm_tile = vk_cm.tile_config_for(m, shape.n, shape.k);
+         std::printf("PREFILL-GEMM vk_coopmat check: %s %s M=%u %ux%ux%u | finite=%s (%zu "
+                     "non-finite) | vs bf16-x DSL oracle rel_rms=%.3e rel_max=%.3e (tol "
+                     "1e-4) %s\n",
+                     format_label(format), shape.name, m, cm_tile.block_m, cm_tile.block_n,
+                     cm_tile.block_k, non_finite == 0u ? "yes" : "NO", non_finite, rel_rms,
+                     rel_max, cm_ok ? "ok" : "FAILED");
+         std::fflush(stdout);
+         stream << record_cm().commit() << synchronize();
+         luisa::vector<double> cm_samples;
+         cm_samples.reserve(iters);
+         for (uint32_t it = 0; it < iters; ++it) {
+             auto list = record_cm();
+             Clock clock;
+             clock.tic();
+             stream << list.commit() << synchronize();
+             cm_samples.emplace_back(clock.toc());
+         }
+         const auto cm_min = *std::min_element(cm_samples.begin(), cm_samples.end());
+         const auto cm_med = median(cm_samples);
+         report("vk_coopmat", vk_cm.tile_config_for(m, shape.n, shape.k).block_m, cm_min,
+                cm_med, cm_ok ? "ok" : "FAILED");
+         all_validated = all_validated && cm_ok;
+     } else {
+         std::printf("RESULT,prefill-gemm,%s,%s,vk_coopmat,%u,%u,%u,%u,0,%g,"
+                     "-1,-1,0,0,0,skipped\n",
+                     format_label(format), shape.name, m, shape.n, shape.k, vk_cm_cfg.block_m,
+                     gflop);
+         std::printf("PREFILL-GEMM vk_coopmat skip: %s %s M=%u: %s\n",
+                     format_label(format), shape.name, m,
+                     vk_cm.valid() ? "below the measured row/column rule"
+                                   : vk_cm_unavailable.c_str());
+         std::fflush(stdout);
+     }
+ }
+
             }
         }
         native_gemm.reset();
+        vk_cm.reset();
     }
     if (options.cuda_tile_fp8) {
         // Reporting, not amortization: the lazy compiles are what a prompt pays on
@@ -1686,6 +2153,275 @@ int run_prefill_gemm(Device &device, Stream &stream, const Options &options) {
 }
 
 
+// ---------------------------------------------------------------------------
+// --ffn-prefill: FUSED gate+up SwiGLU GEMM vs the 3-launch chain (plan.md P1-3)
+// ---------------------------------------------------------------------------
+// The isolated FFN pair of the model (N = 9216, K = 2560) at the prefill row counts,
+// measured as two arms over the SAME packed weights, the SAME activation and the SAME
+// GEMM kernel:
+//  * UNFUSED: gate GEMM + up GEMM + the DSL SwiGLU kernel - exactly the three launches
+//    per layer the engine records without the fusion (one command list, so the number
+//    is what the engine submits, not three separate synchronizations),
+//  * FUSED: ONE gate+up GEMM launch with the SwiGLU epilogue
+//    (QwenNativeGemm / QwenVkCoopmatGemm ::build_swiglu_dispatch).
+// Both arms write their own output buffer; the fused result is validated against the
+// 2-GEMM + SwiGLU one (same GEMM arithmetic, so agreement is reassociation plus the
+// epilogue's exp2-vs-exp difference: <= 1e-4 relative measured and gated below).
+//
+// Reported per (backend, format, M): the two medians, the reduction, and the TFLOP/s of
+// each arm so the number can be read against the GEMM's own ceiling.
+struct FfnPrefillRow {
+    double unfused_min{0.0};
+    double unfused_median{0.0};
+    double fused_min{0.0};
+    double fused_median{0.0};
+    double rel_max{0.0};
+    bool have_fused{false};
+};
+
+// One arm's command list: the fused kernel, or gate GEMM + up GEMM + SwiGLU.
+[[nodiscard]] CommandList record_fused_ffn(QwenNativeGemm *native, QwenVkCoopmatGemm *vk,
+                                           const Buffer<float> &x, Buffer<uint32_t> &wg,
+                                           Buffer<float> &sg, Buffer<uint32_t> &wu,
+                                           Buffer<float> &su, Buffer<float> &y, uint32_t m,
+                                           uint32_t n, uint32_t k, bool &ok) {
+    auto list = CommandList::create(1u);
+    luisa::string error;
+    auto command = native != nullptr ?
+                       native->build_swiglu_dispatch(x.view(), wg.view(), sg.view(), wu.view(),
+                                                     su.view(), y.view(), m, n, k, &error) :
+                       vk->build_swiglu_dispatch(x.view(), wg.view(), sg.view(), wu.view(),
+                                                 su.view(), y.view(), m, n, k, &error);
+    if (command == nullptr) {
+        std::fprintf(stderr, "FFN-PREFILL fused dispatch failed: %s\n", error.c_str());
+        ok = false;
+        return list;
+    }
+    list << std::move(command);
+    return list;
+}
+
+template <typename SwigluShader>
+[[nodiscard]] CommandList record_unfused_ffn(QwenNativeGemm *native, QwenVkCoopmatGemm *vk,
+                                             const Buffer<float> &x, Buffer<uint32_t> &wg,
+                                             Buffer<float> &sg, Buffer<uint32_t> &wu,
+                                             Buffer<float> &su, Buffer<float> &y_gate,
+                                             Buffer<float> &y_up, Buffer<float> &y_act,
+                                             const SwigluShader &swiglu,
+                                             uint32_t m, uint32_t n, uint32_t k,
+                                             uint32_t swiglu_blocks, bool &ok) {
+    auto list = CommandList::create(3u);
+    for (auto which : {0u, 1u}) {
+        luisa::string error;
+        auto &w = which == 0u ? wg : wu;
+        auto &s = which == 0u ? sg : su;
+        auto &dst = which == 0u ? y_gate : y_up;
+        auto command = native != nullptr ?
+                           native->build_dispatch(false, x.view(), w.view(), s.view(), x.view(),
+                                                  dst.view(), m, n, k, &error) :
+                           vk->build_dispatch(false, x.view(), w.view(), s.view(), x.view(),
+                                              dst.view(), m, n, k, &error);
+        if (command == nullptr) {
+            std::fprintf(stderr, "FFN-PREFILL %s GEMM dispatch failed: %s\n",
+                         which == 0u ? "gate" : "up", error.c_str());
+            ok = false;
+            return list;
+        }
+        list << std::move(command);
+    }
+    // The separate SwiGLU pass over the two [M, N] intermediates: the third launch the
+    // fusion removes (make_qwen_swiglu_split_kernel, the engine's own kernel).
+    list << swiglu(y_gate.view(), y_up.view(), y_act.view(), m * n).dispatch(swiglu_blocks);
+    return list;
+}
+
+int run_ffn_prefill(Device &device, Stream &stream, const Options &options) {
+    // The model's FFN pair geometry (hidden = 2560, ffn = 9216). M is the prefill row
+    // count, which is what the plan's "-20 % at M = 1024" acceptance names.
+    const uint32_t n = 9216u;
+    const uint32_t k = 2560u;
+    const uint32_t iters = options.ffn_prefill_iters != 0u ? options.ffn_prefill_iters
+                                                          : options.iters;
+    std::printf("FFN-PREFILL note: unfused = gate GEMM + up GEMM + DSL swiglu kernel (3 "
+                "launches, one command list); fused = ONE gate+up GEMM with the SwiGLU "
+                "epilogue. Same packed weights, same activation, same GEMM kernel. "
+                "N=%u K=%u iters=%u backend=%s\n",
+                n, k, iters, luisa::string{device.backend_name()}.c_str());
+    std::printf("FFN-PREFILL columns: backend,format,M,N,K,unfused_min_ms,unfused_median_ms,"
+                "fused_min_ms,fused_median_ms,reduction_pct,unfused_TFLOPs,fused_TFLOPs,"
+                "validated\n");
+    auto swiglu = device.compile(make_qwen_swiglu_split_kernel());
+    bool all_validated = true;
+    bool any_fused = false;
+    double best_reduction = 0.0;
+    // Deterministic, finite, nonzero packed weights (same generator as the other arms).
+    for (auto format : enabled_formats(options)) {
+        if (!qwen_native_gemm_swiglu_supported(format, QwenNativeQ8Mode::automatic) &&
+            !qwen_vk_coopmat_gemm_swiglu_supported(format)) {
+            std::printf("FFN-PREFILL skip: %s has no fused gate+up SwiGLU realization\n",
+                        format_label(format));
+            std::fflush(stdout);
+            continue;
+        }
+        const uint32_t pack = format_pack(format);
+        const uint32_t group = format_group(format);
+        const auto elements = uint64_t(n) * k;
+        const size_t words = static_cast<size_t>(elements / pack);
+        const size_t scales = format_scaled(format) ? size_t(n) * (k / group) : 1u;
+        // ONE pair of weight matrices (gate, up) shared by both arms and every M.
+        auto w_host = luisa::vector<uint32_t>(words);
+        for (size_t i = 0; i < words; ++i) { w_host[i] = packed_word(format, i); }
+        auto wg = device.create_buffer<uint32_t>(words);
+        auto wu = device.create_buffer<uint32_t>(words);
+        auto s_host = luisa::vector<float>(scales, format_scaled(format) ? 0.03125f : 0.0f);
+        auto sg = device.create_buffer<float>(scales);
+        auto su = device.create_buffer<float>(scales);
+        stream << wg.copy_from(luisa::span<const uint32_t>{w_host})
+               << wu.copy_from(luisa::span<const uint32_t>{w_host})
+               << sg.copy_from(luisa::span<const float>{s_host})
+               << su.copy_from(luisa::span<const float>{s_host}) << synchronize();
+        w_host.clear();
+        w_host.shrink_to_fit();
+        s_host.clear();
+        s_host.shrink_to_fit();
+        // One object per arm-set, exactly like the engine holds them.
+        QwenNativeGemm native;
+        QwenVkCoopmatGemm vk_cm;
+        QwenNativeGemmConfig native_cfg{};
+        native_cfg.q8_mode = options.q8_prefill_mode;
+        QwenVkCoopmatConfig vk_cfg{};
+        vk_cfg.fp8_group = group;
+        auto native_status = native.create(device, format, native_cfg);
+        auto vk_status = vk_cm.create(device, format, vk_cfg);
+        std::printf("FFN-PREFILL arm: %s | native=%s | vk_coopmat=%s\n", format_label(format),
+                    native_status.ok() ? (native.has_swiglu() ? "fused" : "single-only") :
+                                         "unavailable",
+                    vk_status.ok() ? (vk_cm.has_swiglu() ? "fused" : "single-only") :
+                                     "unavailable");
+        std::fflush(stdout);
+        auto *native_ptr = native_status.ok() ? &native : nullptr;
+        auto *vk_ptr = vk_status.ok() ? &vk_cm : nullptr;
+        if (native_ptr == nullptr && vk_ptr == nullptr) {
+            std::printf("FFN-PREFILL skip: %s has no prefill GEMM on this backend\n",
+                        format_label(format));
+            std::fflush(stdout);
+            continue;
+        }
+        for (uint32_t m : options.ffn_prefill_m) {
+            auto x_host = luisa::vector<float>(size_t(m) * k);
+            for (size_t i = 0; i < x_host.size(); ++i) {
+                x_host[i] = 0.01f * std::sin(0.013f * static_cast<float>(i));
+            }
+            auto x = device.create_buffer<float>(x_host.size());
+            stream << x.copy_from(luisa::span<const float>{x_host}) << synchronize();
+            x_host.clear();
+            x_host.shrink_to_fit();
+            auto y_fused = device.create_buffer<float>(size_t(m) * n);
+            auto y_gate = device.create_buffer<float>(size_t(m) * n);
+            auto y_up = device.create_buffer<float>(size_t(m) * n);
+            auto y_act = device.create_buffer<float>(size_t(m) * n);
+            auto swiglu_plan = plan_qwen_swiglu_dispatch(uint64_t(m) * n);
+            if (!swiglu_plan.ok()) {
+                std::printf("FFN-PREFILL skip: swiglu plan refused M=%u (%s)\n", m,
+                            swiglu_plan.status.message.c_str());
+                continue;
+            }
+            const auto swiglu_blocks = qwen_dispatch_threads(*swiglu_plan.value);
+            FfnPrefillRow row;
+            bool ok = true;
+            const auto measure = [&](bool fused) -> std::pair<double, double> {
+                const auto record = [&]() {
+                    return fused ? record_fused_ffn(native_ptr, vk_ptr, x, wg, sg, wu, su,
+                                                    y_fused, m, n, k, ok) :
+                                   record_unfused_ffn(native_ptr, vk_ptr, x, wg, sg, wu, su,
+                                                      y_gate, y_up, y_act, swiglu, m, n, k,
+                                                      swiglu_blocks, ok);
+                };
+                stream << record().commit() << synchronize();
+                luisa::vector<double> samples;
+                samples.reserve(iters);
+                for (uint32_t it = 0; it < iters; ++it) {
+                    auto list = record();
+                    Clock clock;
+                    clock.tic();
+                    stream << list.commit() << synchronize();
+                    samples.emplace_back(clock.toc());
+                }
+                return {*std::min_element(samples.begin(), samples.end()), median(samples)};
+            };
+            const auto unfused = measure(false);
+            row.unfused_min = unfused.first;
+            row.unfused_median = unfused.second;
+            const bool fused_ready = (native_ptr != nullptr && native_ptr->has_swiglu()) ||
+                                     (vk_ptr != nullptr && vk_ptr->has_swiglu());
+            if (fused_ready && ok) {
+                const auto fused = measure(true);
+                row.fused_min = fused.first;
+                row.fused_median = fused.second;
+                row.have_fused = true;
+                any_fused = true;
+                // Validate: the fused result must reproduce the 3-launch chain.
+                auto host_fused = luisa::vector<float>(size_t(m) * n);
+                auto host_act = luisa::vector<float>(size_t(m) * n);
+                stream << y_fused.view().copy_to(luisa::span<float>{host_fused})
+                       << y_act.view().copy_to(luisa::span<float>{host_act}) << synchronize();
+                double max_diff = 0.0;
+                double max_ref = 0.0;
+                size_t non_finite = 0u;
+                for (size_t i = 0; i < host_fused.size(); ++i) {
+                    if (!std::isfinite(host_fused[i])) { non_finite++; }
+                    const double d = std::fabs(double(host_fused[i]) - double(host_act[i]));
+                    max_diff = std::max(max_diff, d);
+                    max_ref = std::max(max_ref, std::fabs(double(host_act[i])));
+                }
+                row.rel_max = max_ref > 0.0 ? max_diff / max_ref : max_diff;
+                const bool validated = non_finite == 0u && row.rel_max <= 1e-4;
+                all_validated = all_validated && validated;
+                std::printf("FFN-PREFILL check: %s M=%u | finite=%s (%zu non-finite) | fused vs "
+                            "2-GEMM+SwiGLU rel_max=%.3e (tol 1e-4) %s\n",
+                            format_label(format), m, non_finite == 0u ? "yes" : "NO",
+                            non_finite, row.rel_max, validated ? "ok" : "FAILED");
+                std::fflush(stdout);
+            } else {
+                all_validated = false;
+            }
+            const double gflop = 2.0 * double(m) * n * k * 1.0e-9;
+            const double reduction =
+                row.have_fused && row.unfused_median > 0.0 ?
+                    (row.unfused_median - row.fused_median) / row.unfused_median * 100.0 :
+                    0.0;
+            if (row.have_fused) {
+                best_reduction = std::max(best_reduction, reduction);
+            }
+            std::printf("FFN-PREFILL row: %s,%s,%u,%u,%u,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.2f,%s\n",
+                        luisa::string{device.backend_name()}.c_str(), format_label(format), m,
+                        n, k, row.unfused_min, row.unfused_median, row.fused_min,
+                        row.fused_median, reduction,
+                        row.unfused_median > 0.0 ? 2.0 * gflop / row.unfused_median : -1.0,
+                        row.have_fused && row.fused_median > 0.0 ?
+                            2.0 * gflop / row.fused_median :
+                            -1.0,
+                        row.have_fused && row.rel_max <= 1e-4 ? "ok" :
+                        row.have_fused ? "FAILED" :
+                                         "unfused-only");
+            std::fflush(stdout);
+            stream << synchronize();
+        }
+        native.reset();
+        vk_cm.reset();
+    }
+    if (!any_fused) {
+        std::printf("FFN-PREFILL summary: no arm compiled a fused gate+up SwiGLU kernel on this "
+                    "backend/format set; the 2-GEMM + SwiGLU chain above is the engine's path\n");
+        std::fflush(stdout);
+        return 0;
+    }
+    std::printf("FFN-PREFILL summary: validated=%s best_reduction=%.1f%% (positive = the fused "
+                "launch is faster end to end)\n",
+                all_validated ? "ok" : "FAILED", best_reduction);
+    std::fflush(stdout);
+    return all_validated ? 0 : 3;
+}
 int run_prefill_attention(Device &device, Stream &stream, const Options &options) {
     // fp8 KV takes per-(head,64-block) scale buffers; the FP32 arm this benchmark
     // measures binds this 1-element dummy and never reads it (the scale load
@@ -1734,11 +2470,59 @@ int run_prefill_attention(Device &device, Stream &stream, const Options &options
                         s.detail.empty() ? "" : ": ", s.detail.c_str());
         } else {
             have_native = true;
-            std::printf("PREFILL_ATTN native: tile %ux%u (%u warps, %u threads, %u B static "
-                        "shared), causal GQA 16 q / 4 kv heads, head_dim 256, cold JIT %.1f ms\n",
-                        native_cfg.q_tile, native_cfg.kv_tile, native_cfg.warps(), native_cfg.block(),
-                        qwen_native_attn_shared_bytes(native_cfg), native_attn.jit_ms());
+            // Shape-specialized dispatch table (plan P2-4): report the number of compiled
+            // specializations and the buckets they serve, so a row below can be read
+            // against the tile that really ran for its S.
+            std::printf("PREFILL_ATTN native: tile %ux%u, %u K/V slot(s) (%u warps, %u threads, "
+                        "%u B dynamic shared) default, bucket mode %s with %u specialization(s) "
+                        "for %u kv_len bucket(s), causal GQA 16 q / 4 kv heads, head_dim 256, "
+                        "cold JIT %.1f ms\n",
+                        native_attn.config().q_tile, native_attn.config().kv_tile,
+                        native_attn.config().stages, native_attn.config().warps(),
+                        native_attn.config().block(), native_attn.dynamic_shared_bytes(),
+                        native_attn.bucket_mode() ? "on" : "off",
+                        native_attn.geometry_count(), qwen_native_attn_bucket_count,
+                        native_attn.jit_ms());
+            if (native_attn.bucket_mode()) {
+                for (auto b = 0u; b < qwen_native_attn_bucket_count; b++) {
+                    const auto &bcfg = native_attn.bucket_config(b);
+                    std::printf("PREFILL_ATTN native bucket %u ('%s', kv_len <= %u): tile %ux%u, "
+                                "%u K/V slot(s), %u warps, %u B dynamic shared\n",
+                                b, qwen_native_attn_bucket_name(b),
+                                qwen_native_attn_tuning_table()[b].max_kv_len, bcfg.q_tile,
+                                bcfg.kv_tile, bcfg.stages, bcfg.warps(),
+                                native_attn.bucket_dynamic_shared_bytes(b));
+                }
+            }
         }
+    }
+    // VULKAN cooperative-matrix FlashAttention (plan P1-1): one specialization per
+    // measured S bucket of qwen_vk_attn_tuning_table(). Created unconditionally - it
+    // fails closed on a non-Vulkan backend, on a device without a 16x16x16 BF16
+    // cooperative-matrix configuration and on a shared-memory budget the tile exceeds,
+    // and then every row of the arm prints the verbatim reason instead of substituting
+    // another implementation.
+    QwenVkCoopmatAttn vk_attn;
+    bool have_vk_attn = false;
+    {
+        if (auto s = vk_attn.create(device); !s.ok()) {
+            std::printf("PREFILL_ATTN vk_coopmat: unavailable (%s%s%s)\n", s.message.c_str(),
+                        s.detail.empty() ? "" : ": ", s.detail.c_str());
+        } else {
+            have_vk_attn = true;
+            std::printf("PREFILL_ATTN vk_coopmat: %u specialization(s) for %u kv_len buckets, "
+                        "cold JIT %.1f ms\n", vk_attn.geometry_count(),
+                        qwen_vk_attn_bucket_count, vk_attn.jit_ms());
+            for (auto b = 0u; b < qwen_vk_attn_bucket_count; b++) {
+                const auto &cfg = vk_attn.config(b);
+                std::printf("PREFILL_ATTN vk_coopmat bucket %u ('%s', kv_len <= %u): tile %ux%u, "
+                            "%u head(s)/workgroup, %u B shared\n",
+                            b, qwen_vk_attn_bucket_name(b),
+                            qwen_vk_attn_tuning_table()[b].max_kv_len, cfg.q_tile, cfg.kv_tile,
+                            cfg.heads_per_block, vk_attn.shared_bytes(b));
+            }
+        }
+        std::fflush(stdout);
     }
     if (!shader_legacy.compile_ok() || !shader_tiled.compile_ok()) {
         std::fprintf(stderr, "prefill attention: shader compile failed\n");
@@ -1881,6 +2665,85 @@ int run_prefill_attention(Device &device, Stream &stream, const Options &options
                             native_rel_vs_tiled, native_validated ? "ok" : "FAILED");
             }
         }
+        // Vulkan cooperative-matrix attention (plan P1-1): every bucket of the tuning
+        // table runs on the SAME buffers and is validated against the FP32 reference and
+        // the DSL tiled kernel, so the table's choice is a measured one. One buffer per
+        // bucket keeps the comparisons independent.
+        bool vk_validated[qwen_vk_attn_bucket_count] = {false, false, false};
+        double vk_ms[qwen_vk_attn_bucket_count] = {0.0, 0.0, 0.0};
+        const auto pinned_bucket = qwen_vk_attn_bucket_override();
+        for (auto bucket = 0u; have_vk_attn && bucket < qwen_vk_attn_bucket_count; bucket++) {
+            // LUISA_QWEN_VK_ATTN_BUCKET pins ONE bucket, so an A/B run measures that
+            // specialization alone instead of three sequential arms (the GPU clock drifts
+            // across a multi-arm sweep and that drift is larger than the bucket delta).
+            if (pinned_bucket < qwen_vk_attn_bucket_count && bucket != pinned_bucket) { continue; }
+            auto bo_vk = device.create_buffer<float>(qn);
+            luisa::string vk_error;
+            auto command = vk_attn.build_dispatch(bucket, bq.view(), bg.view(), bk.view(),
+                                                 bv.view(), bo_vk.view(), tokens, scale, pos0,
+                                                 kv_len, capacity, &vk_error);
+            if (command == nullptr) {
+                std::printf("PREFILL_ATTN vk_coopmat[%s]: dispatch build failed for S=%u (%s)\n",
+                            qwen_vk_attn_bucket_name(bucket), tokens, vk_error.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            stream << std::move(command) << synchronize();
+            auto out_vk = luisa::vector<float>(qn);
+            stream << bo_vk.view(0u, qn).copy_to(luisa::span{out_vk}) << synchronize();
+            bool finite = true;
+            for (auto v : out_vk) {
+                if (!std::isfinite(v)) {
+                    finite = false;
+                    break;
+                }
+            }
+            const auto measure = [&](const luisa::vector<float> &want, double &abs_out,
+                                     double &rel_out) {
+                double max_abs = 0.0, max_ref = 0.0;
+                for (size_t i = 0; i < qn; ++i) {
+                    const auto d = std::fabs(out_vk[i] - want[i]);
+                    max_abs = std::max(max_abs, static_cast<double>(d));
+                    max_ref = std::max(max_ref, std::fabs(static_cast<double>(want[i])));
+                }
+                abs_out = max_abs;
+                rel_out = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+            };
+            double abs_ref = 0.0, rel_ref = 0.0, abs_tiled = 0.0, rel_tiled = 0.0;
+            measure(out_legacy, abs_ref, rel_ref);
+            measure(out_tiled, abs_tiled, rel_tiled);
+            // The documented BF16 envelope of every tensor-core attention realization in
+            // this project (see docs/examples/example_qwen.md): same gate as the CUDA arm.
+            vk_validated[bucket] = finite && std::isfinite(rel_ref) && rel_ref <= 1.0e-2 &&
+                                   rel_tiled <= 1.0e-2;
+            all_validated = all_validated && vk_validated[bucket];
+            std::printf("PREFILL_ATTN validate vk_coopmat[%s]: S=%u finite=%s vs_ref max_abs=%.3e "
+                        "rel=%.3e | vs_tiled max_abs=%.3e rel=%.3e -> %s\n",
+                        qwen_vk_attn_bucket_name(bucket), tokens, finite ? "yes" : "NO", abs_ref,
+                        rel_ref, abs_tiled, rel_tiled, vk_validated[bucket] ? "ok" : "FAILED");
+            std::fflush(stdout);
+            if (!vk_validated[bucket]) { continue; }
+            const auto record_vk = [&] {
+                return vk_attn.build_dispatch(bucket, bq.view(), bg.view(), bk.view(), bv.view(),
+                                              bo_vk.view(), tokens, scale, pos0, kv_len,
+                                              capacity);
+            };
+            stream << record_vk() << synchronize();
+            luisa::vector<double> samples;
+            samples.reserve(arm.iters);
+            for (uint32_t it = 0; it < arm.iters; ++it) {
+                Clock clock;
+                clock.tic();
+                stream << record_vk() << synchronize();
+                samples.emplace_back(clock.toc());
+            }
+            const auto min_ms = *std::min_element(samples.begin(), samples.end());
+            const auto med_ms = median(samples);
+            vk_ms[bucket] = med_ms;
+            print_prefill_attn("vk_coopmat", qwen_vk_attn_bucket_name(bucket), arm, tokens, pos0,
+                               capacity, min_ms, med_ms,
+                               prefill_attn_flops(tokens, qh, hd));
+        }
         // Iteration budget per realization: the untiled reference kernel is the
         // O(S^2) local-memory one (seconds at S = 4096), so its arm is sampled less.
         const uint32_t legacy_iters = tokens >= 2048u ? std::max(3u, arm.iters / 6u) : arm.iters;
@@ -1938,6 +2801,20 @@ int run_prefill_attention(Device &device, Stream &stream, const Options &options
                 "(acceptance gate: >= 10x)\n",
                 speedup_1024, speedup_1024_native, legacy_ms_1024, tiled_ms_1024, native_ms_1024,
                 all_validated ? "ok" : "FAILED");
+    if (have_vk_attn) {
+        const auto bucket_1024 = qwen_vk_attn_bucket_for(1024u);
+        const auto bucket_4096 = qwen_vk_attn_bucket_for(4096u);
+        std::printf("PREFILL_ATTN vk_coopmat table: kv_len 1024 -> bucket '%s' (%ux%u, %u "
+                    "head(s)/workgroup), kv_len 4096 -> bucket '%s' (%ux%u, %u head(s)/workgroup); "
+                    "LUISA_QWEN_VK_ATTN_BUCKET pins one bucket for an A/B\n",
+                    qwen_vk_attn_bucket_name(bucket_1024), vk_attn.config(bucket_1024).q_tile,
+                    vk_attn.config(bucket_1024).kv_tile,
+                    vk_attn.config(bucket_1024).heads_per_block,
+                    qwen_vk_attn_bucket_name(bucket_4096), vk_attn.config(bucket_4096).q_tile,
+                    vk_attn.config(bucket_4096).kv_tile,
+                    vk_attn.config(bucket_4096).heads_per_block);
+        std::fflush(stdout);
+    }
     std::printf("PREFILL_ATTN note: GFLOP/s is causal 2*S*(S+1)*head_dim*q_heads over the measured "
                 "wall time; compare the 'legacy'/'tiled' rows with the tier's FP32 peak "
                 "(opt_plan/08 section 2.3) and the 'native' row with the tier's BF16 TENSOR-CORE "
@@ -2332,14 +3209,24 @@ int run_rmsnorm(Device &device, Stream &stream, const Options &options) {
 }
 
 // ---------------------------------------------------------------------------
-// --gdn-chunk: isolated WY/UT chunk-64 arm (opt_plan/09 V4).
+// --gdn-chunk: isolated GDN PREFILL RECURRENCE arm (opt_plan/09 V4 + plan.md P1-2).
 //
-// Runs the generic runtime-extent kernel and the compile-time head_dim = 128
-// specialization on the same model-geometry buffers, checks that their outputs
-// and end states are identical (the specialization only makes extents constant,
-// so it must not perturb a bit), and reports min/median wall time per call at
-// every chunk boundary the plan requires. 32 V heads = 32 blocks: the arm states
-// the grid explicitly so a speedup cannot be confused with a different schedule.
+// Runs every GDN prefill realization the engine can select on the SAME
+// model-geometry buffers and reports min/median wall time per call at every chunk
+// boundary:
+//  * `generic` / `model` - the FP32 WY/UT chunk-64 kernels (runtime extent and the
+//    compile-time head_dim = 128 specialization; they must agree bit for bit, which
+//    is the pre-existing check of this arm),
+//  * `dsl_recurrent` - `make_qwen35_gdn_recurrent_kernel`, the per-token delta-rule
+//    recurrence that is the mathematical oracle of every other arm here (and the
+//    engine's prefill schedule for prompts below --gdn-auto-threshold),
+//  * `native_mma` - plan.md P1-2: the CUDA tensor-core GDN recurrence
+//    (`QwenNativeGdn`, hi/lo BF16 `mma.sync` WY/UT, NativeShaderExt/CUDA_NVRTC),
+//    reported only where it compiles (cuda).
+// Every arm is validated against `dsl_recurrent` on `out` AND on the in-place
+// `state` (relative max / relative RMS, printed), and the native speedup over
+// `dsl_recurrent` is printed for every length >= 1024 tokens, which is the
+// acceptance quantity of P1-2 (>= 2x).
 // ---------------------------------------------------------------------------
 int run_gdn_chunk(Device &device, Stream &stream, const Options &options) {
     constexpr uint32_t qkh = 16u, vh = 32u, hd = qwen35_gdn_model_head_dim;
@@ -2385,10 +3272,14 @@ int run_gdn_chunk(Device &device, Stream &stream, const Options &options) {
     auto bg = device.create_buffer<float>(gate_count);
     auto bs_generic = device.create_buffer<float>(state_count);
     auto bs_model = device.create_buffer<float>(state_count);
+    auto bs_rec = device.create_buffer<float>(state_count);
+    auto bs_native = device.create_buffer<float>(state_count);
     auto bw = device.create_buffer<float>(out_count);
     auto bvn = device.create_buffer<float>(out_count);
     auto bo_generic = device.create_buffer<float>(out_count);
     auto bo_model = device.create_buffer<float>(out_count);
+    auto bo_rec = device.create_buffer<float>(out_count);
+    auto bo_native = device.create_buffer<float>(out_count);
     stream << bq.copy_from(luisa::span<const float>{q})
            << bk.copy_from(luisa::span<const float>{k})
            << bc.copy_from(luisa::span<const float>{conv})
@@ -2396,69 +3287,194 @@ int run_gdn_chunk(Device &device, Stream &stream, const Options &options) {
            << bg.copy_from(luisa::span<const float>{g}) << synchronize();
     auto sh_generic = device.compile(make_qwen_gdn_chunk_kernel());
     auto sh_model = device.compile(make_qwen35_gdn_chunk_kernel(hd));
+    auto sh_rec = device.compile(make_qwen35_gdn_recurrent_kernel(hd));
     auto plan = plan_qwen_gdn_chunk_dispatch(vh);
-    if (!plan.ok()) {
-        std::fprintf(stderr, "gdn chunk: plan failed (%s)\n", plan.status.message);
+    auto plan_rec = plan_qwen_gdn_recurrent_dispatch(vh);
+    if (!plan.ok() || !plan_rec.ok()) {
+        std::fprintf(stderr, "gdn chunk: plan failed\n");
         return 2;
     }
+    // plan.md P1-2: the CUDA tensor-core recurrence, if this backend can compile it.
+    QwenNativeGdn native_gdn;
+    bool native_ok = false;
+    if (luisa::string_view{device.backend_name()} == "cuda") {
+        // LUISA_QWEN_GDN_CHUNK / _VSLICE pick the tiling of the arm being measured; an
+        // unset environment compiles the measured default (chunk 16 / vslice 32).
+        QwenNativeGdnConfig native_cfg = qwen_native_gdn_config_with_env_overrides(QwenNativeGdnConfig{});
+        if (auto st = native_gdn.create(device, native_cfg); st.ok() && native_gdn.valid()) {
+            native_ok = true;
+            std::printf("GDN_CHUNK native: chunk=%u vslice=%u blocks=%u threads=%u dynamic_smem=%uB "
+                        "cold_jit=%.1fms min_rows=%u\n",
+                        native_cfg.chunk, native_cfg.vslice,
+                        native_cfg.v_heads * native_cfg.slices(), native_cfg.block(),
+                        native_gdn.shared_bytes(), native_gdn.jit_ms(),
+                        qwen_native_gdn_min_rows);
+        } else {
+            std::printf("GDN_CHUNK native: unavailable (%s%s%s)\n", st.message.c_str(),
+                        st.detail.empty() ? "" : ": ", st.detail.c_str());
+        }
+    } else {
+        std::printf("GDN_CHUNK native: unavailable (backend '%s' has no NativeShaderExt "
+                    "CUDA_NVRTC route)\n", luisa::string{device.backend_name()}.c_str());
+    }
     std::printf("GDN_CHUNK columns: tokens,impl,blocks,threads,min_ms,median_ms\n");
-    bool all_equal = true;
+    bool all_equal = true;// generic vs model, the pre-existing bit contract
+    bool all_valid = true;// every arm vs dsl_recurrent
+    luisa::vector<std::pair<uint32_t, double>> native_speedups;
+    const auto rel = [](luisa::span<const float> got, luisa::span<const float> want,
+                        double &rel_max, double &rel_rms) {
+        double max_ref = 0.0, max_diff = 0.0, sum_ref = 0.0, sum_diff = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = double(got[i]) - double(want[i]);
+            max_diff = std::max(max_diff, std::fabs(d));
+            max_ref = std::max(max_ref, std::fabs(double(want[i])));
+            sum_diff += d * d;
+            sum_ref += double(want[i]) * double(want[i]);
+        }
+        rel_max = max_ref > 0.0 ? max_diff / max_ref : max_diff;
+        rel_rms = std::sqrt(sum_diff / (sum_ref + 1e-30));
+    };
     for (uint32_t tokens : options.gdn_chunk_lengths) {
         const size_t out_n = size_t(tokens) * vh * hd;
         stream << bs_generic.copy_from(luisa::span<const float>{state0})
-               << bs_model.copy_from(luisa::span<const float>{state0}) << synchronize();
-        const auto launch = [&](bool model) {
-            return (model ? sh_model : sh_generic)(bq.view(), bk.view(), bc.view(), bb.view(), bg.view(),
-                                                  model ? bs_model.view() : bs_generic.view(),
-                                                  bw.view(), bvn.view(),
-                                                  model ? bo_model.view() : bo_generic.view(),
-                                                  tokens, vh, hd, qkh, 2u * qkn)
+               << bs_model.copy_from(luisa::span<const float>{state0})
+               << bs_rec.copy_from(luisa::span<const float>{state0})
+               << bs_native.copy_from(luisa::span<const float>{state0}) << synchronize();
+        const auto launch_chunk = [&](bool model) {
+            return (model ? sh_model : sh_generic)(bq.view(), bk.view(), bc.view(), bb.view(),
+                                                   bg.view(),
+                                                   model ? bs_model.view() : bs_generic.view(),
+                                                   bw.view(), bvn.view(),
+                                                   model ? bo_model.view() : bo_generic.view(),
+                                                   tokens, vh, hd, qkh, 2u * qkn)
                 .dispatch(qwen_dispatch_threads(*plan.value));
         };
-        stream << launch(false) << launch(true) << synchronize();
-        luisa::vector<float> og(out_n), om(out_n), sg(state_count), sm(state_count);
-        stream << bo_generic.view(0u, out_n).copy_to(luisa::span{og})
-               << bo_model.view(0u, out_n).copy_to(luisa::span{om})
-               << bs_generic.view(0u, state_count).copy_to(luisa::span{sg})
-               << bs_model.view(0u, state_count).copy_to(luisa::span{sm}) << synchronize();
-        double max_out = 0.0, max_state = 0.0;
-        for (size_t i = 0; i < out_n; ++i) {
-            max_out = std::max(max_out, std::fabs(static_cast<double>(og[i]) - om[i]));
+        const auto launch_rec = [&] {
+            return sh_rec(bq.view(), bk.view(), bc.view(), bb.view(), bg.view(),
+                          bs_rec.view(), bo_rec.view(), tokens, vh, hd, qkh, 2u * qkn)
+                .dispatch(qwen_dispatch_threads(*plan_rec.value));
+        };
+        // Native arm: a native command, built per dispatch exactly like the engine
+        // does (that build IS part of its cost).
+        const auto launch_native = [&]() -> bool {
+            if (!native_ok) { return false; }
+            luisa::string error;
+            auto command = native_gdn.build_dispatch(
+                bq.view(), bk.view(), bc.view(), bb.view(), bg.view(), bs_native.view(),
+                bo_native.view(), tokens, vh, hd, qkh, 2u * qkn, &error);
+            if (command == nullptr) {
+                std::fprintf(stderr, "GDN_CHUNK native: dispatch failed (%s)\n", error.c_str());
+                return false;
+            }
+            stream << std::move(command) << synchronize();
+            return true;
+        };
+        stream << launch_chunk(false) << launch_chunk(true) << launch_rec() << synchronize();
+        const bool native_ran = launch_native();
+        // The two WY/UT arms keep their original BIT contract with each other.
+        {
+            luisa::vector<float> og(out_n), om(out_n), sg(state_count), sm(state_count);
+            stream << bo_generic.view(0u, out_n).copy_to(luisa::span{og})
+                   << bo_model.view(0u, out_n).copy_to(luisa::span{om})
+                   << bs_generic.view(0u, state_count).copy_to(luisa::span{sg})
+                   << bs_model.view(0u, state_count).copy_to(luisa::span{sm}) << synchronize();
+            double max_out = 0.0, max_state = 0.0;
+            for (size_t i = 0; i < out_n; ++i) {
+                max_out = std::max(max_out, std::fabs(static_cast<double>(og[i]) - om[i]));
+            }
+            for (size_t i = 0; i < state_count; ++i) {
+                max_state = std::max(max_state, std::fabs(static_cast<double>(sg[i]) - sm[i]));
+            }
+            // CUDA reproduces the generic kernel bit for bit. DX/VK may contract the
+            // same FP32 expression differently once the key-axis loop is unrolled, so
+            // the contract checked here is the FP32 last-bit envelope (1e-6 absolute),
+            // not bit equality; the CPU oracle checks live in test_qwen_ops_dsl.
+            const bool equal = max_out <= 1.0e-6 && max_state <= 1.0e-6;
+            all_equal = all_equal && equal;
+            std::printf("GDN_CHUNK validate: tokens=%u max_out_abs=%.3e max_state_abs=%.3e "
+                        "within_fp32_envelope=%s\n", tokens, max_out, max_state, equal ? "yes" : "no");
         }
-        for (size_t i = 0; i < state_count; ++i) {
-            max_state = std::max(max_state, std::fabs(static_cast<double>(sg[i]) - sm[i]));
-        }
-        // CUDA reproduces the generic kernel bit for bit. DX/VK may contract the
-        // same FP32 expression differently once the key-axis loop is unrolled, so
-        // the contract checked here is the FP32 last-bit envelope (1e-6 absolute),
-        // not bit equality; the CPU oracle checks live in test_qwen_ops_dsl.
-        const bool equal = max_out <= 1.0e-6 && max_state <= 1.0e-6;
-        all_equal = all_equal && equal;
-        std::printf("GDN_CHUNK validate: tokens=%u max_out_abs=%.3e max_state_abs=%.3e within_fp32_envelope=%s\n",
-                    tokens, max_out, max_state, equal ? "yes" : "no");
-        for (auto model : {false, true}) {
-            stream << launch(model) << synchronize();// warmup
+        // ---- every arm against dsl_recurrent (relative max / relative RMS) ----
+        luisa::vector<float> out_ref(out_n), state_ref(state_count);
+        stream << bo_rec.view(0u, out_n).copy_to(luisa::span{out_ref})
+               << bs_rec.view(0u, state_count).copy_to(luisa::span{state_ref}) << synchronize();
+        const auto compare = [&](const char *name, const Buffer<float> &bout,
+                                 const Buffer<float> &bst, double tol) {
+            luisa::vector<float> ho(out_n), hs(state_count);
+            stream << bout.view(0u, out_n).copy_to(luisa::span{ho})
+                   << bst.view(0u, state_count).copy_to(luisa::span{hs}) << synchronize();
+            double om = 0, orms = 0, sm = 0, srms = 0;
+            rel(luisa::span<const float>{ho}, luisa::span<const float>{out_ref}, om, orms);
+            rel(luisa::span<const float>{hs}, luisa::span<const float>{state_ref}, sm, srms);
+            const bool ok = om <= tol && orms <= tol && sm <= tol && srms <= tol;
+            all_valid = all_valid && ok;
+            std::printf("GDN_CHUNK validate: tokens=%u impl=%s out_relmax=%.3e out_relrms=%.3e "
+                        "state_relmax=%.3e state_relrms=%.3e vs=dsl_recurrent within=%.0e=%s\n",
+                        tokens, name, om, orms, sm, srms, tol, ok ? "yes" : "no");
+        };
+        // 2e-3 is ~200x the measured native hi/lo deviation (1e-5) and still tight
+        // enough that a wrong chunk boundary or a permuted state column fails.
+        compare("generic", bo_generic, bs_generic, 2.0e-3);
+        compare("model", bo_model, bs_model, 2.0e-3);
+        if (native_ran) { compare("native_mma", bo_native, bs_native, 2.0e-3); }
+        const char *impls[] = {"generic", "model", "dsl_recurrent"};
+        double rec_median_ms = 0.0;
+        for (int impl = 0; impl < 3; ++impl) {
+            stream << (impl == 2 ? launch_rec() : launch_chunk(impl == 1)) << synchronize();// warmup
             luisa::vector<double> samples;
             samples.reserve(iters);
             for (uint32_t it = 0; it < iters; ++it) {
                 Clock clock;
                 clock.tic();
-                stream << launch(model) << synchronize();
+                stream << (impl == 2 ? launch_rec() : launch_chunk(impl == 1)) << synchronize();
                 samples.emplace_back(clock.toc());
             }
             const auto min_ms = *std::min_element(samples.begin(), samples.end());
             const auto med_ms = median(samples);
+            if (impl == 2) { rec_median_ms = med_ms; }
             std::printf("RESULT,GDN_CHUNK,%u,%s,%u,%u,%.9f,%.9f\n",
-                        tokens, model ? "model" : "generic", 1u, 128u, min_ms, med_ms);
+                        tokens, impls[impl], 1u, 128u, min_ms, med_ms);
             std::fflush(stdout);
         }
+        if (native_ok) {
+            if (!launch_native()) { continue; }
+            luisa::vector<double> samples;
+            samples.reserve(iters);
+            for (uint32_t it = 0; it < iters; ++it) {
+                Clock clock;
+                clock.tic();
+                if (!launch_native()) { break; }
+                samples.emplace_back(clock.toc());
+            }
+            if (samples.empty()) { continue; }
+            const auto min_ms = *std::min_element(samples.begin(), samples.end());
+            const auto med_ms = median(samples);
+            std::printf("RESULT,GDN_CHUNK,%u,native_mma,%u,%u,%.9f,%.9f\n",
+                        tokens, vh * (hd / native_gdn.config().vslice),
+                        native_gdn.config().block(), min_ms, med_ms);
+            std::fflush(stdout);
+            if (rec_median_ms > 0.0) {
+                const double speedup = rec_median_ms / med_ms;
+                std::printf("GDN_CHUNK speedup: tokens=%u native_mma_vs_dsl_recurrent=%.2fx "
+                            "(dsl_recurrent %.4f ms, native_mma %.4f ms)\n",
+                            tokens, speedup, rec_median_ms, med_ms);
+                if (tokens >= 1024u) { native_speedups.emplace_back(tokens, speedup); }
+            }
+        }
     }
-    std::printf("GDN_CHUNK summary: fp32_envelope=%s (the specialization must not change a value)\n",
-                all_equal ? "ok" : "FAILED");
+    std::printf("GDN_CHUNK summary: fp32_envelope=%s validated_vs_dsl_recurrent=%s\n",
+                all_equal ? "ok" : "FAILED", all_valid ? "ok" : "FAILED");
+    for (const auto &p : native_speedups) {
+        std::printf("GDN_CHUNK summary: P1-2 acceptance tokens=%u native_mma>=2x_dsl_recurrent=%s "
+                    "(%.2fx)\n", p.first, p.second >= 2.0 ? "PASS" : "FAIL", p.second);
+    }
+    if (!native_ok) {
+        std::printf("GDN_CHUNK summary: native_mma unavailable on this backend (the CUDA-only P1-2 "
+                    "acceptance row cannot be measured here)\n");
+    }
     std::fflush(stdout);
-    return all_equal ? 0 : 3;
+    return (all_equal && all_valid) ? 0 : 3;
 }
-
 // ---------------------------------------------------------------------------
 // --gdn-decode: isolated DECODE GDN conv+SiLU+QK-norm arm (opt_plan/09 N3.3).
 //
@@ -2942,7 +3958,12 @@ int main(int argc, char **argv) {
                  "  --impl both|generic|decode|packed|all : which decode realization to time\n"
                  "  --gdn-gates [--gdn-gates-iters N] : isolated T=1 alpha/beta gate GEMV arm\n"
                  "[--prefill-gemm-iters N] [--format both|bf16|fp8|q8|all]\n"
-                 " %s <backend> --cuda-tile-fp8 [--cuda-tile-m N] [--cuda-tile-n N]\n"
+                 " %s <backend> --ffn-prefill [--ffn-prefill-m 64,256,1024] [--ffn-prefill-iters N]\n"
+ "  --ffn-prefill : FUSED gate+up prefill GEMM with the SwiGLU epilogue (plan.md\n"
+ " P1-3) vs the 3-launch chain (gate GEMM + up GEMM + SwiGLU) at the model's\n"
+ " FFN geometry (N=9216, K=2560) for bf16/q8_0 on cuda and vk; prints the %%\n"
+ " time reduction and validates the fused output against the 3-launch one\n"
+ " %s <backend> --cuda-tile-fp8 [--cuda-tile-m N] [--cuda-tile-n N]\n"
                  "  --cuda-tile-fp8 : OPT-IN extra impl row of --prefill-gemm: the CUDA native\n"
                  "     Tile IR FP8 GEMM (needs backend cuda, fp8 weights, K%%64==0 and\n"
                  "     LUISA_CUDA_TILE_IR=1; unservable rows print an explicit skipped row)\n"
@@ -2966,11 +3987,15 @@ int main(int argc, char **argv) {
         // Isolated prefill attention arm: own mode, no shape, no model.
         return run_prefill_attention(device, stream, options);
     }
-    if (options.prefill_gemm) {
-        // Isolated prefill GEMM arm (opt_plan/02 section 3): own mode.
-        return run_prefill_gemm(device, stream, options);
-    }
-    if (options.gdn_gates) {
+if (options.prefill_gemm) {
+  // Isolated prefill GEMM arm (opt_plan/02 section 3): own mode.
+  return run_prefill_gemm(device, stream, options);
+ }
+ if (options.ffn_prefill) {
+  // Isolated FUSED gate+up SwiGLU FFN prefill arm (plan.md P1-3): own mode.
+  return run_ffn_prefill(device, stream, options);
+ }
+ if (options.gdn_gates) {
         // Isolated T=1 alpha/beta gate GEMV arm (opt_plan/09 N2).
         return run_gdn_gates(device, stream, options);
     }

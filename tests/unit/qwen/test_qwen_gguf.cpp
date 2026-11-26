@@ -13,6 +13,7 @@
 //   skipped when the file is absent).
 #include "ut/ut.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -581,6 +582,160 @@ void test_real_q8_0_blocks() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// P3-3: the read-only mmap reader must be byte-for-byte equivalent to the stdio
+// reader. One synthetic multi-dtype file (F32 + BF16 + Q8_0 + metadata arrays) is
+// opened both ways and EVERY accessor is compared; the mapping-only accessors are
+// checked for the exact payload bytes (mmap) / an empty span (stdio) and for
+// fail-closed out-of-range and overflowing queries.
+// ---------------------------------------------------------------------------
+void test_mmap_equivalence() {
+    TempDir tmp;
+    GgufBuilder b;
+    b.metas.emplace_back("general.architecture", meta_blob_string("qwen35"));
+    b.metas.emplace_back("qwen35.block_count", meta_blob_u32(8u));
+    // string array metadata (tokenizer-style) + u32 array metadata (rope sections)
+    luisa::vector<std::byte> tokens;
+    put_u32(tokens, 9u);// array
+    put_u32(tokens, 8u);// of string
+    put_u64(tokens, 3u);
+    put_str(tokens, "a");
+    put_str(tokens, "bb");
+    put_str(tokens, "ccc");
+    b.metas.emplace_back("tokenizer.ggml.tokens", tokens);
+    luisa::vector<std::byte> sections;
+    put_u32(sections, 9u);
+    put_u32(sections, 4u);// u32
+    put_u64(sections, 2u);
+    put_u32(sections, 11u);
+    put_u32(sections, 10u);
+    b.metas.emplace_back("qwen35.rope.dimension_sections", sections);
+    const float w[6] = {1.f, -2.5f, 3.75f, -4.f, 5.5f, -6.25f};
+    b.add_tensor("dense.weight", 0u, {2u, 3u}, f32_payload(w));
+    const float h[4] = {0.5f, -0.5f, 1.25f, -2.75f};
+    b.add_tensor("half.weight", 30u, {4u}, bf16_payload(h));
+    luisa::vector<std::byte> q8;
+    const uint16_t qscale = 0x3800u;// fp16 0.5
+    q8.emplace_back(static_cast<std::byte>(qscale & 0xffu));
+    q8.emplace_back(static_cast<std::byte>(qscale >> 8u));
+    for (int i = 0; i < 32; ++i) { q8.emplace_back(static_cast<std::byte>(-16 + i)); }
+    b.add_tensor("q8.weight", 8u, {32u}, q8);
+
+    const auto file = tmp.path / "mmap.gguf";
+    write_file(file, b.finish());
+
+    auto mapped = GgufReader::open(file, true);
+    auto streamed = GgufReader::open(file, false);
+    expect(mapped.ok());
+    expect(streamed.ok());
+    if (!mapped.ok() || !streamed.ok()) { return; }
+    auto &mm = **mapped.value;
+    auto &sf = **streamed.value;
+    // The flag really selects the reader: a mapping exists, a stdio reader has none.
+    expect(mm.is_mapped());
+    expect(!sf.is_mapped());
+    expect(mm.file_size() == sf.file_size());
+    expect(mm.version() == sf.version());
+    expect(mm.alignment() == sf.alignment());
+    expect(mm.data_start() == sf.data_start());
+    // Metadata tree: identical keys, types and payloads.
+    const auto me = mm.metadata_entries();
+    const auto se = sf.metadata_entries();
+    expect(me.size() == se.size());
+    for (size_t i = 0; i < me.size() && i < se.size(); ++i) {
+        expect(me[i].first == se[i].first);
+        expect(me[i].second.type == se[i].second.type);
+        expect(me[i].second.u64 == se[i].second.u64);
+        expect(me[i].second.str == se[i].second.str);
+        expect(me[i].second.array.size() == se[i].second.array.size());
+    }
+    auto mt = mm.meta_string_array("tokenizer.ggml.tokens");
+    auto st = sf.meta_string_array("tokenizer.ggml.tokens");
+    expect(mt.ok() && st.ok());
+    if (mt.ok() && st.ok()) {
+        expect(mt.value->size() == st.value->size());
+        for (size_t i = 0; i < mt.value->size() && i < st.value->size(); ++i) {
+            expect((*mt.value)[i] == (*st.value)[i]);
+        }
+    }
+    expect(mm.meta_array("qwen35.rope.dimension_sections").has_value());
+    expect(*mm.meta_u64("qwen35.block_count") == *sf.meta_u64("qwen35.block_count"));
+    // Tensor table: identical descriptors.
+    expect(mm.tensors().size() == sf.tensors().size());
+    for (size_t i = 0; i < mm.tensors().size() && i < sf.tensors().size(); ++i) {
+        const auto &a = mm.tensors()[i];
+        const auto &c = sf.tensors()[i];
+        expect(a.name == c.name);
+        expect(a.type == c.type);
+        expect(a.element_count == c.element_count);
+        expect(a.data_offset == c.data_offset);
+        expect(a.data_size == c.data_size);
+        expect(a.dims.size() == c.dims.size());
+    }
+    // Every payload read path returns the same bytes/values on both readers, and
+    // the mapping-only accessors answer exactly (mmap) / not at all (stdio).
+    for (const auto &t : mm.tensors()) {
+        const auto *other = sf.find(t.name);
+        expect(other != nullptr);
+        if (other == nullptr) { continue; }
+        luisa::vector<std::byte> a(t.data_size), c(t.data_size);
+        expect(mm.read_tensor_bytes(t, a).ok());
+        expect(sf.read_tensor_bytes(*other, c).ok());
+        expect(a.size() == c.size() && std::memcmp(a.data(), c.data(), a.size()) == 0);
+        // sub-range read (first 8 bytes, then the tail of the payload)
+        if (t.data_size >= 8u) {
+            std::byte a8[8], c8[8];
+            expect(mm.read_tensor_bytes_at(t, 0u, a8).ok());
+            expect(sf.read_tensor_bytes_at(*other, 0u, c8).ok());
+            expect(std::memcmp(a8, c8, 8u) == 0);
+            expect(mm.read_tensor_bytes_at(t, t.data_size - 8u, a8).ok());
+            expect(sf.read_tensor_bytes_at(*other, t.data_size - 8u, c8).ok());
+            expect(std::memcmp(a8, c8, 8u) == 0);
+            // out-of-range sub-ranges still fail closed on both readers
+            expect(!mm.read_tensor_bytes_at(t, t.data_size - 4u, a8).ok());
+            expect(!sf.read_tensor_bytes_at(*other, t.data_size - 4u, c8).ok());
+        }
+        // The mapping view is the payload itself; a stdio reader has no view.
+        const auto view = mm.mapped_tensor_bytes(t);
+        expect(view.size() == t.data_size);
+        expect(view.size() == 0u || std::memcmp(view.data(), a.data(), view.size()) == 0);
+        expect(sf.mapped_tensor_bytes(*other).empty());
+        // Decoded reads agree bit for bit (BF16 -> FP32 and the explicit Q8_0 path).
+        if (t.type == static_cast<uint32_t>(GgufTensorType::f32) ||
+            t.type == static_cast<uint32_t>(GgufTensorType::bf16)) {
+            luisa::vector<float> fa(t.element_count), fc(t.element_count);
+            expect(mm.read_tensor_f32(t, fa).ok());
+            expect(sf.read_tensor_f32(*other, fc).ok());
+            for (uint64_t i = 0; i < t.element_count; ++i) {
+                expect(std::memcmp(&fa[i], &fc[i], sizeof(float)) == 0);
+            }
+        }
+        if (t.type == static_cast<uint32_t>(GgufTensorType::q8_0)) {
+            luisa::vector<float> fa(t.element_count), fc(t.element_count);
+            expect(mm.read_tensor_q8_0_f32(t, fa).ok());
+            expect(sf.read_tensor_q8_0_f32(*other, fc).ok());
+            for (uint64_t i = 0; i < t.element_count; ++i) {
+                expect(std::memcmp(&fa[i], &fc[i], sizeof(float)) == 0);
+            }
+        }
+    }
+    // mmap_bytes: exact in-range views, and an EMPTY span for every out-of-file or
+    // overflowing request (fail closed, never a truncated view).
+    const auto whole = mm.mapped_bytes(0u, mm.file_size());
+    expect(whole.size() == mm.file_size());
+    expect(whole.size() >= 4u &&
+           std::memcmp(whole.data(), b.finish().data(), std::min<size_t>(whole.size(), 4u)) == 0);
+    expect(mm.mapped_bytes(mm.file_size(), 0u).size() == 0u);// empty is fine at EOF
+    expect(mm.mapped_bytes(mm.file_size(), 1u).empty());
+    expect(mm.mapped_bytes(mm.file_size() + 1u, 0u).empty());
+    expect(mm.mapped_bytes(0u, mm.file_size() + 1u).empty());
+    expect(mm.mapped_bytes(UINT64_MAX, 2u).empty());
+    expect(mm.mapped_bytes(UINT64_MAX - 1u, 4u).empty());
+    expect(mm.mapped_bytes(8u, 16u).size() == 16u);
+    expect(sf.mapped_bytes(0u, sf.file_size()).empty());
+    expect(sf.mapped_bytes(8u, 16u).empty());
+}
+
 }// namespace
 
 static auto test_qwen_gguf_registration = [] {
@@ -588,6 +743,7 @@ static auto test_qwen_gguf_registration = [] {
     "qwen_gguf_q8_0"_test = [] { test_q8_0_detection(); };
     "qwen_gguf_fail_closed"_test = [] { test_fail_closed(); };
     "qwen_gguf_metadata"_test = [] { test_metadata_arrays(); };
+    "qwen_gguf_mmap"_test = [] { test_mmap_equivalence(); };
     "qwen_gguf_real"_test = [] { test_real_gguf(); };
     "qwen_gguf_q8_0_split"_test = [] { test_q8_0_block_split(); };
     "qwen_gguf_fp16"_test = [] { test_fp16_codec(); };

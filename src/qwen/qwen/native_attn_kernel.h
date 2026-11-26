@@ -1,5 +1,5 @@
 // CUDA C++ source template of the Qwen3.5-4B causal GQA PREFILL ATTENTION
-// (opt_plan/09 N1b, FlashAttention-2 style). Compiled at run time by
+// (opt_plan/09 N1b + plan.md P1-1, FlashAttention-2 style). Compiled at run time by
 // `NativeShaderExt` (`NativeShaderLanguage::CUDA_NVRTC`) on the CUDA backend; no
 // other backend has this route, and nothing here is part of the DSL/AST pipeline.
 //
@@ -28,17 +28,46 @@
 //   rounded to BF16 through registers (`cvt.rn.bf16.f32`) and stored to shared
 //   memory as BF16 rows; the QK^T partial each warp can see (its 128-deep half)
 //   goes through `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, is
-//   exchanged with its sister warp through ONE shared [16 x 32] score buffer,
-//   summed, scaled and causally masked, then the FP32 online softmax
-//   (running max / running sum / one accumulator rescale per tile) produces the
-//   BF16 P fragments in the mma A layout and P.V runs in the same accumulators.
-//   The staging of the NEXT tile is issued into registers before that P.V so its
-//   global latency is covered by mma work.
+//   exchanged with its sister warp through the shared score buffer, summed,
+//   scaled and causally masked, then the FP32 online softmax (running max /
+//   running sum / one accumulator rescale per tile) produces the BF16 P fragments
+//   in the mma A layout and P.V runs in the same accumulators.
+//
+// SHARED MEMORY AND PIPELINING (plan.md P1-1, measured on the reference box)
+//   * The tile lives in DYNAMIC shared memory (`extern __shared__`), requested
+//     through `NativeShaderCompileInfo::dynamic_shared_memory_bytes` and opted into
+//     at `load()` (`cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)`). The 48 KiB
+//     static ceiling of the previous realization is what blocked every pipelining
+//     option below; the sm_89/sm_90 opt-in limit is 99/227 KiB.
+//   * K/V tiles are DOUBLE BUFFERED (`QN_STAGES` slots). The staging of tile i+1 is
+//     issued into registers at the TOP of iteration i (before the QK^T), and stored
+//     into the slot the previous iteration already finished reading, so the global
+//     latency is covered by QK^T + softmax + P.V instead of by P.V alone.
+//   * The score exchange is a true two-way publish: BOTH halves write their own
+//     QK^T partial into their own score slot in parallel, ONE barrier, then each
+//     half reads the sister partial and adds it to the partial it still holds in
+//     registers. The previous realization ran half 1 publish -> barrier -> half 0
+//     sum/mask/publish -> barrier -> both read, i.e. two barriers and one extra
+//     shared round trip.
+//   * Together with double buffering this leaves TWO `__syncthreads()` per tile
+//     instead of four: one after the score publish, one after the P.V reads. A
+//     SINGLE-slot pipeline reaches the same two barriers by splitting the store:
+//     the next K tile goes in right after the score barrier (the QK^T reads are
+//     done) and the next V tile right after the tile barrier (the P.V reads are
+//     done), so each half of the stage waits only for the gemm that reads it.
+//     MEASURED: the single-slot pipeline at kv_tile = 64 (2 barriers per 64 keys,
+//     98.5 KiB) is the fastest configuration on the reference box.
+//   * K and V fragments are loaded with `ldmatrix.x4` (two mma operands per
+//     instruction: keys n and n+8 for K, channels c and c+8 for V), which halves
+//     the shared-memory instruction count of the previous `x2` realization.
 //
 // NUMERICS (documented, not hidden)
 //   * Q and K are rounded FP32 -> BF16 once per block (each element is rounded
 //     identically for every key tile, so the score is a deterministic function of
 //     the BF16 operands), and the QK^T as well as P.V accumulations are FP32.
+//   * The two QK^T partials of a score are summed in FP32 in REGISTERS (the sister
+//     half is published as the raw FP32 partial), so the double-buffered exchange
+//     is bit-identical to the previous two-barrier exchange.
 //   * P = exp2((S - m) * log2 e) is computed in FP32 and rounded to BF16 for the
 //     P.V mma (the shared-memory P is the mma operand, exactly like FlashAttention
 //     stores P in half precision); the online-softmax denominator and the running
@@ -72,15 +101,20 @@ inline constexpr char qwen_native_attn_cuda_template[] = R"QNATTN(
 #define QN_KT @KVTILE@
 #define QN_WARPS @WARPS@
 #define QN_BLOCK @BLOCK@
+// K/V slots of the pipeline: 2 = the next tile is staged into the slot the
+// previous iteration finished reading (one barrier per slot hand-over).
+#define QN_STAGES @STAGES@
 // Head-dim columns one warp owns (the other half belongs to its sister warp).
 #define QN_HALF (QN_HD / 2)
 // Shared K/V row stride in bf16 elements: one 256-element row plus 8 elements
 // (16 B) of padding. The padding keeps every row start 16-byte aligned for
 // ldmatrix AND spreads eight consecutive rows over eight distinct bank groups.
 #define QN_HSTRIDE (QN_HD + 8)
-// Shared score row stride in floats (one 32-key row + 1 float of padding so
+// Shared score row stride in floats (one key row + 1 float of padding so
 // consecutive rows land on different banks).
 #define QN_SSTRIDE (QN_KT + 1)
+// bf16 elements of one K/V slot (one [QN_KT][QN_HD] BF16 tile).
+#define QN_KVWORDS (QN_KT * (QN_HSTRIDE / 2))
 // k steps of the QK^T gemm inside one warp's 128-deep half.
 #define QN_KSTEPS (QN_HALF / 16)
 // n8 fragments (keys) of the QK^T gemm and (channels) of the P.V gemm.
@@ -106,6 +140,7 @@ static_assert(QN_KT % 16 == 0 && QN_KT % 8 == 0, "the key tile tiles both gemms"
 static_assert(QN_BLOCK == QN_WARPS * 32, "one 32-lane warp per (q head, head-dim half)");
 static_assert(QN_HSTRIDE % 8 == 0, "ldmatrix rows must stay 16-byte aligned");
 static_assert(QN_QT == 16, "the query tile is one m16 fragment per warp");
+static_assert(QN_STAGES == 1 || QN_STAGES == 2, "the K/V pipeline has one or two slots");
 
 // ---------------------------------------------------------------------------
 // PTX helpers (no CUDA headers: NVRTC compiles this translation unit standalone)
@@ -137,11 +172,15 @@ __device__ __forceinline__ void qn_stg2(float *p, float f0, float f1) {
     asm volatile("st.global.v2.f32 [%0], {%1,%2};\n" ::"l"(p), "f"(f0), "f"(f1));
 }
 
+// Two FP32 values rounded to BF16 and packed into one 32-bit word (lo in the low
+// half, hi in the high half). sm_80 has a single instruction for this pair
+// (`cvt.rn.bf16x2.f32`, one quarter-rate op instead of two converts plus a shift
+// and an or), which matters because the K/V staging runs it four times per 16 B
+// chunk on the critical staging path.
 __device__ __forceinline__ unsigned qn_bf16x2(float lo, float hi) {
-    unsigned short a, b;
-    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(a) : "f"(lo));
-    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(b) : "f"(hi));
-    return (unsigned)a | ((unsigned)b << 16);
+    unsigned packed;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(packed) : "f"(hi), "f"(lo));
+    return packed;
 }
 
 // exp2 with the hardware EX2 unit (<= 2^-22 relative error).
@@ -175,21 +214,27 @@ __device__ __forceinline__ float qn_quad_sum(float v) {
     return v + t;
 }
 
-__device__ __forceinline__ void qn_ldmatrix_x2(unsigned (&r)[2], unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(r[0]), "=r"(r[1])
+// Two 8x8 B-operand fragments of the QK^T gemm (keys 0-7, keys 8-15) in one
+// shared-memory instruction: the four matrices are (keys 0-7 | c), (keys 0-7 |
+// c+8), (keys 8-15 | c), (keys 8-15 | c+8), which is exactly the (b0,b1) pair of
+// the two consecutive n8 score fragments.
+__device__ __forceinline__ void qn_ldmatrix_x4(unsigned (&r)[4], unsigned addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr));
 }
 
-__device__ __forceinline__ void qn_ldmatrix_x2_trans(unsigned (&r)[2], unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(r[0]), "=r"(r[1])
+// Same for the P.V gemm, whose B operand is [key][channel] read along the key
+// axis: the four matrices are (keys 0-15 | c..c+7) and (keys 0-15 | c+8..c+15).
+__device__ __forceinline__ void qn_ldmatrix_x4_trans(unsigned (&r)[4], unsigned addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr));
 }
 
 // D += A * B with A[16,16] row-major, B[16,8] col-major, FP32 accumulate.
 __device__ __forceinline__ void qn_mma(float (&d)[4], const unsigned (&a)[4],
-                                       const unsigned (&b)[2]) {
+                                       const unsigned *b) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -238,10 +283,14 @@ __device__ __forceinline__ void qn_load_kv(unsigned (&kreg)[2 * (QN_KT * QN_HD) 
     }
 }
 
-__device__ __forceinline__ void qn_store_kv(unsigned *sK, unsigned *sV,
-                                            const unsigned (&kreg)[2 * (QN_KT * QN_HD) / (4 * QN_BLOCK)],
-                                            const unsigned (&vreg)[2 * (QN_KT * QN_HD) / (4 * QN_BLOCK)],
-                                            unsigned tid) {
+// The K and V stores are SEPARATE on purpose. Within one iteration the K tile is
+// only read by the QK^T and the V tile only by the P.V, so a single-slot pipeline
+// can store the next K right after the score barrier (the QK^T reads are done) and
+// the next V right after the tile barrier (the P.V reads are done). That is what
+// keeps the single-slot pipeline at TWO barriers per tile instead of three.
+__device__ __forceinline__ void qn_store_k(unsigned *sK,
+                                           const unsigned (&kreg)[2 * (QN_KT * QN_HD) / (4 * QN_BLOCK)],
+                                           unsigned tid) {
     constexpr unsigned chunks = QN_HD / 4;
     constexpr unsigned steps = (QN_KT * QN_HD) / (4u * QN_BLOCK);
 #pragma unroll
@@ -252,7 +301,20 @@ __device__ __forceinline__ void qn_store_kv(unsigned *sK, unsigned *sV,
         unsigned *dst = sK + r * (QN_HSTRIDE / 2) + (hd >> 1);
         dst[0] = kreg[2u * s];
         dst[1] = kreg[2u * s + 1u];
-        dst = sV + r * (QN_HSTRIDE / 2) + (hd >> 1);
+    }
+}
+
+__device__ __forceinline__ void qn_store_v(unsigned *sV,
+                                           const unsigned (&vreg)[2 * (QN_KT * QN_HD) / (4 * QN_BLOCK)],
+                                           unsigned tid) {
+    constexpr unsigned chunks = QN_HD / 4;
+    constexpr unsigned steps = (QN_KT * QN_HD) / (4u * QN_BLOCK);
+#pragma unroll
+    for (unsigned s = 0u; s < steps; ++s) {
+        const unsigned c = tid + s * QN_BLOCK;
+        const unsigned r = c / chunks;
+        const unsigned hd = (c % chunks) * 4u;
+        unsigned *dst = sV + r * (QN_HSTRIDE / 2) + (hd >> 1);
         dst[0] = vreg[2u * s];
         dst[1] = vreg[2u * s + 1u];
     }
@@ -296,7 +358,15 @@ __device__ __forceinline__ void qn_load_q(unsigned (&qf)[QN_KSTEPS][4],
 // ---------------------------------------------------------------------------
 // kernel
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(QN_BLOCK)
+// Shared memory (dynamic, requested by the host as
+// NativeShaderCompileInfo::dynamic_shared_memory_bytes):
+//   sK[QN_STAGES][QN_KT][QN_HSTRIDE] bf16   K slots of the pipeline
+//   sV[QN_STAGES][QN_KT][QN_HSTRIDE] bf16   V slots of the pipeline
+//   sS[2][QN_GQA][QN_QT][QN_SSTRIDE] float  per-half QK^T partials of the 4 q
+//                                           heads (both halves publish, one
+//                                           barrier, each half adds the sister
+//                                           partial it reads back)
+extern "C" __global__ void __launch_bounds__(QN_BLOCK, 1)
 qwen_native_attn(const float *__restrict__ q,
                  const float *__restrict__ gate,
                  const float *__restrict__ k_cache,
@@ -307,13 +377,10 @@ qwen_native_attn(const float *__restrict__ q,
                  const unsigned int pos0,
                  const unsigned int kv_len,
                  const unsigned int capacity) {
-    // BF16 K/V tiles (one key row each) + the score exchange buffer of the four
-    // q heads of this kv head. 41.25 KiB of STATIC shared memory, i.e. inside the
-    // 48 KiB per-block static limit of sm_80+ (the native-shader launch path
-    // requests no dynamic shared memory).
-    __shared__ unsigned qn_sK[QN_KT * (QN_HSTRIDE / 2)];
-    __shared__ unsigned qn_sV[QN_KT * (QN_HSTRIDE / 2)];
-    __shared__ float qn_sS[QN_GQA * QN_QT * QN_SSTRIDE];
+    extern __shared__ unsigned qn_smem[];
+    unsigned *const qn_sK = qn_smem;
+    unsigned *const qn_sV = qn_sK + QN_STAGES * QN_KVWORDS;
+    float *const qn_sS = reinterpret_cast<float *>(qn_sV + QN_STAGES * QN_KVWORDS);
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31u;
@@ -358,16 +425,28 @@ qwen_native_attn(const float *__restrict__ q,
     run_l[1] = 0.0f;
     qn_load_q(qf, q, lane, row0, q_head, half, tokens);
 
-    float *const sS = qn_sS + (qh_local * QN_QT) * QN_SSTRIDE;
-    unsigned *const sK = qn_sK;
-    unsigned *const sV = qn_sV;
+    // This warp's own score slot and the sister's, inside the per-half layout.
+    float *const qn_mine = qn_sS + (half * (QN_GQA * QN_QT) + qh_local * QN_QT) * QN_SSTRIDE;
+    float *const qn_sister = qn_sS + ((half ^ 1u) * (QN_GQA * QN_QT) + qh_local * QN_QT) * QN_SSTRIDE;
 
-    // Prologue: stage the first K/V tile.
+    // Prologue: stage the first K/V tile into slot 0.
     qn_load_kv(kreg, vreg, k_cache, v_cache, tid, kv_head, 0u, key_end);
-    qn_store_kv(sK, sV, kreg, vreg, tid);
+    qn_store_k(qn_sK, kreg, tid);
+    qn_store_v(qn_sV, vreg, tid);
     __syncthreads();
 
+    unsigned stage = 0u;
     for (unsigned k0 = 0u; k0 < key_end; k0 += QN_KT) {
+        const unsigned next_k0 = k0 + QN_KT;
+        const bool more = next_k0 < key_end;
+        const unsigned *const curK = qn_sK + stage * QN_KVWORDS;
+        const unsigned *const curV = qn_sV + stage * QN_KVWORDS;
+        // Issue the staging of the NEXT tile at the top of the iteration, so its
+        // global latency is covered by this tile's QK^T + softmax + P.V.
+        if (more) {
+            qn_load_kv(kreg, vreg, k_cache, v_cache, tid, kv_head, next_k0, key_end);
+        }
+
         // ---- QK^T: the warp's 128-deep half of the score -------------------
         float sc[QN_NQK][4];
 #pragma unroll
@@ -375,84 +454,83 @@ qwen_native_attn(const float *__restrict__ q,
 #pragma unroll
             for (unsigned i = 0u; i < 4u; ++i) { sc[j][i] = 0.0f; }
         }
-        // K B-fragment rows are the 8 keys of one n8 fragment; the two matrices of
-        // the x2 load are head-dim k and k + 8 of the same 16-wide k step, and the
-        // whole read is offset by the warp's head-dim half (`half * 128` elements).
+        // K B-fragment rows are the 8 keys of one n8 fragment; the x4 load covers
+        // keys n and n+8 of the same 16-wide k step in one instruction, and the
+        // whole read is offset by the warp's head-dim half (`half * 128`).
         // Missing that half term makes both warps of a pair read the SAME 128
         // shortcut of K while their Q fragments live in different halves, which
         // silently doubles every score contribution of the second half.
-        const unsigned krow = (lane & 7u) * (QN_HSTRIDE / 2);
-        const unsigned khalf = ((lane >> 3u) & 1u) * 4u;
-        const unsigned kbase = qn_smem_u32(sK) + (krow + khalf + half * (QN_HALF / 2u)) * 4u;
+        const unsigned krow = ((lane & 7u) + ((lane >> 4u) & 1u) * 8u) * (QN_HSTRIDE / 2);
+        const unsigned kch = ((lane >> 3u) & 1u) * 4u;
+        const unsigned kbase = qn_smem_u32(curK) + (krow + kch + half * (QN_HALF / 2u)) * 4u;
 #pragma unroll
         for (unsigned s = 0u; s < QN_KSTEPS; ++s) {
             const unsigned koff = kbase + (s * 16u) * 2u;
 #pragma unroll
-            for (unsigned j = 0u; j < QN_NQK; ++j) {
-                unsigned bf[2];
-                qn_ldmatrix_x2(bf, koff + j * (8u * (QN_HSTRIDE / 2) * 4u));
-                qn_mma(sc[j], qf[s], bf);
+            for (unsigned j = 0u; j < QN_NQK; j += 2u) {
+                unsigned bf[4];
+                qn_ldmatrix_x4(bf, koff + j * (8u * (QN_HSTRIDE / 2) * 4u));
+                qn_mma(sc[j], qf[s], &bf[0]);
+                qn_mma(sc[j + 1u], qf[s], &bf[2]);
             }
         }
 
-        // ---- score exchange + online softmax -------------------------------
-        // One shared [16 x 32] FP32 buffer per q head carries the sister warp's
-        // partial sum and then the summed, scaled and masked score: half 1 publishes
-        // its partial, half 0 adds its own (two barriers, no extra buffer).
-        if (half == 1u) {
+        // ---- score exchange: one barrier -----------------------------------
+        // BOTH halves publish their own FP32 partial (each lane still holds its
+        // own in `sc`), one barrier, then each half adds the sister partial it
+        // reads back. The sum happens in registers and keeps the FP32 order
+        // "own + sister", which is bit-identical to the previous two-barrier
+        // publish/sum/publish scheme.
 #pragma unroll
-            for (unsigned j = 0u; j < QN_NQK; ++j) {
-                float *dst = sS + g * QN_SSTRIDE + j * 8u + 2u * t;
-                dst[0] = sc[j][0];
-                dst[1] = sc[j][1];
-                dst = sS + (g + 8u) * QN_SSTRIDE + j * 8u + 2u * t;
-                dst[0] = sc[j][2];
-                dst[1] = sc[j][3];
-            }
+        for (unsigned j = 0u; j < QN_NQK; ++j) {
+            float *dst = qn_mine + g * QN_SSTRIDE + j * 8u + 2u * t;
+            dst[0] = sc[j][0];
+            dst[1] = sc[j][1];
+            dst = qn_mine + (g + 8u) * QN_SSTRIDE + j * 8u + 2u * t;
+            dst[0] = sc[j][2];
+            dst[1] = sc[j][3];
         }
-        __syncthreads();
+        __syncthreads();// (A) every half published; the sister partial is readable
+#if QN_STAGES == 1
+        // Single-slot pipeline: every warp's QK^T reads of the K tile are done
+        // (they precede barrier A), so the next K tile can go straight in. Its
+        // readers (the next iteration's QK^T) are separated from this store by
+        // barrier (B). MEASURED: doing it here rather than before the P.V is 4 %
+        // faster; the store competes with the P.V for the shared-memory pipe.
+        if (more) { qn_store_k(qn_sK, kreg, tid); }
+#endif
+
         // The whole tile is visible for every row of the block in the common case
         // (the diagonal-crossing tile is the only one that needs the mask).
         const bool tile_masked = (k0 + QN_KT - 1u) > lim_lo;
-        if (half == 0u) {
 #pragma unroll
-            for (unsigned j = 0u; j < QN_NQK; ++j) {
-                const unsigned key = k0 + j * 8u + 2u * t;
-                float *lo = sS + g * QN_SSTRIDE + j * 8u + 2u * t;
-                float *hi = sS + (g + 8u) * QN_SSTRIDE + j * 8u + 2u * t;
-                float s0 = (sc[j][0] + lo[0]) * scale;
-                float s1 = (sc[j][1] + lo[1]) * scale;
-                float s2 = (sc[j][2] + hi[0]) * scale;
-                float s3 = (sc[j][3] + hi[1]) * scale;
-                if (tile_masked) {
-                    s0 = key <= lim_lo ? s0 : QN_FLOOR;
-                    s1 = (key + 1u) <= lim_lo ? s1 : QN_FLOOR;
-                    s2 = key <= lim_hi ? s2 : QN_FLOOR;
-                    s3 = (key + 1u) <= lim_hi ? s3 : QN_FLOOR;
-                }
-                lo[0] = s0;
-                lo[1] = s1;
-                hi[0] = s2;
-                hi[1] = s3;
+        for (unsigned j = 0u; j < QN_NQK; ++j) {
+            const unsigned key = k0 + j * 8u + 2u * t;
+            const float *lo = qn_sister + g * QN_SSTRIDE + j * 8u + 2u * t;
+            const float *hi = qn_sister + (g + 8u) * QN_SSTRIDE + j * 8u + 2u * t;
+            float s0 = (sc[j][0] + lo[0]) * scale;
+            float s1 = (sc[j][1] + lo[1]) * scale;
+            float s2 = (sc[j][2] + hi[0]) * scale;
+            float s3 = (sc[j][3] + hi[1]) * scale;
+            if (tile_masked) {
+                s0 = key <= lim_lo ? s0 : QN_FLOOR;
+                s1 = (key + 1u) <= lim_lo ? s1 : QN_FLOOR;
+                s2 = key <= lim_hi ? s2 : QN_FLOOR;
+                s3 = (key + 1u) <= lim_hi ? s3 : QN_FLOOR;
             }
+            sc[j][0] = s0;
+            sc[j][1] = s1;
+            sc[j][2] = s2;
+            sc[j][3] = s3;
         }
-        __syncthreads();
 
-        // Both warps of the pair now read the identical summed score, so both run
-        // the identical FP32 softmax and build the identical BF16 P fragments.
-        float sm[QN_NQK][4];
+        // ---- online softmax (identical FP32 math in both halves) -----------
         float tm0 = QN_FLOOR;
         float tm1 = QN_FLOOR;
 #pragma unroll
         for (unsigned j = 0u; j < QN_NQK; ++j) {
-            const float *lo = sS + g * QN_SSTRIDE + j * 8u + 2u * t;
-            const float *hi = sS + (g + 8u) * QN_SSTRIDE + j * 8u + 2u * t;
-            sm[j][0] = lo[0];
-            sm[j][1] = lo[1];
-            sm[j][2] = hi[0];
-            sm[j][3] = hi[1];
-            tm0 = qn_max2(tm0, qn_max2(sm[j][0], sm[j][1]));
-            tm1 = qn_max2(tm1, qn_max2(sm[j][2], sm[j][3]));
+            tm0 = qn_max2(tm0, qn_max2(sc[j][0], sc[j][1]));
+            tm1 = qn_max2(tm1, qn_max2(sc[j][2], sc[j][3]));
         }
         tm0 = qn_quad_max(tm0);
         tm1 = qn_quad_max(tm1);
@@ -466,16 +544,16 @@ qwen_native_attn(const float *__restrict__ q,
         float l1 = 0.0f;
 #pragma unroll
         for (unsigned j = 0u; j < QN_NQK; ++j) {
-            const float p0 = qn_ex2((sm[j][0] - m0) * QN_LOG2E);
-            const float p1 = qn_ex2((sm[j][1] - m0) * QN_LOG2E);
-            const float p2 = qn_ex2((sm[j][2] - m1) * QN_LOG2E);
-            const float p3 = qn_ex2((sm[j][3] - m1) * QN_LOG2E);
+            const float p0 = qn_ex2((sc[j][0] - m0) * QN_LOG2E);
+            const float p1 = qn_ex2((sc[j][1] - m0) * QN_LOG2E);
+            const float p2 = qn_ex2((sc[j][2] - m1) * QN_LOG2E);
+            const float p3 = qn_ex2((sc[j][3] - m1) * QN_LOG2E);
             l0 += p0 + p1;
             l1 += p2 + p3;
-            sm[j][0] = p0;
-            sm[j][1] = p1;
-            sm[j][2] = p2;
-            sm[j][3] = p3;
+            sc[j][0] = p0;
+            sc[j][1] = p1;
+            sc[j][2] = p2;
+            sc[j][3] = p3;
         }
         l0 = qn_quad_sum(l0);
         l1 = qn_quad_sum(l1);
@@ -494,42 +572,53 @@ qwen_native_attn(const float *__restrict__ q,
         for (unsigned j = 0u; j < QN_KPV; ++j) {
             // P is the mma A operand: keys 0-7 of the k step in a0/a1, keys 8-15 in
             // a2/a3, exactly the D-fragment pairing of the score above.
-            pa[j][0] = qn_bf16x2(sm[2u * j][0], sm[2u * j][1]);
-            pa[j][1] = qn_bf16x2(sm[2u * j][2], sm[2u * j][3]);
-            pa[j][2] = qn_bf16x2(sm[2u * j + 1u][0], sm[2u * j + 1u][1]);
-            pa[j][3] = qn_bf16x2(sm[2u * j + 1u][2], sm[2u * j + 1u][3]);
+            pa[j][0] = qn_bf16x2(sc[2u * j][0], sc[2u * j][1]);
+            pa[j][1] = qn_bf16x2(sc[2u * j][2], sc[2u * j][3]);
+            pa[j][2] = qn_bf16x2(sc[2u * j + 1u][0], sc[2u * j + 1u][1]);
+            pa[j][3] = qn_bf16x2(sc[2u * j + 1u][2], sc[2u * j + 1u][3]);
         }
-
-        // ---- stage the next K/V tile through registers ---------------------
-        // Issued BEFORE the P.V so its global latency is covered by mma work; the
-        // shared-memory write happens after the barrier below.
-        const unsigned next_k0 = k0 + QN_KT;
-        const bool more = next_k0 < key_end;
+#if QN_STAGES == 2
+        // Double-buffered pipeline: hand the staged tile to the OTHER slot. This
+        // iteration's readers of that slot finished before barrier (B) of the
+        // previous iteration, so the store can run here - before P.V - with no
+        // extra barrier of its own.
         if (more) {
-            qn_load_kv(kreg, vreg, k_cache, v_cache, tid, kv_head, next_k0, key_end);
+            const unsigned nxt = stage ^ 1u;
+            qn_store_k(qn_sK + nxt * QN_KVWORDS, kreg, tid);
+            qn_store_v(qn_sV + nxt * QN_KVWORDS, vreg, tid);
         }
+#endif
 
         // ---- P.V: acc += P * V over the tile, in this warp's 128 channels -----
-        // V is read with ldmatrix.trans because the P.V reduction axis is the key
-        // index, which is the strided axis of the [key][head_dim] tile.
-        const unsigned vcol = half * QN_HALF;
-        const unsigned vbase = qn_smem_u32(sV) + ((lane & 15u) * (QN_HSTRIDE / 2)) * 4u;
+        // V is read with ldmatrix.x4.trans because the P.V reduction axis is the
+        // key index, which is the strided axis of the [key][head_dim] tile; one
+        // instruction yields the B fragments of channels c and c+8.
+        const unsigned vkey = lane & 15u;
+        const unsigned vch = ((lane >> 4u) & 1u) * 8u;
+        const unsigned vbase = qn_smem_u32(curV) +
+                               vkey * (QN_HSTRIDE / 2) * 4u +
+                               (half * QN_HALF + vch) * 2u;
 #pragma unroll
         for (unsigned j = 0u; j < QN_KPV; ++j) {
             const unsigned voff = vbase + (j * 16u) * (QN_HSTRIDE / 2) * 4u;
 #pragma unroll
-            for (unsigned i = 0u; i < QN_NPV; ++i) {
-                unsigned bf[2];
-                qn_ldmatrix_x2_trans(bf, voff + (vcol + i * 8u) * 2u);
-                qn_mma(acc[i], pa[j], bf);
+            for (unsigned i = 0u; i < QN_NPV; i += 2u) {
+                unsigned bf[4];
+                qn_ldmatrix_x4_trans(bf, voff + (i * 8u) * 2u);
+                qn_mma(acc[i], pa[j], &bf[0]);
+                qn_mma(acc[i + 1u], pa[j], &bf[2]);
             }
         }
 
-        __syncthreads();// sK/sV/QN_sS fully consumed by every warp
-        if (more) {
-            qn_store_kv(sK, sV, kreg, vreg, tid);
-            __syncthreads();
-        }
+        __syncthreads();// (B) every warp's P.V reads (and the score slots) are done
+#if QN_STAGES == 1
+        // The next V tile is only read by the NEXT iteration's P.V, which follows
+        // that iteration's barrier (A), so no barrier is needed here: the store is
+        // released by a barrier that is already on the path.
+        if (more) { qn_store_v(qn_sV, vreg, tid); }
+#else
+        stage ^= 1u;
+#endif
     }
 
     // ---- epilogue: normalise, apply the sigmoid gate, store ---------------

@@ -148,12 +148,40 @@ bool dsl_gdn_state_specialized{true};
   // Prefill (rows > 1) and every MTP path are untouched either way,
   // (--gdn-fused-recurrent 1 reproduces the measurement).
   bool dsl_gdn_recurrent_norm{false};
+  // True when the caller explicitly set dsl_gdn_recurrent_norm (e.g. via
+  // --gdn-fused-recurrent 0|1). When false AND dsl_decode_fusion is true on Vulkan,
+  // create() auto-enables the one-CTA fusion because VK replay-graph barriers make
+  // it a measured -5.2..-5.5% decode win (-24 dispatches/tok) while CUDA keeps the
+  // 4-CTA pair.
+  bool dsl_gdn_recurrent_norm_explicit{false};
 
 // Register-cached one-pass RMSNorm specialization (opt_plan/09 N3.1): with
 // hidden = 2560 each thread caches its 10 elements plus the norm weight in
 // registers and touches global memory once. false selects the generic wide
 // kernel (A/B and differential debugging).
 bool dsl_rmsnorm_reg{true};
+// ADJACENT-NODE FUSION CATALOGUE (plan.md P2-1). When true the DSL decode path
+// fuses five *explicit*, always-available launch groups the model graph already
+// knows about, instead of relying on an execution-time pattern matcher:
+//  1. GDN input projection + gates: the packed QKV, Z, alpha and beta GEMVs and the
+//     fused gate epilogue become ONE multi-buffer launch per GDN layer (2 saved);
+//  2. attention Q+K+V projection: one multi-buffer launch per full-attention layer
+//     (2 saved) -- unlike the offline-merged route this needs no merged matrix and
+//     also covers W4;
+//  3. embedding gather + layer-0 RMSNorm + residual snapshot: ONE launch for the
+//     whole chunk (decode and prefill; 1 saved per forward chunk);
+//  4. inline packed BF16 KV append inside the attention prepare kernel (works for
+//     BF16 KV caches only; the standalone packed-append launch disappears, 1 saved
+//     per full-attention layer);
+//  5. unified short+long split attention: ONE static grid serves both the
+//     kv_len < threshold per-q_head arm and the split-KV arm, so the decode step
+//     records 2 attention launches instead of 3 (1 saved per layer).
+// Every fusion computes the SAME per-output FP32 accumulation in the SAME order as
+// the launches it replaces, so ids are unchanged; the fusions that could not be
+// armed (geometry, KV dtype, compile failure) stay on the unfused path and
+// QwenEngineInfo::decode_fusion plus the four per-fusion flags report exactly which
+// ones ran. False restores the pre-P2-1 launch list (A/B arm).
+bool dsl_decode_fusion{true};
     // Single-row decode specializations change reduction order. MTP forces this
     // false so verify, accepted-prefix replay, and plain reference decode share
     // the original numerical path. Ordinary optimized decode keeps it true.
@@ -173,6 +201,20 @@ bool dsl_rmsnorm_reg{true};
     // compile-time m tile (MT) of that kernel; 16 is the measured default.
     bool dsl_prefill_gemm_mt{true};
     uint32_t dsl_prefill_gemm_mt_rows{16};
+    // MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2). When on and the
+    // prefill GEMM family is compiled, the engine compiles the three row buckets
+    // (2/4/8, qwen_multirow_gemv_buckets) with both epilogues and routes every
+    // projection with 2..8 rows there BEFORE the mt GEMM: one warp per output
+    // column, K split across the lanes, and ONE shared activation tile per K step
+    // instead of the MT GEMM's per-row global `x` reads, so the weight slab is
+    // streamed once for the whole verify batch. This is exactly the MTP verify
+    // row count (draft depth + 1), so `test_qwen_mtp`/a verify session uses it
+    // automatically; it never touches rows == 1 (decode keeps its GEMV family) or
+    // rows >= 16 (native/VK cooperative-matrix/MT GEMM keep theirs). The reduction
+    // order differs from the MT GEMM (same products, different lane->word map), so
+    // `false` is the A/B arm and the fallback. QwenEngineInfo::multirow_gemv
+    // reports the COMPILED selection and multirow_gemv_launches the dispatches.
+    bool dsl_multirow_gemv{true};
     // CUDA TENSOR-CORE prefill GEMM through the native-shader route
     // (`NativeShaderExt` / `NativeShaderLanguage::CUDA_NVRTC`, opt_plan/09 N1a).
     // Independent of dsl_prefill_gemm_mt: this one is a real
@@ -181,9 +223,10 @@ bool dsl_rmsnorm_reg{true};
     // a DSL kernel, and not tile::mma (the separate opt-in CUDA 13.5 Tile FP8
     // experiment is below). Eligible only where it is exact and faster:
     //  * backend cuda with a NativeShaderExt instance,
-    //  * BF16 or FP8 E4M3 packed weights (BF16 copies the codes as-is, FP8 widens
-    //    codes*scale to BF16 on the way into the shared tile; no host conversion
-    //    and no repacked weight buffer),
+    // * BF16, FP8 E4M3 or Q8_0 packed weights (BF16 copies the codes as-is, FP8
+    // widens codes*scale to BF16 on the way into the shared tile, Q8_0 has the
+    // three realizations documented on native_q8_mode below; no host conversion
+    // and no repacked weight buffer),
     //  * prefill rows >= qwen_native_gemm_min_rows (16). Decode/MTP rows keep the
     //    GEMV family, and the static CUDA decode graph never contains a native
     //    command (nor does the sparse-map ordering change).
@@ -196,6 +239,20 @@ bool dsl_rmsnorm_reg{true};
     // the shared-tile boundary) and the gate was the prefill-GEMM arm of
     // benchmark_qwen_decode against the DSL MT kernel.
     bool native_tensor_gemm{true};
+    // Q8_0 PREFILL REALIZATION (plan P0-1). Which of the three native Q8_0
+    // realizations the CUDA tensor-core prefill GEMM runs:
+    //   * `auto` (default): the MEASURED winner - the widened-BF16 arm. On the
+    //     measured sm_89 part it beats the int8 tensor-core arm by 2.4x and dp4a
+    //     by 2.4x at M=1024 (and wins every smaller row count too: see the table on
+    //     qwen_native_q8_auto_mode in qwen/native_gemm.h), and it is also the only
+    //     arm that quantizes NO activation (its numerics are the dsl-bf16 arm's),
+    //   * `bf16_widen` / `dp4a` / `int8_mma`: exactly that one realization, for A/B
+    //     measurement (CLI --q8-prefill-mode auto|bf16|dp4a|int8).
+    // Ignored (and required to stay `auto`) for BF16/FP8 weight storage, and only
+    // meaningful when native_tensor_gemm is on. QwenEngineInfo::native_q8_modes
+    // reports what was compiled and native_q8_last_mode what the last dispatch ran,
+    // so a run can never claim an arm it did not run.
+    QwenNativeQ8Mode native_q8_mode{QwenNativeQ8Mode::automatic};
     // EXPERIMENTAL, STRICTLY OPT-IN: prefill GEMM on the CUDA native Tile IR route
     // with TYPED FP8 weight storage (src/qwen/qwen/cuda_tile_gemm.h: a Tile DSL
     // kernel captured for one static (m, n, k), compiled by NVRTC's Tile IR backend
@@ -259,6 +316,94 @@ bool dsl_rmsnorm_reg{true};
     // length of the differential suite (documented BF16 tolerance, NOT bit equality)
     // and 7.7x-10.6x faster at S = 1024/4096 (see docs/examples/example_qwen.md).
     bool native_tensor_attention{true};
+      // CUDA TENSOR-CORE GDN PREFILL RECURRENCE through the native-shader route
+      // (`NativeShaderExt` / `NativeShaderLanguage::CUDA_NVRTC`, plan.md P1-2).
+      // The chunked WY/UT form of the exact delta rule, hand-written in CUDA C++
+      // (`mma.sync.m16n8k16` with a hi/lo BF16 operand split and FP32 accumulators),
+      // JIT-compiled by NVRTC and dispatched as a native command - not a DSL kernel.
+      // It consumes EXACTLY the buffers `make_qwen35_gdn_recurrent_kernel` consumes
+      // (q/k [rows,qk_heads,hd], conv_out [rows, qkv], beta/g [rows,v_heads], the
+      // in-place [v_heads,hd,hd] [k][v] state, out [rows,v_heads,hd]) with the same
+      // five scalars, so the two are directly differential-testable on the same
+      // state buffer and `benchmark_qwen_decode --gdn-chunk` can time both.
+      // Eligible only where it is exact and faster:
+      //  * backend cuda with a NativeShaderExt instance,
+      //  * the model geometry the kernel was generated for (head_dim 128,
+      //  v_heads % qk_heads == 0, v_offset == 2*qk_heads*head_dim),
+      //  * prefill chunks with rows >= qwen_native_gdn_min_rows.
+      // Any NVRTC / reflection / geometry failure disables the WHOLE path at create()
+      // (fail closed) and prefill GDN keeps the DSL WY/UT / per-token recurrence, so
+      // `false` is the A/B arm and the fallback, never a half-applied mode. An
+      // EXPLICIT --gdn-recurrent / --gdn-wy-ut pin also turns it off (the CLI does
+      // that) so the two DSL schedules stay A/B-able against each other. Decode GDN
+      // and the static CUDA decode graph are untouched (a native command is never
+      // captured).
+      // MEASURED DEFAULT true: see docs/examples/example_qwen.md for the
+      // test_qwen_native_gdn agreement and the --gdn-chunk speedup.
+      bool native_tensor_gdn{true};
+      // VULKAN MATRIX CORES (plan P0-2). Two independent requests, both DEFAULT ON
+      // and both fail closed to the other VK prefill paths:
+      //  * `vk_coopmat`: use the cooperative-matrix prefill GEMM
+      //    (qwen/vk_coopmat_gemm.h, GLSL + NativeShaderExt, 64x64x32 tile, every
+      //    realization widened to the 16x16x16 BF16 configuration) for the prefill
+      //    projections the measured rule serves (rows >= 16, N >= 256). Requires the
+      //    device to report an enabled 16x16x16 BF16 cooperative-matrix
+      //    configuration; anything else disables the object at create() and the
+      //    engine keeps DP4A / the DSL MT family. `false` is the A/B arm
+      //    (CLI --vk-coopmat 0).
+      //  * `vk_dp4a`: for Q8_0 prefill, when cooperative matrices are off or
+      //    unavailable, use the DP4A MT GEMM (dsl::dot4x8 over the Q8_0 blocks, see
+      //    make_qwen35_gemm_mt_dp4a_kernel). Requires the device to have enabled
+      //    VK_KHR_shader_integer_dot_product; without it the instruction is
+      //    emulated by the portable fallback and the DSL MT family is kept instead.
+      //    `false` is the A/B arm (CLI --vk-dp4a 0).
+      // Both flags are inert on dx/cuda (their prefill accelerators are
+      // native_tensor_gemm / native_tensor_attention).
+      bool vk_coopmat{true};
+        bool vk_dp4a{true};
+        //  * `vk_coopmat_attn`: use the cooperative-matrix PREFILL ATTENTION
+        // (qwen/vk_coopmat_attn.h, GLSL + NativeShaderExt, one warp per q head, 16-row
+        // query tiles, FP32 online softmax, one GLSL specialization per S bucket of the
+        // measured tuning table). It needs the same enabled 16x16x16 BF16
+        // cooperative-matrix configuration as the GEMM (so `--vk-coopmat 0` turns both
+        // off), a workgroup shared-memory budget the tile fits and an FP32 KV cache;
+        // anything else disables the object at create() and prefill attention keeps the
+        // DSL tiled kernel. `false` is the A/B arm (CLI --vk-coopmat-attn 0).
+        bool vk_coopmat_attn{true};
+    // FUSED FFN gate+up PREFILL GEMM with the SwiGLU epilogue (plan.md P1-3).
+    // When true the FFN block of every prefill chunk runs ONE launch that computes
+    // both gate and up projections and applies `silu(g) * u` in its epilogue, instead
+    // of two GEMMs plus the separate SwiGLU pass: the activation tile is staged once,
+    // the [rows, ffn] intermediates never round-trip through global memory and two
+    // launches per layer disappear.
+    // It is a REQUEST, gated exactly like the accelerators it rides on:
+    //  * rows > 1 (prefill), rows >= 16 and ffn >= 256 (the measured GEMM envelope),
+    //  * the CUDA native tensor-core GEMM for BF16 / FP8 E4M3 / the Q8_0 bf16_widen
+    //    realization, or the Vulkan cooperative-matrix GEMM for the same three
+    //    formats, with the fused kernel COMPILED (`has_swiglu()`); the two Q8_0 int8
+    //    realizations have no fused variant and keep the 3-launch chain,
+    //  * no CUDA native-Tile prefill override (that route keeps its own GEMM).
+    // Otherwise the existing 2-GEMM + SwiGLU chain runs untouched, so `false` is the
+    // A/B arm and the fallback, never a half-applied mode. QwenEngineInfo reports
+    // `fused_ffn_prefill_active` (the kernels were compiled) and
+    // `fused_ffn_prefill_launches` (what actually ran), so a log can never claim the
+    // fusion engaged without it having.
+    // Numerics: the fused epilogue is the DSL SwiGLU pass's arithmetic (FP32
+    // `g / (1 + exp(-g)) * u`, exp as exp2(x*log2 e)), computed on the same FP32
+    // accumulator values the two-GEMM chain would have written and re-read, so the
+    // outputs agree to reassociation (~1e-7 relative measured, see
+    // test_qwen_native_gemm) and greedy ids are unchanged.
+    bool fused_ffn_prefill{true};
+    // Ignore the MEASURED per-backend default and fuse on every backend the request
+    // can be served on. The CUDA native fused kernel is a measured win (benchmark_qwen_
+    // decode --ffn-prefill, N = 9216, K = 2560: -19.9 % at M = 1024 bf16, -13.3 % q8_0,
+    // -5.9/-12.8 % at M = 64), so it engages on request. The Vulkan one is a measured
+    // LOSS (see dsl::qwen_vk_coopmat_swiglu_is_default: -12.4 % bf16 / -3.9 % q8_0 at
+    // M = 1024, because its 38,912 B of shared memory halves the occupancy), so it
+    // stays off unless this flag (CLI `--fused-ffn-prefill 1`, or
+    // LUISA_QWEN_VK_SWIGLU=1) explicitly asks for it. `false` is the default: the
+    // request alone never overrides a measured default.
+    bool fused_ffn_prefill_force{false};
     // CUDA bounded device-greedy decode captures the device-only step ONCE as a
     // STATIC graph and launches it per token with zero graph updates
     // (opt_plan/03 section 2.3): every per-token scalar (absolute position, KV
@@ -300,6 +445,12 @@ bool dsl_rmsnorm_reg{true};
     // pageable/download-pool path. When the extension is absent the engine selects
     // the pageable path regardless and reports why (QwenEngineInfo::pinned_*).
     bool dsl_pinned_transfers{true};
+    // DEVICE SAMPLER PREWARM (plan P1-4). The sampler kernels are compiled LAZILY,
+    // on the first sampled call, so a greedy-only session never pays for them. True
+    // here compiles them at create() instead, which moves that one-time cost out of
+    // the first token's latency (a caller that knows it will sample sets this). It
+    // changes no result and no kernel selection.
+    bool dsl_device_sampler{false};
     // PDL reporting request (opt_plan/03 section 2.5). Enabling PDL is a DEVICE
     // CREATION property (CUDADeviceConfigExt::enable_programmatic_stream_serialization,
     // set by the CLI before the device exists), so this flag only tells the engine
@@ -374,6 +525,31 @@ bool dsl_rmsnorm_reg{true};
       // Keep the LM head 8-bit in a W4 session (quality: it is the most sensitive
       // matrix). True uses the FP8 partner of token_embd; requires the dual copy.
       bool dsl_w4_lm_head_8bit{true};
+
+    // ---- HYBRID PREFIX / KV CACHE REUSE (plan P3-1) -------------------------
+    // Enable prefix-cache reuse ACROSS prefill() / prefill_device_sampled() calls of
+    // ONE session. Qwen3.5-4B is a hybrid model: positions 0..P-1 of the sparse
+    // full-attention KV cache stay valid as long as _kv_cache.reset() has not run,
+    // while the 24 GDN recurrent states and the 24 conv rings are overwritten
+    // in-place as tokens advance. Reuse therefore needs a HOST-RAM copy of those 48
+    // device buffers ("checkpoint") plus the exact prompt token prefix; the KV
+    // positions themselves are never copied (they live on the device until a reset).
+    // A second prefill whose prompt shares a prefix with the live session (or with a
+    // saved checkpoint) then only computes the suffix, which is what makes
+    // multi-turn chat and repeated prompts cheap.
+    // FALSE is the default and keeps the historical single-shot behaviour BY
+    // CONSTRUCTION: reset() + full prefill, no host mirror, no checkpoint, no extra
+    // command, no extra page (the mirror updates in decode are guarded by this flag).
+    bool prefix_cache_reuse{false};
+    // Save an intermediate checkpoint every `stride` tokens during a LONG prefill
+    // (multiples of the stride; rounded up to 64 when an FP8 KV cache is active,
+    // because the FP8 online-scale append owns a whole 64-position block). 0
+    // disables intermediate checkpoints and keeps only the end-of-prefill one.
+    uint32_t prefix_checkpoint_stride{256u};
+    // Maximum number of saved checkpoints (host RAM). The oldest is evicted first
+    // (FIFO). Each GDN + conv checkpoint is ~50.25 MiB of host RAM and ZERO extra
+    // VRAM; 0 disables checkpointing entirely (live-session reuse still works).
+    uint32_t prefix_cache_max_checkpoints{8u};
   };
 
 // PDL (programmatic dependent launch) STATE, reported so a log states what the
@@ -423,6 +599,11 @@ struct QwenEngineInfo {
     uint32_t prefill_chunk_backend_limit{0};
     uint32_t prefill_chunk_selected{0};
     uint32_t prefill_chunks{0};
+    // Plan P0-3: TRUE when the adaptive rule above ran the LARGE-chunk policy (one
+    // chunk up to the ceiling: the CUDA native tensor-core GEMM path without GD
+    // WY/UT) instead of the small-chunk fallback. False while adaptive chunking is
+    // off and until a prefill ran.
+    bool prefill_chunk_large{false};
     // Configured logical KV payload + fixed GDN state bytes. Sparse alignment
     // padding and time-varying physical residency are allocator properties.
     uint64_t cache_bytes{0};
@@ -484,8 +665,16 @@ struct QwenEngineInfo {
     // updates, which the static schedule never performs: an argument-invariant
     // body means the expected reading is steps == decode launches and
     // updates == 0.
-      uint64_t cuda_graph_steps{0};
-      uint64_t cuda_graph_updates{0};
+uint64_t cuda_graph_steps{0};
+        uint64_t cuda_graph_updates{0};
+        // Vulkan static replay graph (phase 3C), the VK twin of the pair above:
+        // `vk_replay_available` is "this session hosts a `VulkanReplayExt` and asked
+        // for the static decode graph" (so "not a VK session" stays distinguishable
+        // from "requested but the extension is missing"), and `vk_replay_steps` counts
+        // the SUCCESSFUL bare replays, i.e. the tokens that were served by the
+        // recorded graph instead of a fresh host encode.
+        bool vk_replay_available{false};
+        uint64_t vk_replay_steps{0};
       // CONDITIONAL WHILE chunk (opt_plan/09 N4.2). `cuda_graph_while` is the
       // SELECTED state of this session (option AND conditional-node capability AND a
       // passed instantiate/execute/zero-trip probe); `cuda_graph_while_probe` records
@@ -518,6 +707,18 @@ struct QwenEngineInfo {
       uint64_t pinned_bytes{0};
       uint64_t pinned_host_copies{0};
       luisa::string pinned_reason;
+    // ---- device sampler chain (plan P1-4) ------------------------------------
+    // `device_sampler_active` is the SELECTED state (the sampler kernels are
+    // compiled and every sampled step goes through them), `device_sampler_filtered`
+    // whether the resolved chain applies top_k/top_p (a fixed chain per session: it
+    // is decided once per uploaded parameter set, which is what lets the static decode
+    // graph keep one recorded body), `device_sampler_steps` the sampled decode steps
+    // the session actually executed and `device_sampler_reason` the selection or
+    // refusal text.
+    bool device_sampler_active{false};
+    bool device_sampler_filtered{false};
+    uint64_t device_sampler_steps{0};
+    luisa::string device_sampler_reason;
       // PDL state of the device this engine runs on (see QwenPdlStatus).
       QwenPdlStatus pdl{};
 
@@ -577,6 +778,27 @@ bool gdn_decode_fused{false};
     // 16 q / 4 kv heads; opt_plan/09 N3.2). False keeps the generic kernel
     // (--attn-prepare-model 0).
     bool attn_prepare_model{false};
+    // ---- ADJACENT-NODE FUSION CATALOGUE (plan.md P2-1) ----------------------
+    // `decode_fusion` is the SELECTED state of the catalogue (option AND at least
+    // one fusion armed). The four flags below state EXACTLY which fusions the
+    // compiled session runs, so a log can never claim a launch reduction it did not
+    // get:
+    //  * `attn_prepare_inline_bf16`: the packed BF16 KV append happens INSIDE the
+    //    model prepare kernel (word views), so no separate packed-append launch is
+    //    recorded and `kv_packed_append` stays false;
+    //  * `attn_decode_unified`: ONE static decode-attention grid serves the short
+    //    (kv_len < threshold) and the long (split-KV) arms, i.e. 2 attention
+    //    launches per layer instead of 3;
+    //  * `embedding_rmsnorm_fused`: the embedding gather, the layer-0 input RMSNorm
+    //    and the residual snapshot are one launch per forward chunk;
+    //  * `gdn_in_fused` / `attn_qkv_fused`: the multi-buffer projection kernels
+    //    above replaced their per-projection launches on every eligible layer.
+    bool decode_fusion{false};
+    bool attn_prepare_inline_bf16{false};
+    bool attn_decode_unified{false};
+    bool embedding_rmsnorm_fused{false};
+    bool gdn_in_fused{false};
+    bool attn_qkv_fused{false};
     // True when the GDN prefill schedule is chosen per prompt from the measured
     // crossover (opt_plan/09 V4 follow-up): the exact per-token recurrence for
     // short prompts, WY/UT chunk-64 above gdn_auto_threshold. False means the
@@ -596,6 +818,13 @@ bool gdn_decode_fused{false};
     // compiled and used for rows > 1, and its compile-time m tile.
     bool prefill_gemm_mt{false};
     uint32_t prefill_gemm_mt_rows{0};
+    // True when the multi-row (2..8) GEMV family (plan.md P2-2) is compiled and
+    // therefore takes every projection with 2..8 rows before the mt GEMM;
+    // `multirow_gemv_launches` counts the dispatches of the session so a report can
+    // prove the realization engaged instead of assuming it. A default-constructed
+    // record reports false/0, i.e. "no engine ever selected it".
+    bool multirow_gemv{false};
+    uint64_t multirow_gemv_launches{0};
     // True when the CUDA tensor-core prefill GEMM (NativeShaderExt CUDA_NVRTC:
     // opt_plan/09 N1a) is compiled and takes every projection with
     // rows >= native_prefill_gemm_min_rows. `jit_ms` is the measured COLD NVRTC
@@ -615,8 +844,21 @@ bool gdn_decode_fused{false};
     uint32_t native_prefill_attn_warps{0};
     uint32_t native_prefill_attn_shared_bytes{0};
     uint32_t native_prefill_attn_min_rows{0};
-    uint64_t native_prefill_attn_launches{0};
-    double native_prefill_attn_jit_ms{0.0};
+uint64_t native_prefill_attn_launches{0};
+      double native_prefill_attn_jit_ms{0.0};
+      // CUDA TENSOR-CORE GDN PREFILL RECURRENCE (plan.md P1-2, NativeShaderExt
+      // CUDA_NVRTC, qwen/native_gdn.h). `native_gdn_active` is true when the kernel is
+      // compiled and takes every prefill chunk with rows >= native_gdn_min_rows;
+      // `native_gdn_launches` proves the realization engaged instead of assuming it,
+      // `native_gdn_jit_ms` is its measured COLD NVRTC cost at create (no disk cache),
+      // and `native_gdn_chunk` / `native_gdn_vslice` describe the compiled schedule
+      // (tokens per WY/UT chunk, value columns per block).
+      bool native_gdn_active{false};
+      uint64_t native_gdn_launches{0};
+      double native_gdn_jit_ms{0.0};
+      uint32_t native_gdn_chunk{0};
+      uint32_t native_gdn_vslice{0};
+      uint32_t native_gdn_min_rows{0};
     bool native_prefill_gemm{false};
     uint32_t native_prefill_gemm_min_rows{0};
     uint32_t native_prefill_gemm_block_m{0};
@@ -624,6 +866,67 @@ bool gdn_decode_fused{false};
     uint32_t native_prefill_gemm_block_k{0};
     uint64_t native_prefill_gemm_launches{0};
     double native_prefill_gemm_jit_ms{0.0};
+    // Q8_0 prefill realizations (plan P0-1): the modes COMPILED at create, in
+    // compile order (`auto` never appears: it resolves to the measured winner at
+    // create, and this list names the kernels that were compiled), and the mode the
+    // last Q8_0 prefill dispatch of the session actually ran. Both are empty/`auto`
+    // for a BF16/FP8 session, whose single realization is named by
+    // native_prefill_gemm_block_m/n instead.
+    luisa::vector<luisa::string> native_q8_modes;
+    luisa::string native_q8_last_mode;
+uint64_t native_q8_dp4a_launches{0};
+  uint64_t native_q8_int8_mma_launches{0};
+  uint64_t native_q8_widen_launches{0};
+  // ---- Vulkan matrix cores (plan P0-2) -----------------------------------
+  // VK COOPERATIVE-MATRIX prefill GEMM (qwen/vk_coopmat_gemm.h). `vk_coopmat` is
+  // true ONLY when the object is compiled and takes every eligible prefill
+  // projection (rows >= vk_coopmat_min_rows, N >= vk_coopmat_min_columns); the
+  // tile/format/jit fields describe the compiled kernel and `launches` proves it
+  // engaged. `vk_coopmat_format` is the weight realization it was compiled for
+  // ("bf16"/"fp8_e4m3"/"q8_0"), and `vk_coopmat_q8_widen` states that the Q8_0
+  // realization is the BF16-widened one (no activation quantization).
+  // `vk_dp4a` is true when the DP4A MT prefill GEMM is compiled for Q8_0 and
+  // `vk_dot4x8` records that the device enabled VK_KHR_shader_integer_dot_product,
+  // i.e. that the instruction is native rather than emulated.
+  bool vk_coopmat{false};
+  uint32_t vk_coopmat_block_m{0};
+  uint32_t vk_coopmat_block_n{0};
+  uint32_t vk_coopmat_block_k{0};
+  uint32_t vk_coopmat_warps{0};
+  uint32_t vk_coopmat_min_rows{0};
+  uint32_t vk_coopmat_min_columns{0};
+  luisa::string vk_coopmat_format;
+  bool vk_coopmat_q8_widen{false};
+  uint64_t vk_coopmat_launches{0};
+    double vk_coopmat_jit_ms{0.0};
+    // VK COOPERATIVE-MATRIX prefill ATTENTION (qwen/vk_coopmat_attn.h, plan.md P1-1).
+    // `vk_coopmat_attn` is true ONLY when the object is compiled; every prefill attention
+    // dispatch with rows >= vk_coopmat_attn_min_rows then takes it and
+    // `vk_coopmat_attn_launches` proves it engaged. The bucket fields describe the
+    // measured S table the dispatch uses and `vk_coopmat_attn_jit_ms` is the cold compile
+    // cost of all its specializations.
+    bool vk_coopmat_attn{false};
+    uint32_t vk_coopmat_attn_buckets{0};
+    uint32_t vk_coopmat_attn_min_rows{0};
+    uint32_t vk_coopmat_attn_q_tile{0};
+    uint32_t vk_coopmat_attn_kv_tile{0};
+    uint32_t vk_coopmat_attn_heads_per_block{0};
+    uint32_t vk_coopmat_attn_shared_bytes{0};
+    uint64_t vk_coopmat_attn_launches{0};
+    double vk_coopmat_attn_jit_ms{0.0};
+  bool vk_dp4a{false};
+  uint64_t vk_dp4a_launches{0};
+  bool vk_dot4x8{false};
+    // FUSED FFN gate+up prefill GEMM with the SwiGLU epilogue (plan.md P1-3).
+    // `active` is true only when the selected prefill accelerator actually COMPILED
+    // its fused kernel (QwenNativeGemm / QwenVkCoopmatGemm::has_swiglu()), i.e. when
+    // every eligible FFN block of a prefill chunk really took the 1-launch path;
+    // `launches` counts those dispatches, so per prefill chunk it is the number of
+    // FFN layers and the 2 GEMM launches + 1 SwiGLU launch per layer that did NOT
+    // happen are exactly `2 * launches`. A zero `launches` with `active == true` means
+    // no prefill chunk was long enough to reach the fused row floor.
+    bool fused_ffn_prefill_active{false};
+    uint64_t fused_ffn_prefill_launches{0};
     // EXPERIMENTAL CUDA native-Tile typed-FP8 prefill GEMM (QwenEngineOptions::
     // cuda_tile_fp8_prefill, src/qwen/qwen/cuda_tile_gemm.h). `selected` is true
     // ONLY when the caller opted in AND the helper's create-time gate (backend cuda,
@@ -678,6 +981,25 @@ bool gdn_decode_fused{false};
     // Carried here so a benchmark log is self-describing: "the accelerator did
     // not help" stays distinguishable from "the accelerator never engaged".
     QwenBackendCaps caps{};
+
+    // ---- HYBRID PREFIX / KV CACHE REUSE (plan P3-1) -------------------------
+    // `active` is the SELECTED state (the option was requested at create time and the
+    // executor implements it). The counters are session data and stay 0 while the
+    // feature is off, so a log can never claim a reuse that never happened:
+    //  * hits/misses  -- prefills served with reuse_len > 0 / with a full recompute;
+    //  * reused_tokens -- prompt tokens whose GDN/conv state was reused;
+    //  * computed_tokens -- prompt tokens actually forwarded;
+    //  * last_reused -- reuse_len of the LAST prefill (0 = full prefill);
+    //  * checkpoints -- saved host checkpoints right now;
+    //  * host_bytes -- exact host RAM those checkpoints hold.
+    bool prefix_cache_reuse{false};
+    uint64_t prefix_cache_hits{0};
+    uint64_t prefix_cache_misses{0};
+    uint64_t prefix_cache_reused_tokens{0};
+    uint64_t prefix_cache_computed_tokens{0};
+    uint32_t prefix_cache_last_reused{0};
+    uint32_t prefix_cache_checkpoints{0};
+    uint64_t prefix_cache_host_bytes{0};
 };
 
 // Result of one chunked device-greedy decode call (see
@@ -692,6 +1014,10 @@ struct QwenChunkResult {
     bool fallback{false};   // served by per-token launches (WHILE unavailable)
     [[nodiscard]] luisa::string summary() const noexcept;
 };
+
+// Declared below (with the host reference sampler); the device-sampler virtuals on
+// QwenEngine only ever take it by reference.
+struct QwenSampleOptions;
 
 class QwenEngine;
 
@@ -764,6 +1090,43 @@ public:
                                "chunked device greedy decode is not supported");
       }
 
+        // ---- device-side sampler chain (plan P1-4) ---------------------------
+        // Sampled decode with the SAME bounded readback as greedy: the token id and
+        // a status word are produced on the device and written into the decode
+        // history, so a temperature step never downloads the logits (993 KB at the
+        // Qwen3.5-4B vocabulary). The chain is temperature + min_p + top_k + top_p +
+        // SplitMix64, resolved on the device with a zero-atomic radix select, so it
+        // is bit-reproducible on CUDA, Vulkan and DX12 and its launch list has a
+        // FIXED shape that can be recorded into a static graph.
+        [[nodiscard]] virtual bool supports_device_sampled_decode() const noexcept { return false; }
+        // One sampled decode step. `input_token == nullptr` consumes the previous
+        // device selection (the in-flight contract of decode_device_greedy).
+        // `options` must have a positive temperature (temperature 0 is the greedy
+        // path) and is validated with validate_qwen_sample_options.
+        [[nodiscard]] virtual Status decode_device_sampled(compute::Stream &, const uint32_t *,
+                                                           uint32_t, const QwenSampleOptions &,
+                                                           uint64_t) {
+            return Status::error(StatusCode::unsupported, "device sampled decode is not supported");
+        }
+        // Reads back a completed range of sampled tokens PLUS the sampler status word
+        // (size * 4 B + 4 B) and fails closed when the device rejected the step
+        // (NaN logit, zero mass, invalid parameters).
+        [[nodiscard]] virtual Status download_device_sampled(compute::Stream &, uint32_t,
+                                                             luisa::span<uint32_t>) {
+            return Status::error(StatusCode::unsupported, "device sampled download is not supported");
+        }
+        // Prefill + the device sampler for token 0. Identical to prefill() followed by
+        // `qwen_sample(logits, ...)` + a decode_device_sampled() for token 1, except
+        // that only the sampled token and its status word cross the bus (8 B) instead
+        // of the whole logits vector (993 KB).
+        [[nodiscard]] virtual Result<uint32_t> prefill_device_sampled(compute::Stream &,
+                                                                     luisa::span<const uint32_t>,
+                                                                     const QwenSampleOptions &,
+                                                                     uint64_t) {
+            return Result<uint32_t>::failure(StatusCode::unsupported,
+                                             "device sampled prefill is not supported");
+        }
+
 
     // ---- calibration-only mode (opt_plan/05 section 3 item 2) ----------------
     // While enabled, the executor records ONE squared-activation accumulation per
@@ -795,9 +1158,83 @@ public:
         return nullptr;
     }
 
+    // ---- hybrid prefix cache (plan P3-1) ------------------------------------
+    // Drop every saved GDN/conv checkpoint (host RAM) and keep the live session.
+    // The KV cache and the current GDN state are untouched, so the session keeps
+    // running; only future reuse of an EARLIER prefix is forgotten. A no-op (and
+    // `success`) for an executor without the feature.
+    [[nodiscard]] virtual Status clear_prefix_cache() noexcept { return Status::success(); }
+    // Roll the session back to `pos` tokens using a saved checkpoint (GDN states,
+    // conv rings, FP8 KV block scales and, when the checkpoint carries them, the
+    // logits of position pos-1). pos == 0 resets the session. Unexecuted by
+    // default: an executor that cannot restore the hybrid state FAILS CLOSED
+    // instead of pretending the session was truncated.
+    [[nodiscard]] virtual Status truncate_to(compute::Stream &, uint32_t) {
+        return Status::error(StatusCode::unsupported,
+                             "prefix truncation is not implemented by this executor");
+    }
+
 protected:
     QwenEngine() noexcept = default;
 };
+
+// ---------------------------------------------------------------------------
+// Hybrid prefix-cache REUSE PLANNING (plan P3-1) -- host-only, device-free.
+//
+// The DSL executor and the unit tests share this one decision procedure, so the
+// rules (live exact hit, live append, checkpoint exact hit, checkpoint partial
+// reuse, the FP8 64-alignment gate and the miss fallback) are verified
+// exhaustively without a GPU.
+// ---------------------------------------------------------------------------
+// Longest common prefix of two token spans (0 when either is empty).
+[[nodiscard]] uint32_t qwen_prefix_lcp_length(luisa::span<const uint32_t> a,
+                                              luisa::span<const uint32_t> b) noexcept;
+
+// One saved checkpoint as the planner sees it: its epoch (a KV reset invalidates
+// every checkpoint), its position, whether it carries the logits of that
+// position, and the exact prompt token prefix it was taken on.
+struct QwenPrefixCheckpointView {
+    uint64_t kv_epoch{0};
+    uint32_t position{0};
+    bool has_logits{false};
+    luisa::span<const uint32_t> tokens;
+};
+
+// The live session plus the request. `live_usable` is the executor's own
+// consistency gate (_has_session && token mirror valid && no in-flight slot
+// backfill outstanding && mirror length == position && position > 0);
+// `live_tokens` is that mirror and `live_position` the session position.
+struct QwenPrefixReuseRequest {
+    uint64_t kv_epoch{0};
+    uint32_t total{0};// prompt length of THIS prefill
+    bool fp8_kv{false};
+    bool live_usable{false};
+    uint32_t live_position{0};
+    luisa::span<const uint32_t> live_tokens;
+    // Position whose logits are currently resident in the engine (UINT32_MAX when
+    // they do not correspond to the end of the live token mirror).
+    uint32_t logits_position{UINT32_MAX};
+    luisa::span<const uint32_t> prompt;
+};
+
+// The plan. `reuse_len` is the number of leading prompt tokens whose hybrid state
+// (KV positions + GDN recurrent/conv state) is already correct on the device;
+// `exact_hit` says the logits of the last prompt token are already resident or
+// can be restored, so no forward pass is needed at all; `restore` says which
+// checkpoint the executor must upload before computing the suffix (and whether
+// its logits come with it).
+struct QwenPrefixReusePlan {
+    uint32_t reuse_len{0};
+    bool exact_hit{false};
+    bool live_exact{false};
+    bool live_append{false};
+    bool restore{false};
+    uint32_t checkpoint_index{UINT32_MAX};
+    bool restore_logits{false};
+};
+[[nodiscard]] QwenPrefixReusePlan qwen_plan_prefix_reuse(
+    const QwenPrefixReuseRequest &request,
+    luisa::span<const QwenPrefixCheckpointView> checkpoints) noexcept;
 
 // Host greedy selection with deterministic lowest-index tie breaking. Kept
 // outside the operators so all four variants share exactly the same sampler.
@@ -808,10 +1245,35 @@ protected:
 // `draw_index` is the absolute generated-token index, not a decode-call count:
 // counter-based SplitMix64 randomness therefore stays reproducible across
 // prefill chunking and speculative replay. No mutable RNG state is required.
+//
+// The sampler CHAIN (plan P1-4) is, in this order and on the SURVIVING set:
+//   1. temperature  -- p_i ∝ exp((l_i - max_logit) / T);
+//   2. min_p        -- keep i iff p_i >= min_p * p_argmax, equivalently
+//                      l_i >= max_logit + T * log(min_p) (the argmax always
+//                      survives, and min_p == 1 keeps exactly the max-tied set);
+//   3. top_k        -- keep the top_k highest-logit survivors (deterministic
+//                      lowest-index tie break at the k-th value);
+//   4. top_p        -- sort the survivors by (logit desc, index asc), normalize
+//                      their weights and keep the smallest prefix whose
+//                      cumulative probability is >= top_p (always >= 1 token).
+// The categorical draw then uses uniform_open01(seed, draw_index) over the
+// final set. The DEFAULTS disable every filter, in which case this function is
+// bit-identical to the pre-P1-4 reference (index-order cumulative scan over the
+// whole vocabulary), so existing callers and recorded outputs are unchanged.
 struct QwenSampleOptions {
     float temperature{0.0f};
+    uint32_t top_k{0u};  // 0 = disabled (full vocab)
+    float top_p{1.0f};   // 1.0 = disabled; (0, 1] nucleus cutoff
+    float min_p{0.0f};   // 0.0 = disabled; [0, 1] relative-to-max cutoff
     uint64_t seed{0x51f15eED1234abcdull};
 };
+// Fail-closed validation of the filter parameters (temperature finite and >= 0,
+// top_p finite in (0, 1], min_p finite in [0, 1]). `top_k` is accepted as any
+// value and simply clamps to the vocabulary size. Returns a Status whose
+// `detail` names the offending field; `qwen_sample` applies the same rules, so
+// a caller that validates up front produces the same accept/reject decision as
+// the sampler itself (and as the device-side sampler chain).
+[[nodiscard]] Status validate_qwen_sample_options(const QwenSampleOptions &options) noexcept;
 [[nodiscard]] Result<uint32_t> qwen_sample(
     luisa::span<const float> logits, const QwenSampleOptions &options,
     uint64_t draw_index) noexcept;

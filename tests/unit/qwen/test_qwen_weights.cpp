@@ -2447,6 +2447,84 @@ void test_projection_pack_manifest() {
     }
 }
 
+// P3-3: the parallel Q8_0 ABI packer must be BIT-IDENTICAL to the serial packer.
+// A large block stream (above the 8192-block split threshold, so the up-to-four
+// worker threads really run) and a block count that does not divide evenly are
+// compared word for word and scale for scale against pack_q8_0_blocks; the
+// rejected geometries must still fail closed.
+void test_q8_0_parallel_pack() {
+    constexpr uint64_t kBlocks = 20003u;// above the 8192 threshold, uneven split
+    luisa::vector<std::byte> raw(static_cast<size_t>(kBlocks * kQ8_0BlockBytes));
+    for (uint64_t b = 0; b < kBlocks; ++b) {
+        // A deterministic scale (positive FP16 codes) and every int8 code value.
+        const uint16_t scale_fp16 = static_cast<uint16_t>(0x2000u + (b % 1024u));
+        raw[static_cast<size_t>(b * kQ8_0BlockBytes)] = static_cast<std::byte>(scale_fp16 & 0xffu);
+        raw[static_cast<size_t>(b * kQ8_0BlockBytes + 1u)] = static_cast<std::byte>(scale_fp16 >> 8u);
+        for (uint64_t i = 0; i < kQ8_0BlockSize; ++i) {
+            const auto code = static_cast<uint8_t>((b * 7u + i * 13u) & 0xffu);
+            raw[static_cast<size_t>(b * kQ8_0BlockBytes + 2u + i)] = static_cast<std::byte>(code);
+        }
+    }
+    const uint64_t words = kBlocks * (kQ8_0BlockSize / 4u);
+    luisa::vector<uint32_t> serial_words(static_cast<size_t>(words), 0u);
+    luisa::vector<float> serial_scales(static_cast<size_t>(kBlocks), 0.0f);
+    expect(pack_q8_0_blocks(raw, kBlocks * kQ8_0BlockSize, serial_words, serial_scales).ok());
+    luisa::vector<uint32_t> parallel_words(static_cast<size_t>(words), 0u);
+    luisa::vector<float> parallel_scales(static_cast<size_t>(kBlocks), 0.0f);
+    expect(pack_q8_0_blocks_parallel(raw, kBlocks, parallel_words, parallel_scales).ok());
+    // Bit-identical words and scales (the split is block-aligned and disjoint).
+    expect(std::memcmp(serial_words.data(), parallel_words.data(),
+                       serial_words.size_bytes()) == 0);
+    expect(std::memcmp(serial_scales.data(), parallel_scales.data(),
+                       serial_scales.size_bytes()) == 0);
+    // It is also a byte copy of the checkpoint codes and an exact scale widening,
+    // exactly like the serial packer (no re-quantization on either path).
+    for (uint64_t b = 0; b < kBlocks; b += 997u) {
+        uint16_t bits;
+        std::memcpy(&bits, raw.data() + b * kQ8_0BlockBytes, 2u);
+        expect(parallel_scales[static_cast<size_t>(b)] == fp16_to_f32(bits));
+        for (uint64_t i = 0; i < kQ8_0BlockSize; i += 5u) {
+            const uint32_t want = static_cast<uint32_t>(
+                static_cast<uint8_t>(raw[static_cast<size_t>(b * kQ8_0BlockBytes + 2u + i)]));
+            const uint32_t got =
+                (parallel_words[static_cast<size_t>(b * 8u + i / 4u)] >> (8u * (i % 4u))) & 0xffu;
+            expect(got == want);
+        }
+    }
+    // Small counts (below the split threshold) take the serial route and still match.
+    constexpr uint64_t kSmall = 37u;
+    luisa::vector<uint32_t> small_serial(static_cast<size_t>(kSmall * 8u), 0u);
+    luisa::vector<float> small_scales_serial(static_cast<size_t>(kSmall), 0.f);
+    luisa::vector<uint32_t> small_parallel(static_cast<size_t>(kSmall * 8u), 0u);
+    luisa::vector<float> small_scales_parallel(static_cast<size_t>(kSmall), 0.f);
+    const auto small_raw = luisa::span<const std::byte>{
+        raw.data(), static_cast<size_t>(kSmall * kQ8_0BlockBytes)};
+    expect(pack_q8_0_blocks(small_raw, kSmall * kQ8_0BlockSize,
+                            luisa::span<uint32_t>{small_serial.data(), small_serial.size()},
+                            luisa::span<float>{small_scales_serial.data(), small_scales_serial.size()})
+               .ok());
+    expect(pack_q8_0_blocks_parallel(small_raw, kSmall,
+                                     luisa::span<uint32_t>{small_parallel.data(), small_parallel.size()},
+                                     luisa::span<float>{small_scales_parallel.data(), small_scales_parallel.size()})
+               .ok());
+    expect(std::memcmp(small_serial.data(), small_parallel.data(),
+                       small_serial.size_bytes()) == 0);
+    expect(std::memcmp(small_scales_serial.data(), small_scales_parallel.data(),
+                       small_scales_serial.size_bytes()) == 0);
+    // Fail-closed geometries: truncated payload, wrong word/scale extents, zero blocks.
+    expect(pack_q8_0_blocks_parallel(luisa::span<const std::byte>{raw.data(), raw.size() - 1u},
+                                     kBlocks, parallel_words, parallel_scales)
+               .ok() == false);
+    expect(pack_q8_0_blocks_parallel(raw, kBlocks,
+                                     luisa::span<uint32_t>{parallel_words.data(), parallel_words.size() - 1u},
+                                     parallel_scales)
+               .ok() == false);
+    expect(pack_q8_0_blocks_parallel(raw, kBlocks, parallel_words,
+                                     luisa::span<float>{parallel_scales.data(), parallel_scales.size() - 1u})
+               .ok() == false);
+    expect(pack_q8_0_blocks_parallel({}, 0u, {}, {}).ok());
+}
+
 static auto test_qwen_weights_registration = [] {
     "qwen_bf16_codec"_test = [] { test_bf16_codec(); };
     "qwen_fp8_codec"_test = [] { test_fp8_codec(); };
@@ -2464,6 +2542,7 @@ static auto test_qwen_weights_registration = [] {
     "qwen_w4_importance_weighting"_test = [] { test_w4_importance_weighting(); };
     "qwen_w4_importance_file"_test = [] { test_w4_importance_file(); };
     "qwen_w4_importance_pack"_test = [] { test_w4_importance_aware_pack(); };
+    "qwen_q8_0_parallel_pack"_test = [] { test_q8_0_parallel_pack(); };
     return 0;
 }();
 

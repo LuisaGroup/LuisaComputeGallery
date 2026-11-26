@@ -342,4 +342,40 @@ struct W4PackStats {
 [[nodiscard]] Result<WeightStorage> classify_w4_pack_storage(
     luisa::string_view name, luisa::span<const uint64_t> dims, uint32_t group) noexcept;
 
+// ---------------------------------------------------------------------------
+// Q8_0 PREFILL REALIZATION SELECTOR (plan P0-1). Lives in this host-only header
+// because the public engine options and the CUDA native-shader GEMM
+// (qwen/native_gemm.h, namespace dsl) must agree on ONE enum without dragging the
+// DSL headers into every engine translation unit. `dsl` re-exports these three
+// names, so `dsl::QwenNativeQ8Mode` and the unqualified engine spelling are the
+// same type.
+//
+// All three realizations consume the stored Q8_0 buffer verbatim (4 SIGNED int8
+// codes per uint32 word, low byte first, plus the exact FP32 32-element block
+// scale per row) and accumulate in FP32:
+//   * bf16_widen : the codes are widened (and scaled) into the BF16 shared tile,
+//                  i.e. the BF16 mma pipeline unchanged; NO activation
+//                  quantization, so the numerics are the dsl-bf16 arm's,
+//   * int8_mma   : mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 with the
+//                  activation quantized to signed int8 per 32-element block
+//                  (Q8_1-like) on the device; the large-batch realization,
+//   * dp4a       : dp4a.s32.s32 over the words of a block on a fixed 64-row
+//                  tile; the small-batch realization.
+// `automatic` compiles the MEASURED winner (the widened-BF16 arm: it beats the
+// int8 tensor-core and dp4a arms at every measured row count on sm_89, see
+// qwen_native_q8_auto_mode in qwen/native_gemm.h); an explicit mode compiles
+// exactly that one realization (A/B measurement, CLI
+// --q8-prefill-mode auto|bf16|dp4a|int8).
+// --q8-prefill-mode auto|bf16|dp4a|int8).
+enum class QwenNativeQ8Mode : uint32_t {
+    automatic = 0,  // int8_mma above the dp4a row ceiling, dp4a at or below it
+    bf16_widen = 1, // int8 codes widened+scaled into the BF16 shared tile
+    dp4a = 2,       // dp4a.s32.s32 over the eight words of a 32-element block
+    int8_mma = 3,   // mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+};
+[[nodiscard]] luisa::string_view qwen_native_q8_mode_name(QwenNativeQ8Mode mode) noexcept;
+// CLI / test parser: "auto" ("automatic"), "bf16" ("bf16_widen", "widen"),
+// "dp4a", "int8" ("int8_mma", "mma"). Anything else fails closed.
+[[nodiscard]] Result<QwenNativeQ8Mode> parse_qwen_native_q8_mode(luisa::string_view name) noexcept;
+
 }// namespace luisa::qwen

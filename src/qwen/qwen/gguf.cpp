@@ -12,6 +12,23 @@
 #include <unistd.h>
 #endif
 
+// Read-only memory mapping (P3-3). <windows.h> stays in THIS translation unit
+// (with the lean/nominmax pair that keeps it from redefining min/max); the header
+// only ever stores opaque HANDLE slots.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
+
 namespace luisa::qwen {
 namespace {
 
@@ -29,6 +46,80 @@ namespace {
         return Result<uint64_t>::failure(StatusCode::io_error, "cannot query GGUF file size", "file");
     }
     return Result<uint64_t>::success(static_cast<uint64_t>(size));
+#endif
+}
+
+// Read-only mapping of one whole file. `data == nullptr` means the mapping failed
+// and every handle is already closed, so the caller can fall back to std::FILE*
+// without leaking an OS handle. The handles are opaque (void*) so <windows.h>
+// stays out of gguf.h.
+struct MappedFile {
+    const std::byte *data{nullptr};
+    uint64_t size{0};
+#ifdef _WIN32
+    void *file{nullptr};   // HANDLE of the open file
+    void *mapping{nullptr};// HANDLE of the file mapping object
+#else
+    int fd{-1};
+    size_t map_size{0};
+#endif
+};
+
+[[nodiscard]] MappedFile map_file_read_only(const luisa::filesystem::path &path) noexcept {
+    MappedFile out;
+#ifdef _WIN32
+    // Sharing is READ+WRITE+DELETE on purpose: the stdio reader this replaces put no
+    // mandatory lock on the file, so a caller (a test fixture, an offline packer, the
+    // tokenizer self-test that rewrites its fixture) MUST still be able to rewrite or
+    // delete the path while a reader is open on it. FILE_SHARE_READ alone makes that
+    // rewrite fail with a sharing violation and would silently leave the reader on
+    // stale bytes.
+    const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                                      nullptr);
+    if (file == INVALID_HANDLE_VALUE) { return out; }
+    LARGE_INTEGER file_size{};
+    if (!::GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0) {
+        ::CloseHandle(file);
+        return out;
+    }
+    const HANDLE mapping = ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (mapping == nullptr) {
+        ::CloseHandle(file);
+        return out;
+    }
+    void *view = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    if (view == nullptr) {
+        ::CloseHandle(mapping);
+        ::CloseHandle(file);
+        return out;
+    }
+    out.data = static_cast<const std::byte *>(view);
+    out.size = static_cast<uint64_t>(file_size.QuadPart);
+    out.file = file;
+    out.mapping = mapping;
+    return out;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { return out; }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return out;
+    }
+    const auto map_size = static_cast<size_t>(st.st_size);
+    void *view = ::mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (view == MAP_FAILED) {
+        ::close(fd);
+        return out;
+    }
+    out.data = static_cast<const std::byte *>(view);
+    out.size = static_cast<uint64_t>(map_size);
+    out.fd = fd;
+    out.map_size = map_size;
+    return out;
 #endif
 }
 
@@ -50,6 +141,9 @@ struct Cursor {
     std::FILE *file{nullptr};
     uint64_t file_size{0};
     uint64_t pos{0};
+    // Read-only mapping base (P3-3). When non-null the cursor reads straight out
+    // of it: no fread, no file-position state.
+    const std::byte *mapped{nullptr};
 
     [[nodiscard]] Status read(luisa::span<std::byte> out) {
         uint64_t end = 0;
@@ -57,6 +151,11 @@ struct Cursor {
             return Status::error(StatusCode::io_error, "GGUF header truncated", "file");
         }
         if (out.empty()) { return Status::success(); }
+        if (mapped != nullptr) {
+            std::memcpy(out.data(), mapped + pos, out.size());
+            pos = end;
+            return Status::success();
+        }
         if (std::fread(out.data(), 1u, out.size(), file) != out.size()) {
             return Status::error(StatusCode::io_error, "GGUF header read failed", "file");
         }
@@ -290,6 +389,16 @@ struct Cursor {
 void GgufReaderDeleter::operator()(GgufReader *reader) const noexcept { delete reader; }
 
 GgufReader::~GgufReader() noexcept {
+    // Unmap first: the view must be released before the mapping object and the
+    // file handle it was created from.
+#ifdef _WIN32
+    if (_mapped != nullptr) { ::UnmapViewOfFile(_mapped); }
+    if (_win_mapping != nullptr) { ::CloseHandle(static_cast<HANDLE>(_win_mapping)); }
+    if (_win_file != nullptr) { ::CloseHandle(static_cast<HANDLE>(_win_file)); }
+#else
+    if (_mapped != nullptr) { ::munmap(const_cast<std::byte *>(_mapped), _posix_map_size); }
+    if (_posix_fd >= 0) { ::close(_posix_fd); }
+#endif
     if (_file != nullptr) { std::fclose(_file); }
 }
 
@@ -299,6 +408,12 @@ GgufReader::~GgufReader() noexcept {
         return Status::error(StatusCode::io_error, "GGUF payload read out of bounds", "file");
     }
     if (out.empty()) { return Status::success(); }
+    // Mapped reader: a bounds-checked copy out of the read-only view. There is no
+    // file-position state, so concurrent payload reads are safe.
+    if (_mapped != nullptr) {
+        std::memcpy(out.data(), _mapped + offset, out.size());
+        return Status::success();
+    }
     if (auto s = seek_to(_file, offset); !s.ok()) { return s; }
     if (std::fread(out.data(), 1u, out.size(), _file) != out.size()) {
         return Status::error(StatusCode::io_error, "GGUF payload read failed", "file");
@@ -306,29 +421,62 @@ GgufReader::~GgufReader() noexcept {
     return Status::success();
 }
 
-[[nodiscard]] Result<luisa::unique_ptr<GgufReader, GgufReaderDeleter>>
-GgufReader::open(const luisa::filesystem::path &path) {
-    using ReaderPtr = luisa::unique_ptr<GgufReader, GgufReaderDeleter>;
-    std::FILE *file = nullptr;
-#ifdef _WIN32
-    file = _wfopen(path.c_str(), L"rb");
-#else
-    file = std::fopen(path.c_str(), "rb");
-#endif
-    if (file == nullptr) {
-        return Result<ReaderPtr>::failure(StatusCode::io_error, "cannot open GGUF file",
-                                          luisa::string{path.string()});
-    }
-    auto size = file_size_of(file);
-    if (!size.ok()) {
-        std::fclose(file);
-        return Result<ReaderPtr>::failure(std::move(size.status));
-    }
-    ReaderPtr reader{new GgufReader{}};
-    reader->_file = file;
-    reader->_file_size = *size.value;
+[[nodiscard]] luisa::span<const std::byte>
+GgufReader::mapped_bytes(uint64_t offset, uint64_t size) const noexcept {
+    if (_mapped == nullptr) { return {}; }
+    uint64_t end = 0;
+    // Overflow and out-of-file ranges fail closed with an empty span, never a
+    // truncated view.
+    if (!checked_add(offset, size, end) || end > _file_size) { return {}; }
+    if (size > static_cast<uint64_t>(SIZE_MAX)) { return {}; }
+    return luisa::span<const std::byte>{_mapped + offset, static_cast<size_t>(size)};
+}
 
-    Cursor cur{file, *size.value, 0};
+[[nodiscard]] luisa::span<const std::byte>
+GgufReader::mapped_tensor_bytes(const GgufTensorInfo &tensor) const noexcept {
+    return mapped_bytes(tensor.data_offset, tensor.data_size);
+}
+
+[[nodiscard]] Result<luisa::unique_ptr<GgufReader, GgufReaderDeleter>>
+GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
+    using ReaderPtr = luisa::unique_ptr<GgufReader, GgufReaderDeleter>;
+    ReaderPtr reader{new GgufReader{}};
+    // ---- P3-3: read-only mapping first (falls back to std::FILE* cleanly) ----
+    if (use_mmap) {
+        auto mapped = map_file_read_only(path);
+        if (mapped.data != nullptr) {
+            reader->_mapped = mapped.data;
+            reader->_file_size = mapped.size;
+#ifdef _WIN32
+            reader->_win_file = mapped.file;
+            reader->_win_mapping = mapped.mapping;
+#else
+            reader->_posix_fd = mapped.fd;
+            reader->_posix_map_size = mapped.map_size;
+#endif
+        }
+    }
+    std::FILE *file = nullptr;
+    if (reader->_mapped == nullptr) {
+#ifdef _WIN32
+        file = _wfopen(path.c_str(), L"rb");
+#else
+        file = std::fopen(path.c_str(), "rb");
+#endif
+        if (file == nullptr) {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "cannot open GGUF file",
+                                              luisa::string{path.string()});
+        }
+        auto size = file_size_of(file);
+        if (!size.ok()) {
+            std::fclose(file);
+            return Result<ReaderPtr>::failure(std::move(size.status));
+        }
+        reader->_file = file;
+        reader->_file_size = *size.value;
+    }
+
+    Cursor cur{file, reader->_file_size, 0, reader->_mapped};
     // Magic "GGUF" + version.
     auto magic = cur.scalar<uint32_t>();
     if (!magic.ok()) { return Result<ReaderPtr>::failure(std::move(magic.status)); }
@@ -450,7 +598,8 @@ GgufReader::open(const luisa::filesystem::path &path) {
     }
     // Data section starts at the next alignment boundary after the header.
     uint64_t data_start = 0;
-    if (!checked_align_up(cur.pos, reader->_alignment, data_start) || data_start > *size.value) {
+    if (!checked_align_up(cur.pos, reader->_alignment, data_start) ||
+        data_start > reader->_file_size) {
         return Result<ReaderPtr>::failure(StatusCode::io_error,
                                           "GGUF data section start out of bounds", "alignment");
     }
@@ -459,7 +608,7 @@ GgufReader::open(const luisa::filesystem::path &path) {
     for (auto &t : reader->_tensors) {
         uint64_t abs = 0, end = 0;
         if (!checked_add(data_start, t.data_offset, abs) ||
-            !checked_add(abs, t.data_size, end) || end > *size.value) {
+            !checked_add(abs, t.data_size, end) || end > reader->_file_size) {
             return Result<ReaderPtr>::failure(StatusCode::io_error,
                                               "GGUF tensor payload out of file bounds", t.name);
         }

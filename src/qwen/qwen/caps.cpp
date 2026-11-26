@@ -190,6 +190,31 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
         caps.cooperative_vector_config_count = cooperative.vector_config_count;
         caps.cooperative_matrix = cooperative.matrix_enabled;
         caps.cooperative_matrix_extension = cooperative.matrix_extension;
+        // ---- Vulkan matrix cores (plan P0-2) -------------------------------
+        // Same record, three more answers: the integer dot product feature the
+        // DP4A GEMM needs, and the two cooperative-matrix configurations a prefill
+        // GEMM can be built from. `vk_coopmat_bf16` is the CONJUNCTION the kernel
+        // has to read (extension + BF16 component type + the queried shape), not
+        // the extension bit alone.
+        caps.vk_integer_dot_product = cooperative.integer_dot_product_enabled;
+        caps.vk_coopmat_enabled =
+            cooperative.matrix_enabled && cooperative.matrix_config_count != 0u;
+        caps.vk_coopmat_config_count = cooperative.matrix_config_count;
+        caps.vk_coopmat_bf16 =
+            cooperative.matrix_enabled && cooperative.matrix_bf16_supported &&
+            cooperative.bfloat16_coopmat_enabled;
+        caps.vk_coopmat_fp16 = cooperative.matrix_enabled && cooperative.matrix_fp16_supported;
+        // INT8 cooperative matrix additionally needs shaderInt8 for the int8_t
+        // operand type; the backend reports the queried configuration but not that
+        // feature bit, so it is read as "the shape exists" and the kernel
+        // compilation is the final gate (fail closed at create time).
+        caps.vk_coopmat_int8 = cooperative.matrix_enabled && cooperative.matrix_int8_supported;
+        caps.vk_coopmat_bf16_m = cooperative.matrix_bf16_m;
+        caps.vk_coopmat_bf16_n = cooperative.matrix_bf16_n;
+        caps.vk_coopmat_bf16_k = cooperative.matrix_bf16_k;
+        caps.vk_coopmat_int8_m = cooperative.matrix_int8_m;
+        caps.vk_coopmat_int8_n = cooperative.matrix_int8_n;
+        caps.vk_coopmat_int8_k = cooperative.matrix_int8_k;
         if (cooperative.vector_enabled && !cooperative.vector_fp32_config) {
             add_note(caps.notes,
                      "VK_NV_cooperative_vector is ENABLED but the driver enumerates no "
@@ -207,6 +232,22 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
             add_note(caps.notes,
                      "no cooperative-matrix extension was enabled on this device "
                      "(no qwen kernel emits one either way)");
+        }
+        if (caps.cooperative_matrix && !caps.vk_coopmat_enabled) {
+            add_note(caps.notes,
+                     "VK_KHR_cooperative_matrix is enabled but the driver enumerates no "
+                     "configuration: no cooperative-matrix kernel can be built");
+        }
+        if (caps.cooperative_matrix && !caps.vk_coopmat_bf16) {
+            add_note(caps.notes,
+                     "no usable 16x16x16 BF16 cooperative-matrix configuration "
+                     "(matrix_bf16_supported && shaderBFloat16CooperativeMatrix): the BF16 "
+                     "prefill GEMM keeps the DP4A / DSL MT path");
+        }
+        if (!caps.vk_integer_dot_product) {
+            add_note(caps.notes,
+                     "VK_KHR_shader_integer_dot_product is not enabled: dsl::dot4x8 and the "
+                     "DP4A prefill GEMM fall back to the portable bitfield sequence");
         }
         if (!caps.split_barrier_enabled) {
             add_note(caps.notes,
@@ -279,6 +320,8 @@ void qwen_log_backend_caps(const QwenBackendCaps &caps) noexcept {
                "  accelerators: pdl {}, native async copy {}, split barrier used {} (enabled {}), "
                "cooperative vector {} (fp32 config {}, usable {}, {} configs), "
                "cooperative matrix {} (extension '{}', enabled never emitted)\n"
+               "  vk matrix cores: integer dot product {}, coopmat enabled {} ({} configs), "
+               "bf16 {} ({}x{}x{}), fp16 {}, int8 {} ({}x{}x{})\n"
                "  notes: {}",
                caps.backend_name, caps.warp_size, caps.max_shared_memory_bytes,
                caps.memory_granularity_bytes, u64_or(caps.total_memory_bytes),
@@ -300,6 +343,11 @@ void qwen_log_backend_caps(const QwenBackendCaps &caps) noexcept {
                caps.cooperative_matrix_extension.empty()
                    ? luisa::string_view{"none"}
                    : luisa::string_view{caps.cooperative_matrix_extension},
+               caps.vk_integer_dot_product, caps.vk_coopmat_enabled,
+               u32_or(caps.vk_coopmat_config_count), caps.vk_coopmat_bf16,
+               caps.vk_coopmat_bf16_m, caps.vk_coopmat_bf16_n, caps.vk_coopmat_bf16_k,
+               caps.vk_coopmat_fp16, caps.vk_coopmat_int8, caps.vk_coopmat_int8_m,
+               caps.vk_coopmat_int8_n, caps.vk_coopmat_int8_k,
                caps.notes.empty() ? luisa::string_view{"none"} : luisa::string_view{caps.notes});
 }
 

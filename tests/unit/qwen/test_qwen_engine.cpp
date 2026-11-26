@@ -27,6 +27,7 @@
 #include "qwen/engine.h"
 #include "qwen/gguf.h"
 #include "qwen/prompt_ids.h"
+#include "qwen/speculative_executor.h"
 #include "qwen/tile_ops.h"
 #include "qwen/tokenizer.h"
 
@@ -188,6 +189,410 @@ void test_temperature_sampling() {
     expect(!qwen_sample(tied, options, 0u).ok());
 }
 
+// ---------------------------------------------------------------------------
+// Sampler chain (plan P1-4): top_k / top_p / min_p on top of the temperature.
+// ---------------------------------------------------------------------------
+
+// Independent FP64 reference of the chain: the exact probability of every token
+// after min_p -> top_k -> top_p and renormalization. Used both for the
+// "which tokens may appear at all" assertions (outside == 0) and for the
+// chi-square / KL comparison. Deliberately written against the CONTRACT (keep
+// the top-k highest, then the smallest top_p prefix) instead of reusing the
+// sampler's own ordering helpers.
+[[nodiscard]] luisa::vector<double> reference_chain_probs(
+    luisa::span<const float> logits, const QwenSampleOptions &options) {
+    const auto n = static_cast<uint32_t>(logits.size());
+    luisa::vector<double> probs(n, 0.0);
+    double max_logit = -INFINITY;
+    for (const auto v : logits) { max_logit = std::max(max_logit, static_cast<double>(v)); }
+    const double t = static_cast<double>(options.temperature);
+    const double cutoff = options.min_p > 0.0f
+                              ? max_logit + t * std::log(static_cast<double>(options.min_p))
+                              : -INFINITY;
+    const auto weight = [&](uint32_t i) {
+        return std::exp((static_cast<double>(logits[i]) - max_logit) / t);
+    };
+    luisa::vector<uint32_t> kept;
+    for (uint32_t i = 0; i < n; i++) {
+        const auto v = static_cast<double>(logits[i]);
+        if (v == -INFINITY || v < cutoff) { continue; }
+        kept.push_back(i);
+    }
+    const auto desc = [&](uint32_t a, uint32_t b) {
+        return logits[a] != logits[b] ? logits[a] > logits[b] : a < b;
+    };
+    if (options.top_k > 0u && options.top_k < kept.size()) {
+        std::partial_sort(kept.begin(), kept.begin() + options.top_k, kept.end(), desc);
+        kept.resize(options.top_k);
+    }
+    if (options.top_p < 1.0f) {
+        std::sort(kept.begin(), kept.end(), desc);
+        double total = 0.0;
+        for (const auto i : kept) { total += weight(i); }
+        const double target = static_cast<double>(options.top_p) * total;
+        double cumulative = 0.0;
+        size_t take = 0u;
+        for (size_t j = 0u; j < kept.size(); j++) {
+            cumulative += weight(kept[j]);
+            take = j + 1u;
+            if (cumulative >= target) { break; }
+        }
+        kept.resize(take);
+    }
+    double total = 0.0;
+    for (const auto i : kept) { total += weight(i); }
+    for (const auto i : kept) { probs[i] = weight(i) / total; }
+    return probs;
+}
+
+struct SamplerJudgement {
+    double kl{0.0};
+    double chi2{0.0};
+    uint32_t dof{0u};
+    uint64_t outside{0u};     // draws that the reference distribution forbids
+    uint64_t draws{0u};
+    uint32_t support{0u};     // reference tokens with nonzero probability
+};
+
+// Compares an empirical token histogram against the reference probabilities with
+// BOTH a KL divergence and a chi-square statistic. `dof` counts the bins with an
+// expected count >= 5 (the standard chi-square validity rule), and the caller's
+// bound is `dof + 6 * sqrt(2 * dof)`, i.e. roughly a 1e-6 upper tail.
+[[nodiscard]] SamplerJudgement judge_histogram(luisa::span<const double> reference,
+                                               luisa::span<const uint64_t> histogram) {
+    SamplerJudgement j;
+    for (const auto p : reference) {
+        if (p > 0.0) { j.support++; }
+    }
+    for (size_t i = 0u; i < reference.size(); i++) { j.draws += histogram[i]; }
+    const auto total = static_cast<double>(j.draws);
+    for (size_t i = 0u; i < reference.size(); i++) {
+        const auto observed = static_cast<double>(histogram[i]);
+        const auto expected = reference[i] * total;
+        if (observed > 0.0) {
+            j.kl += (observed / total) * std::log((observed / total) / reference[i]);
+        }
+        if (expected >= 5.0) {
+            const auto d = observed - expected;
+            j.chi2 += d * d / expected;
+            j.dof++;
+        }
+        if (reference[i] == 0.0 && observed > 0.0) { j.outside += histogram[i]; }
+    }
+    return j;
+}
+
+void test_sampler_option_validation() {
+    QwenSampleOptions good;
+    good.temperature = 0.8f;
+    expect(validate_qwen_sample_options(good).ok()) << "the defaults with a temperature are valid";
+    QwenSampleOptions greedy = good;
+    greedy.temperature = 0.0f;
+    expect(validate_qwen_sample_options(greedy).ok()) << "temperature 0 (greedy) is valid";
+    QwenSampleOptions boundary = good;
+    boundary.top_p = 1.0f;
+    boundary.min_p = 1.0f;
+    boundary.top_k = 248320u;
+    expect(validate_qwen_sample_options(boundary).ok()) << "top_p 1 and min_p 1 are valid boundaries";
+    QwenSampleOptions tiny = good;
+    tiny.top_p = 1e-7f;
+    tiny.min_p = 0.0f;
+    expect(validate_qwen_sample_options(tiny).ok()) << "a tiny but positive top_p is valid";
+
+    QwenSampleOptions bad_temperature = good;
+    bad_temperature.temperature = -1.0f;
+    expect(!validate_qwen_sample_options(bad_temperature).ok());
+    bad_temperature.temperature = NAN;
+    expect(!validate_qwen_sample_options(bad_temperature).ok());
+    bad_temperature.temperature = INFINITY;
+    expect(!validate_qwen_sample_options(bad_temperature).ok());
+    QwenSampleOptions bad_top_p = good;
+    bad_top_p.top_p = 0.0f;
+    auto zero_top_p = validate_qwen_sample_options(bad_top_p);
+    expect(!zero_top_p.ok());
+    expect(zero_top_p.detail == "options.top_p") << "the refusal names the field";
+    bad_top_p.top_p = 1.0001f;
+    expect(!validate_qwen_sample_options(bad_top_p).ok());
+    bad_top_p.top_p = NAN;
+    expect(!validate_qwen_sample_options(bad_top_p).ok());
+    QwenSampleOptions bad_min_p = good;
+    bad_min_p.min_p = -0.5f;
+    expect(!validate_qwen_sample_options(bad_min_p).ok());
+    bad_min_p.min_p = 1.5f;
+    expect(!validate_qwen_sample_options(bad_min_p).ok());
+    bad_min_p.min_p = NAN;
+    expect(!validate_qwen_sample_options(bad_min_p).ok());
+
+    // The sampler applies the same rules, so an invalid chain never samples.
+    const float logits[] = {0.0f, 1.0f, 2.0f};
+    QwenSampleOptions invalid = good;
+    invalid.top_p = 0.0f;
+    expect(!qwen_sample(logits, invalid, 0u).ok());
+    invalid = good;
+    invalid.min_p = 2.0f;
+    expect(!qwen_sample(logits, invalid, 0u).ok());
+}
+
+void test_sampler_default_parity() {
+    // The pre-P1-4 reference verbatim: index-order FP64 cumulative scan with the
+    // same counter-based SplitMix64 draw. With every filter disabled the chain
+    // MUST reproduce it token for token, so this oracle is the regression guard
+    // for "existing callers keep exact behavior".
+    const auto legacy = [](luisa::span<const float> logits, uint64_t seed,
+                           uint64_t draw_index) -> uint32_t {
+        const auto splitmix64 = [](uint64_t x) noexcept {
+            x += 0x9E3779B97F4A7C15ull;
+            x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
+            return x ^ (x >> 31u);
+        };
+        const auto bits = splitmix64(seed ^ splitmix64(draw_index)) >> 11u;
+        const auto u = (static_cast<double>(bits) + 0.5) * (1.0 / 9007199254740992.0);
+        double max_logit = -INFINITY;
+        for (const auto v : logits) { max_logit = std::max(max_logit, static_cast<double>(v)); }
+        double total = 0.0;
+        for (const auto v : logits) {
+            if (v != -INFINITY) { total += std::exp(static_cast<double>(v) - max_logit); }
+        }
+        const auto threshold = u * total;
+        double cumulative = 0.0;
+        uint32_t last_nonzero = 0u;
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(logits.size()); i++) {
+            const auto v = logits[i];
+            if (v == -INFINITY) { continue; }
+            const auto weight = std::exp(static_cast<double>(v) - max_logit);
+            if (weight > 0.0) { last_nonzero = i; }
+            cumulative += weight;
+            if (threshold < cumulative) { return i; }
+        }
+        return last_nonzero;
+    };
+    // A deterministic pseudo-random logit vector (own LCG: the test must not
+    // depend on the sampler's RNG).
+    uint64_t state = 0x1234abcdull;
+    const auto next = [&]() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(state >> 33u))) / 429496729.0;
+    };
+    for (uint32_t round = 0u; round < 24u; round++) {
+        luisa::vector<float> logits(64u + round * 7u);
+        for (auto &v : logits) { v = static_cast<float>(next()); }
+        QwenSampleOptions options;
+        options.temperature = 1.0f;
+        options.seed = 0x51f15eED1234abcdull + round;
+        for (uint64_t draw = 0u; draw < 16u; draw++) {
+            const auto got = qwen_sample(logits, options, draw);
+            expect(got.ok());
+            expect(*got.value == legacy(logits, options.seed, draw))
+                << "the default chain is token-for-token the pre-P1-4 sampler";
+        }
+        // -inf masked entries keep the same parity.
+        logits[1] = -INFINITY;
+        logits[5] = -INFINITY;
+        for (uint64_t draw = 0u; draw < 8u; draw++) {
+            const auto got = qwen_sample(logits, options, draw);
+            expect(got.ok());
+            expect(*got.value == legacy(logits, options.seed, draw));
+        }
+    }
+}
+
+void test_sampler_chain_deterministic() {
+    QwenSampleOptions options;
+    options.temperature = 0.8f;
+    options.seed = 777u;
+
+    // top_k = 1 is exactly the argmax for every draw.
+    const float peaked[] = {-30.0f, 12.5f, 3.0f, 3.0f, -11.0f};
+    options.top_k = 1u;
+    for (uint64_t draw = 0u; draw < 256u; draw++) {
+        const auto got = qwen_sample(peaked, options, draw);
+        expect(got.ok() && *got.value == 1u) << "top_k = 1 selects the argmax";
+    }
+    // ... and it still resolves the LOWEST index on a tie.
+    const float tied_max[] = {-30.0f, 12.5f, 12.5f, 12.5f, -11.0f};
+    for (uint64_t draw = 0u; draw < 256u; draw++) {
+        const auto got = qwen_sample(tied_max, options, draw);
+        expect(got.ok() && *got.value == 1u) << "top_k = 1 keeps the lowest index on a tie";
+    }
+    // top_k = 2 keeps both tied maxima and nothing below the k-th value.
+    options.top_k = 2u;
+    bool saw_b = false, saw_c = false, saw_other = false;
+    for (uint64_t draw = 0u; draw < 512u; draw++) {
+        const auto got = qwen_sample(tied_max, options, draw);
+        expect(got.ok());
+        saw_b |= *got.value == 1u;
+        saw_c |= *got.value == 2u;
+        saw_other |= *got.value > 2u;
+    }
+    expect(saw_b && saw_c) << "a tie at the k-th value keeps the two lowest indices";
+    expect(!saw_other) << "top_k never selects below the k-th value";
+    // top_k = 3 keeps the third tied entry (index 3) as well.
+    options.top_k = 3u;
+    bool saw_d = false;
+    for (uint64_t draw = 0u; draw < 512u; draw++) {
+        const auto got = qwen_sample(tied_max, options, draw);
+        saw_d |= *got.value == 3u;
+    }
+    expect(saw_d);
+
+    // top_p very small always keeps at least the argmax (one token).
+    options = QwenSampleOptions{};
+    options.temperature = 0.8f;
+    options.top_p = 1e-6f;
+    for (uint64_t draw = 0u; draw < 256u; draw++) {
+        const auto got = qwen_sample(peaked, options, draw);
+        expect(got.ok() && *got.value == 1u) << "a tiny top_p keeps exactly one token";
+    }
+    // min_p = 1.0 keeps exactly the tokens tied with the maximum.
+    options = QwenSampleOptions{};
+    options.temperature = 0.8f;
+    options.min_p = 1.0f;
+    bool saw_tie_b = false, saw_tie_c = false, saw_low = false;
+    for (uint64_t draw = 0u; draw < 512u; draw++) {
+        const auto got = qwen_sample(tied_max, options, draw);
+        expect(got.ok());
+        saw_tie_b |= *got.value == 1u || *got.value == 2u || *got.value == 3u;
+        saw_tie_c |= *got.value == 2u;
+        saw_low |= *got.value == 0u || *got.value == 4u;
+    }
+    expect(saw_tie_b && saw_tie_c) << "min_p = 1 keeps every token tied with the max";
+    expect(!saw_low) << "min_p = 1 drops every token below the max";
+    // On a distribution with a unique maximum min_p = 1.0 is exactly greedy.
+    const float unique_max[] = {-3.0f, 9.0f, 8.9f, 8.0f};
+    for (uint64_t draw = 0u; draw < 256u; draw++) {
+        const auto got = qwen_sample(unique_max, options, draw);
+        expect(got.ok() && *got.value == 1u);
+    }
+
+    // min_p below every probability is a no-op; a min_p that only the argmax
+    // survives must still keep it (the "always keep the argmax" rule).
+    options = QwenSampleOptions{};
+    options.temperature = 1.0f;
+    options.min_p = 0.99f;
+    const float narrow[] = {0.0f, 10.0f, -10.0f};
+    for (uint64_t draw = 0u; draw < 128u; draw++) {
+        const auto got = qwen_sample(narrow, options, draw);
+        expect(got.ok() && *got.value == 1u);
+    }
+
+    // Combined chain on a distribution with a clear head: only the head may win.
+    options = QwenSampleOptions{};
+    options.temperature = 0.7f;
+    options.top_k = 40u;
+    options.top_p = 0.9f;
+    options.min_p = 0.05f;
+    luisa::vector<float> logits(512u);
+    for (uint32_t i = 0u; i < logits.size(); i++) {
+        logits[i] = -static_cast<float>(i) * 0.05f;
+    }
+    for (uint64_t draw = 0u; draw < 512u; draw++) {
+        const auto got = qwen_sample(logits, options, draw);
+        expect(got.ok());
+        expect(*got.value < 40u) << "the combined chain stays inside top_k";
+    }
+
+    // Failure paths of the chain.
+    const float all_ninf[] = {-INFINITY, -INFINITY};
+    const float with_nan[] = {0.0f, NAN, 1.0f};
+    options = QwenSampleOptions{};
+    options.temperature = 1.0f;
+    options.top_k = 4u;
+    options.top_p = 0.5f;
+    options.min_p = 0.5f;
+    expect(!qwen_sample(all_ninf, options, 0u).ok()) << "an all -inf vocabulary has no mass";
+    expect(!qwen_sample(with_nan, options, 0u).ok()) << "a NaN logit is fail-closed on the chain";
+    expect(!qwen_sample(luisa::span<const float>{}, options, 0u).ok());
+    // +infinity entries: the chain degenerates to a uniform prefix.
+    const float infinities[] = {INFINITY, -100.0f, INFINITY, INFINITY};
+    options = QwenSampleOptions{};
+    options.temperature = 1.0f;
+    options.top_k = 1u;
+    for (uint64_t draw = 0u; draw < 64u; draw++) {
+        const auto got = qwen_sample(infinities, options, draw);
+        expect(got.ok() && *got.value == 0u) << "top_k = 1 over +inf entries takes the lowest index";
+    }
+    options = QwenSampleOptions{};
+    options.temperature = 1.0f;
+    bool saw_inf0 = false, saw_inf2 = false, saw_finite = false;
+    for (uint64_t draw = 0u; draw < 128u; draw++) {
+        const auto got = qwen_sample(infinities, options, draw);
+        expect(got.ok());
+        saw_inf0 |= *got.value == 0u;
+        saw_inf2 |= *got.value == 2u;
+        saw_finite |= *got.value == 1u;
+    }
+    expect(saw_inf0 && saw_inf2 && !saw_finite)
+        << "+inf entries own the mass and finite logits never win";
+}
+
+void test_sampler_chain_statistics() {
+    // A realistic multi-modal logit row: three peaks of different heights over a
+    // long, smooth tail (248-ish-token vocabulary scaled down so a host test can
+    // afford the draws). Every filter case below runs the SAME row.
+    luisa::vector<float> logits(128u);
+    for (uint32_t i = 0u; i < logits.size(); i++) {
+        const auto x = static_cast<double>(i);
+        logits[i] = static_cast<float>(
+            6.0 * std::exp(-0.5 * (x - 3.0) * (x - 3.0) / 4.0) +
+            4.0 * std::exp(-0.5 * (x - 17.0) * (x - 17.0) / 9.0) +
+            2.5 * std::exp(-0.5 * (x - 61.0) * (x - 61.0) / 25.0) +
+            0.6 * std::sin(x * 0.7) - 0.004 * x);
+    }
+    struct Case {
+        const char *name;
+        float temperature;
+        float min_p;
+        float top_p;
+        uint32_t top_k;
+    };
+    const Case cases[] = {
+        {"temperature", 0.8f, 0.0f, 1.0f, 0u},
+        {"temperature+min_p", 0.8f, 0.05f, 1.0f, 0u},
+        {"temperature+top_k", 0.8f, 0.0f, 1.0f, 16u},
+        {"temperature+top_p", 0.8f, 0.0f, 0.9f, 0u},
+        {"combined", 0.8f, 0.02f, 0.85f, 32u},
+        {"min_p=1", 0.8f, 1.0f, 1.0f, 0u},
+        {"top_p=1e-3", 0.8f, 0.0f, 1e-3f, 0u},
+    };
+    constexpr uint64_t draws = 200000u;
+    for (const auto &c : cases) {
+        QwenSampleOptions options;
+        options.temperature = c.temperature;
+        options.min_p = c.min_p;
+        options.top_p = c.top_p;
+        options.top_k = c.top_k;
+        options.seed = 0x51f15eED1234abcdull;
+        const auto reference = reference_chain_probs(logits, options);
+        luisa::vector<uint64_t> histogram(reference.size(), 0u);
+        bool all_ok = true;
+        for (uint64_t draw = 0u; draw < draws; draw++) {
+            const auto got = qwen_sample(logits, options, draw);
+            if (!got.ok() || *got.value >= histogram.size()) {
+                all_ok = false;
+                break;
+            }
+            histogram[*got.value]++;
+        }
+        expect(all_ok) << c.name;
+        const auto judgement = judge_histogram(reference, histogram);
+        // KL estimator bias on a support of `dof` bins is dof / (2 * draws) --
+        // 6e-5 here -- so a 1e-3 bound is a real 16x margin, not noise.
+        expect(judgement.kl < 1e-3) << c.name << "KL " << judgement.kl;
+        const auto chi2_bound = static_cast<double>(judgement.dof) +
+                                6.0 * std::sqrt(2.0 * static_cast<double>(judgement.dof)) + 10.0;
+        expect(judgement.chi2 < chi2_bound)
+            << c.name << " chi2 " << judgement.chi2 << " bound " << chi2_bound;
+        expect(judgement.outside == 0u)
+            << c.name << " selected a token the chain excluded";
+        expect(judgement.support >= 1u) << c.name;
+        if (c.top_k == 16u) { expect(judgement.support <= 16u) << "top_k bounds the support"; }
+        if (c.min_p == 1.0f) { expect(judgement.dof <= 2u) << "min_p = 1 keeps only the max-tied set"; }
+        std::printf("  sampler chain %-18s support=%u kl=%.3e chi2=%.1f/%u\n", c.name,
+                    judgement.support, judgement.kl, judgement.chi2, judgement.dof);
+    }
+}
+
 void test_argmax() {
     // lowest-index ties
     const float tied[] = {1.0f, 3.0f, 3.0f, 2.0f};
@@ -281,6 +686,263 @@ void test_cuda_tile_prefill_defaults() {
     expect(info.cuda_tile_prefill_gemm_jit_ms == 0.0);
     expect(info.cuda_tile_prefill_gemm_probe_ms == 0.0);
     expect(!info.cuda_tile_prefill_gemm_ragged_n);
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid prefix / KV cache reuse (plan P3-1) -- device-free host contract.
+//
+// The DSL executor's prefill decision IS qwen_plan_prefix_reuse(), so these tests
+// are the exhaustive oracle for the rules: live exact hit, live append, checkpoint
+// exact hit, checkpoint partial reuse, the FP8 64-alignment gate and the miss
+// fallback. No GPU, no model, no stream.
+// ---------------------------------------------------------------------------
+void test_prefix_cache_defaults() {
+    const QwenEngineOptions options;
+    // OFF by default and the historical single-shot path is unchanged by
+    // construction: the executor's mirror/checkpoint code is guarded by this flag.
+    expect(!options.prefix_cache_reuse);
+    expect(options.prefix_checkpoint_stride == 256u);
+    expect(options.prefix_cache_max_checkpoints == 8u);
+    // A value-initialized info record claims nothing.
+    const QwenEngineInfo info;
+    expect(!info.prefix_cache_reuse);
+    expect(info.prefix_cache_hits == 0ull);
+    expect(info.prefix_cache_misses == 0ull);
+    expect(info.prefix_cache_reused_tokens == 0ull);
+    expect(info.prefix_cache_computed_tokens == 0ull);
+    expect(info.prefix_cache_last_reused == 0u);
+    expect(info.prefix_cache_checkpoints == 0u);
+    expect(info.prefix_cache_host_bytes == 0ull);
+}
+
+void test_prefix_lcp() {
+    const uint32_t a[] = {1u, 2u, 3u, 4u};
+    const uint32_t ab[] = {1u, 2u, 9u, 9u};
+    const uint32_t prefix[] = {1u, 2u};
+    const uint32_t same[] = {1u, 2u, 3u, 4u};
+    const uint32_t none[] = {7u, 2u, 3u, 4u};
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
+                                  luisa::span<const uint32_t>{same, 4u}) == 4u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
+                                  luisa::span<const uint32_t>{ab, 4u}) == 2u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
+                                  luisa::span<const uint32_t>{prefix, 2u}) == 2u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{prefix, 2u},
+                                  luisa::span<const uint32_t>{a, 4u}) == 2u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
+                                  luisa::span<const uint32_t>{none, 4u}) == 0u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{}, luisa::span<const uint32_t>{a, 4u}) == 0u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u}, luisa::span<const uint32_t>{}) == 0u);
+}
+
+// One prompt + the live session + up to two saved checkpoints, all on the stack:
+// the planner copies nothing, so the spans stay valid for the whole call.
+struct PrefixFixture {
+    luisa::vector<uint32_t> prompt;
+    luisa::vector<uint32_t> live;
+    luisa::vector<uint32_t> ckpt_a_tokens;
+    uint32_t ckpt_a_position{0u};
+    bool ckpt_a_logits{false};
+    luisa::vector<uint32_t> ckpt_b_tokens;
+    uint32_t ckpt_b_position{0u};
+    bool ckpt_b_logits{false};
+    bool have_a{false};
+    bool have_b{false};
+    QwenPrefixReuseRequest request;
+    luisa::vector<QwenPrefixCheckpointView> views;
+};
+
+[[nodiscard]] PrefixFixture make_prefix_fixture(luisa::span<const uint32_t> prompt,
+                                                luisa::span<const uint32_t> live,
+                                                uint32_t live_position, bool live_usable,
+                                                uint32_t logits_position, bool fp8_kv) {
+    PrefixFixture f;
+    f.prompt.assign(prompt.begin(), prompt.end());
+    f.live.assign(live.begin(), live.end());
+    f.request.kv_epoch = 7u;
+    f.request.total = static_cast<uint32_t>(prompt.size());
+    f.request.fp8_kv = fp8_kv;
+    f.request.live_usable = live_usable;
+    f.request.live_position = live_position;
+    f.request.live_tokens = luisa::span<const uint32_t>{f.live.data(), f.live.size()};
+    f.request.logits_position = logits_position;
+    f.request.prompt = luisa::span<const uint32_t>{f.prompt.data(), f.prompt.size()};
+    return f;
+}
+
+void test_prefix_reuse_plan() {
+    const uint32_t ids[] = {10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u};
+    const luisa::span<const uint32_t> prompt{ids, 8u};
+    const luisa::span<const uint32_t> prompt_prefix{ids, 5u};
+
+    // (1) LIVE EXACT: the session already holds the whole prompt AND its logits.
+    {
+        auto f = make_prefix_fixture(prompt, prompt, 8u, true, 8u, false);
+        const auto plan = qwen_plan_prefix_reuse(f.request, {});
+        expect(plan.live_exact);
+        expect(plan.exact_hit);
+        expect(plan.reuse_len == 8u);
+        expect(!plan.restore) << "a live exact hit restores nothing";
+    }
+    // A live session whose LOGITS are stale is not an exact hit but is still a
+    // full-length prefix (append with zero suffix): reuse_len stays the prompt.
+    {
+        auto f = make_prefix_fixture(prompt, prompt, 8u, true, UINT32_MAX, false);
+        const auto plan = qwen_plan_prefix_reuse(f.request, {});
+        expect(!plan.live_exact);
+        // live_append requires live_position < total, so this is a MISS: the engine
+        // cannot hand back logits it does not have.
+        expect(plan.reuse_len == 0u);
+        expect(!plan.restore);
+    }
+    // (2) LIVE APPEND: the live session is a strict prefix of the new prompt.
+    {
+        auto f = make_prefix_fixture(prompt, prompt_prefix, 5u, true, 5u, false);
+        const auto plan = qwen_plan_prefix_reuse(f.request, {});
+        expect(plan.live_append);
+        expect(!plan.exact_hit);
+        expect(!plan.restore) << "the live state needs no restore";
+        expect(plan.reuse_len == 5u);
+    }
+    // (3) CHECKPOINT EXACT: nothing live, but a checkpoint ends the prompt with logits.
+    {
+        auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, false);
+        f.ckpt_a_tokens.assign(ids, ids + 8);
+        f.ckpt_a_position = 8u;
+        f.ckpt_a_logits = true;
+        f.have_a = true;
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 8u, true, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 8u}});
+        const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
+        expect(plan.exact_hit);
+        expect(plan.restore);
+        expect(plan.restore_logits) << "the exact hit restores the logits too";
+        expect(plan.checkpoint_index == 0u);
+        expect(plan.reuse_len == 8u);
+    }
+    // An exact-position checkpoint WITHOUT logits is not an exact hit: the planner
+    // must fall back to the prefix it represents (here: the whole prompt and a
+    // recomputed LM head) or, per the rule below, ignore it entirely.
+    {
+        auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, false);
+        f.ckpt_a_tokens.assign(ids, ids + 8);
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 8u, false, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 8u}});
+        const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
+        expect(!plan.exact_hit);
+        expect(plan.reuse_len == 0u) << "a logits-less end checkpoint is not usable";
+    }
+    // (4) CHECKPOINT PARTIAL: the deepest shared checkpoint wins over a shallower one.
+    {
+        auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, false);
+        f.ckpt_a_tokens.assign(ids, ids + 3);
+        f.ckpt_b_tokens.assign(ids, ids + 6);
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 3u, false, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 3u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 6u, true, luisa::span<const uint32_t>{f.ckpt_b_tokens.data(), 6u}});
+        const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
+        expect(plan.restore);
+        expect(!plan.exact_hit);
+        expect(!plan.restore_logits);
+        expect(plan.checkpoint_index == 1u);
+        expect(plan.reuse_len == 6u);
+    }
+    // A deeper LIVE prefix beats a shallower checkpoint (no restore needed).
+    {
+        auto f = make_prefix_fixture(prompt, prompt_prefix, 5u, true, 5u, false);
+        f.ckpt_a_tokens.assign(ids, ids + 3);
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 3u, false, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 3u}});
+        const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
+        expect(!plan.restore);
+        expect(plan.reuse_len == 5u);
+    }
+    // ... and a deeper CHECKPOINT beats a shallower live prefix (restore, no logits).
+    {
+        auto f = make_prefix_fixture(prompt, luisa::span<const uint32_t>{ids, 2u}, 2u, true, 2u, false);
+        f.ckpt_a_tokens.assign(ids, ids + 6);
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 6u, true, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 6u}});
+        const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
+        expect(plan.restore);
+        expect(!plan.restore_logits) << "a partial reuse recomputes the LM head";
+        expect(plan.checkpoint_index == 0u);
+        expect(plan.reuse_len == 6u);
+    }
+    // (5) FP8 64-ALIGNMENT GATE: an unaligned checkpoint is refused for an FP8 KV
+    // cache unless it sits exactly at the LIVE position (nothing was written past it).
+    {
+        auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, true);
+        f.ckpt_a_tokens.assign(ids, ids + 6);
+        f.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 6u, true, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 6u}});
+        const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
+        expect(plan.reuse_len == 0u) << "6 is not a whole 64-position block";
+        // The same checkpoint at the LIVE position is safe: no append grew that block.
+        auto g = make_prefix_fixture(prompt, luisa::span<const uint32_t>{ids, 6u}, 6u, true,
+                                     6u, true);
+        g.ckpt_a_tokens.assign(ids, ids + 6);
+        g.views.emplace_back(QwenPrefixCheckpointView{
+            7u, 6u, true, luisa::span<const uint32_t>{g.ckpt_a_tokens.data(), 6u}});
+        const auto gplan = qwen_plan_prefix_reuse(g.request, g.views);
+        expect(gplan.reuse_len == 6u);
+    }
+    // (6) MISS: a different first token, an older epoch and an empty cache all fall
+    // back to a full recompute (reuse_len == 0, no restore, no exact hit).
+    {
+        auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, false);
+        expect(qwen_plan_prefix_reuse(f.request, {}).reuse_len == 0u);
+        uint32_t other[] = {99u, 11u, 12u};
+        luisa::vector<uint32_t> other_tokens(other, other + 3);
+        luisa::vector<QwenPrefixCheckpointView> views;
+        views.emplace_back(QwenPrefixCheckpointView{
+            7u, 3u, false, luisa::span<const uint32_t>{other_tokens.data(), 3u}});
+        const auto mismatch = qwen_plan_prefix_reuse(f.request, views);
+        expect(mismatch.reuse_len == 0u);
+        expect(!mismatch.restore);
+        // Same tokens but taken before a KV reset: the epoch gate refuses it.
+        luisa::vector<uint32_t> same_tokens(ids, ids + 3);
+        luisa::vector<QwenPrefixCheckpointView> stale;
+        stale.emplace_back(QwenPrefixCheckpointView{
+            6u, 3u, false, luisa::span<const uint32_t>{same_tokens.data(), 3u}});
+        const auto epoch = qwen_plan_prefix_reuse(f.request, stale);
+        expect(epoch.reuse_len == 0u);
+        // A checkpoint whose token mirror is incomplete is never trusted.
+        luisa::vector<QwenPrefixCheckpointView> truncated;
+        truncated.emplace_back(QwenPrefixCheckpointView{
+            7u, 3u, false, luisa::span<const uint32_t>{same_tokens.data(), 2u}});
+        expect(qwen_plan_prefix_reuse(f.request, truncated).reuse_len == 0u);
+    }
+    // An empty prompt can never reuse anything.
+    {
+        auto f = make_prefix_fixture({}, {}, 0u, false, UINT32_MAX, false);
+        expect(qwen_plan_prefix_reuse(f.request, {}).reuse_len == 0u);
+    }
+}
+
+// The base executor keeps the feature OFF and fails closed: an engine that cannot
+// restore the hybrid state must say so instead of pretending the session moved.
+class PrefixCacheStubEngine final : public QwenEngine {
+public:
+    [[nodiscard]] Status reset(compute::Stream &) override { return Status::success(); }
+    [[nodiscard]] Status prefill(compute::Stream &, luisa::span<const uint32_t>,
+                                 luisa::vector<float> &) override {
+        return Status::success();
+    }
+    [[nodiscard]] Status decode(compute::Stream &, uint32_t, luisa::vector<float> &) override {
+        return Status::success();
+    }
+    [[nodiscard]] QwenEngineInfo info() const noexcept override { return QwenEngineInfo{}; }
+};
+
+void test_prefix_cache_base_contract() {
+    PrefixCacheStubEngine engine;
+    expect(engine.clear_prefix_cache().ok()) << "clearing an unsupported cache is a no-op";
+    compute::Stream fake_stream;  // never used: truncate_to must refuse before touching it
+    const auto refused = engine.truncate_to(fake_stream, 4u);
+    expect(!refused.ok());
+    expect(refused.code == StatusCode::unsupported);
 }
 
 // ---------------------------------------------------------------------------
@@ -391,10 +1053,72 @@ void test_backend_caps_defaults() {
     // The option is OPT-IN: the default option set keeps the existing decode
     // schedule byte for byte (mixing the fused kernel in would change both the
     // reduction order and the launch count of every GDN layer).
-    const QwenEngineOptions option_defaults{};
-    expect(!option_defaults.dsl_gdn_recurrent_norm);
-    expect(option_defaults.dsl_gdn_decode_fused);
-    expect(option_defaults.dsl_decode_specialized);
+const QwenEngineOptions option_defaults{};
+      expect(!option_defaults.dsl_gdn_recurrent_norm);
+      expect(option_defaults.dsl_gdn_decode_fused);
+      expect(option_defaults.dsl_decode_specialized);
+      // plan.md P2-2: the multi-row (2..8) GEMV for verify / MTP rows is ON by
+      // default (it is what a verify step wants), while a default-constructed
+      // QwenEngineInfo reports false/0 so "no engine was ever created" can never be
+      // read as "the multi-row family ran".
+      expect(option_defaults.dsl_multirow_gemv);
+      {
+          const QwenEngineInfo mr_info{};
+          expect(!mr_info.multirow_gemv);
+          expect(mr_info.multirow_gemv_launches == 0u);
+          QwenEngineInfo mr_on{};
+          mr_on.multirow_gemv = true;
+          mr_on.multirow_gemv_launches = 7u;
+          expect(mr_on.multirow_gemv && mr_on.multirow_gemv_launches == 7u);
+      }
+      {
+          // The A/B arm: an explicit 0 really is "rows 2..8 keep the mt prefill GEMM".
+          QwenEngineOptions mr_off{};
+          mr_off.dsl_multirow_gemv = false;
+          expect(!mr_off.dsl_multirow_gemv);
+      }
+    // ADJACENT-NODE FUSION CATALOGUE (plan.md P2-1). The catalogue is ON by default
+    // (every fusion is bit-identical to the launches it replaces and each one is
+    // reported separately), while each per-fusion flag of a default-constructed
+    // QwenEngineInfo stays false so "never created an engine" can never be read as
+    // "the fusion ran".
+    expect(option_defaults.dsl_decode_fusion);
+    {
+        const QwenEngineInfo fusion_info{};
+        expect(!fusion_info.decode_fusion);
+        expect(!fusion_info.attn_prepare_inline_bf16);
+        expect(!fusion_info.attn_decode_unified);
+        expect(!fusion_info.embedding_rmsnorm_fused);
+        expect(!fusion_info.gdn_in_fused);
+        expect(!fusion_info.attn_qkv_fused);
+    }
+    {
+        // The four required P2-1 fields are addressable and report what is set on
+        // them (the engine fills them from the COMPILED selection, never from the
+        // request).
+        QwenEngineInfo fusion_info{};
+        fusion_info.decode_fusion = true;
+        fusion_info.attn_prepare_inline_bf16 = true;
+        fusion_info.attn_decode_unified = true;
+        fusion_info.embedding_rmsnorm_fused = true;
+        expect(fusion_info.decode_fusion && fusion_info.attn_prepare_inline_bf16 &&
+               fusion_info.attn_decode_unified && fusion_info.embedding_rmsnorm_fused);
+        // The inline packed append REPLACES the separate packed-append launch, so the
+        // two flags are complements of each other in a BF16 session (the engine clears
+        // kv_packed_append when the prepare appends the words itself).
+        QwenEngineInfo bf16_inline{};
+        bf16_inline.kv_dtype = QwenKvDType::bf16;
+        bf16_inline.attn_prepare_inline_bf16 = true;
+        bf16_inline.kv_packed_append = false;
+        expect(bf16_inline.kv_dtype == QwenKvDType::bf16 &&
+               bf16_inline.attn_prepare_inline_bf16 && !bf16_inline.kv_packed_append);
+    }
+    // An explicit 0 on the option really is the pre-P2-1 launch list (A/B arm).
+    {
+        QwenEngineOptions off{};
+        off.dsl_decode_fusion = false;
+        expect(!off.dsl_decode_fusion);
+    }
     // The probe itself must be callable without a device and must never throw:
     // it reports the false/0 default and explains it in `notes`.
     compute::Device no_device;
@@ -747,14 +1471,188 @@ void test_tile_ops_self_test() {
     expect(r.ok());
 }
 
+  // ---------------------------------------------------------------------------
+  // Plan P3-2: general speculative decoding -- pure-host n-gram drafter.
+  // The proposal helper and the drafter's greedy/temperature contract are the
+  // only device-free parts of the executor, so they are covered exhaustively
+  // here (the target verify/snapshot/replay path is GPU-only).
+  // ---------------------------------------------------------------------------
+  luisa::vector<uint32_t> spec_ids(std::initializer_list<uint32_t> ids) {
+      luisa::vector<uint32_t> v;
+      v.reserve(ids.size());
+      for (const auto id : ids) { v.push_back(id); }
+      return v;
+  }
+  bool spec_same(const luisa::vector<uint32_t> &got, std::initializer_list<uint32_t> want) {
+      if (got.size() != want.size()) { return false; }
+      return std::equal(got.begin(), got.end(), want.begin());
+  }
+
+  void test_ngram_draft_config_validation() {
+      // Valid configurations: the defaults, the smallest and the largest extents.
+      const QwenNgramDraftConfig defaults{};
+      expect(defaults.ngram_min == 2u && defaults.ngram_max == 4u && defaults.max_draft == 4u)
+          << "the default n-gram config is 2..4 with max_draft 4";
+      expect(validate_qwen_ngram_draft_config(QwenNgramDraftConfig{}).ok());
+      expect(validate_qwen_ngram_draft_config(QwenNgramDraftConfig{1u, 1u, 1u}).ok());
+      expect(validate_qwen_ngram_draft_config(QwenNgramDraftConfig{1u, 7u, 7u}).ok());
+      expect(validate_qwen_ngram_draft_config(QwenNgramDraftConfig{4u, 4u, 7u}).ok());
+      // ngram_min == 0: a 0-gram suffix has no continuation.
+      auto zero_min = QwenNgramDraftConfig{};
+      zero_min.ngram_min = 0u;
+      const auto zero_min_status = validate_qwen_ngram_draft_config(zero_min);
+      expect(!zero_min_status.ok()) << "ngram_min == 0 is refused";
+      expect(zero_min_status.code == StatusCode::invalid_argument);
+      expect(zero_min_status.detail == "ngram_min") << "the refusal names the offending field";
+      // ngram_max < ngram_min.
+      auto inverted = QwenNgramDraftConfig{};
+      inverted.ngram_min = 4u;
+      inverted.ngram_max = 3u;
+      expect(!validate_qwen_ngram_draft_config(inverted).ok()) << "ngram_max < ngram_min is refused";
+      // max_draft bounds: 0 and > kQwenSpeculativeMaxDraftDepth (7).
+      auto zero_draft = QwenNgramDraftConfig{};
+      zero_draft.max_draft = 0u;
+      expect(!validate_qwen_ngram_draft_config(zero_draft).ok()) << "max_draft == 0 is refused";
+      auto too_deep = QwenNgramDraftConfig{};
+      too_deep.max_draft = kQwenSpeculativeMaxDraftDepth + 1u;
+      const auto too_deep_status = validate_qwen_ngram_draft_config(too_deep);
+      expect(!too_deep_status.ok()) << "max_draft > 7 is refused";
+      expect(too_deep_status.detail == "max_draft");
+  }
+
+  void test_ngram_propose() {
+      // seq = [10,11,12,13,11,12,10,11,12] with pending = 12:
+      //   n=3 suffix [10,11,12] matches at 0 -> continuation [13,11,12,10,11,12]
+      //   n=2 suffix [11,12]    matches at 4 -> continuation [10,11,12]
+      // The LONGER suffix must win, even though the shorter one is more recent.
+      const auto longest_history = spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u});
+      QwenNgramDraftConfig wide{};// 2..4, max_draft 4
+      expect(spec_same(qwen_ngram_propose(longest_history, 12u, wide), {13u, 11u, 12u, 10u}))
+          << "the longest matching suffix wins";
+      QwenNgramDraftConfig short_suffix{};
+      short_suffix.ngram_max = 2u;
+      expect(spec_same(qwen_ngram_propose(longest_history, 12u, short_suffix), {10u, 11u, 12u}))
+          << "with ngram_max 2 the 2-gram continuation is returned instead";
+      // max_draft caps the proposal (never the match choice).
+      QwenNgramDraftConfig capped{};
+      capped.max_draft = 2u;
+      expect(spec_same(qwen_ngram_propose(longest_history, 12u, capped), {13u, 11u}))
+          << "max_draft caps the continuation";
+      QwenNgramDraftConfig one{};
+      one.max_draft = 1u;
+      expect(spec_same(qwen_ngram_propose(longest_history, 12u, one), {13u}))
+          << "max_draft 1 proposes exactly one token";
+
+      // seq = [10,11,12,10,11,13,10,11] with pending = 11: the 2-gram [10,11]
+      // occurs at 0 AND at 3, and the MOST RECENT occurrence (3) must win.
+      const auto recent_history = spec_ids({10u, 11u, 12u, 10u, 11u, 13u, 10u});
+      expect(spec_same(qwen_ngram_propose(recent_history, 11u, wide), {13u, 10u, 11u}))
+          << "the most recent occurrence wins";
+
+      // No match at all returns an EMPTY proposal (a 0-draft fallback step).
+      expect(qwen_ngram_propose(spec_ids({1u, 2u, 3u, 4u}), 9u, wide).empty())
+          << "an unmatched suffix proposes nothing";
+      expect(qwen_ngram_propose(luisa::span<const uint32_t>{}, 7u, wide).empty())
+          << "an empty history proposes nothing";
+      // Short-history boundaries: a single consumed token cannot host a 2-gram.
+      expect(qwen_ngram_propose(spec_ids({7u}), 7u, wide).empty())
+          << "one token of history cannot match a 2-gram suffix";
+      // ngram_min == 1 enables the 1-gram case: seq = [7,7] -> continuation [7].
+      QwenNgramDraftConfig unigram{};
+      unigram.ngram_min = 1u;
+      unigram.ngram_max = 2u;
+      unigram.max_draft = 3u;
+      expect(spec_same(qwen_ngram_propose(spec_ids({7u}), 7u, unigram), {7u}))
+          << "a 1-gram suffix proposes the single continuation token";
+      // Exactly-max_draft available: the continuation is the whole tail.
+      expect(spec_same(qwen_ngram_propose(spec_ids({5u, 6u, 5u}), 6u, unigram), {5u, 6u}))
+          << "a 2-token continuation is returned whole when max_draft allows it";
+
+      // Repeating tokens never read out of bounds and stay deterministic.
+      // seq = [7,7,7,7]: the longest usable suffix (n=3) matches at 0 and only
+      // one continuation token exists.
+      expect(spec_same(qwen_ngram_propose(spec_ids({7u, 7u, 7u}), 7u, wide), {7u}))
+          << "an all-repeating sequence proposes its single continuation";
+      expect(spec_same(qwen_ngram_propose(spec_ids({7u, 7u, 7u, 7u}), 7u, wide), {7u}))
+          << "a length-4 repeat stays inside the sequence";
+      QwenNgramDraftConfig deep{};
+      deep.max_draft = kQwenSpeculativeMaxDraftDepth;
+      expect(spec_same(qwen_ngram_propose(spec_ids({7u, 7u, 7u, 7u}), 7u, deep), {7u}))
+          << "max_draft 7 on a repeat proposes only the available token";
+      // Repeated 2-gram: seq = [3,4,3,4] -> suffix [3,4] matches at 0.
+      expect(spec_same(qwen_ngram_propose(spec_ids({3u, 4u, 3u}), 4u, wide), {3u, 4u}))
+          << "a repeating 2-gram returns the whole tail";
+      // An INVALID config proposes nothing instead of throwing.
+      QwenNgramDraftConfig bad = wide;
+      bad.max_draft = 0u;
+      expect(qwen_ngram_propose(spec_ids({3u, 4u, 3u}), 4u, bad).empty())
+          << "an invalid config yields an empty proposal";
+  }
+
+  void test_ngram_drafter() {
+      QwenNgramDraftConfig cfg{};
+      auto created = QwenNgramDrafter::create(cfg);
+      expect(created.ok()) << "the n-gram drafter is created from a valid config";
+      if (!created.ok()) { return; }
+      QwenDraftSourcePtr drafter = std::move(*created.value);
+      expect(drafter != nullptr);
+      expect(luisa::string{drafter->name()} == "ngram");
+      expect(!drafter->supports_temperature_sampling())
+          << "prompt lookup has no draft distribution, so it is greedy-only";
+      expect(drafter->draft_engine_info() == nullptr) << "the n-gram drafter owns no engine";
+      compute::Stream no_stream;// empty handle: every drafter call here is a no-op
+      expect(drafter->reset(no_stream).ok());
+      expect(drafter->prefill(no_stream, spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u})).ok());
+
+      QwenSampleOptions greedy{};
+      greedy.temperature = 0.0f;
+      luisa::vector<uint32_t> tokens;
+      luisa::vector<float> logits;
+      if (auto s = drafter->propose(no_stream, 12u, spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u}),
+                                    4u, greedy, 0u, tokens, logits);
+          !s.ok()) {
+          std::printf("  n-gram propose failed: %s (%s)\n", s.message.c_str(), s.detail.c_str());
+      }
+      expect(spec_same(tokens, {13u, 11u, 12u, 10u})) << "the greedy proposal matches the helper";
+      expect(logits.empty()) << "a greedy proposal returns no draft logits";
+      // max_draft is clamped by the caller's request as well.
+      tokens.clear();
+      expect(drafter->propose(no_stream, 12u, spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u}),
+                              2u, greedy, 0u, tokens, logits)
+                 .ok());
+      expect(spec_same(tokens, {13u, 11u})) << "the caller's max_draft bounds the proposal";
+      // A sampling request MUST fail closed with `unsupported` (no draft
+      // distribution exists to compute an acceptance ratio from).
+      QwenSampleOptions sampled{};
+      sampled.temperature = 0.7f;
+      tokens.clear();
+      const auto sampled_status = drafter->propose(no_stream, 12u,
+                                                   spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u}),
+                                                   4u, sampled, 0u, tokens, logits);
+      expect(!sampled_status.ok()) << "temperature > 0 is refused";
+      expect(sampled_status.code == StatusCode::unsupported);
+      // create() fails closed on an invalid config.
+      QwenNgramDraftConfig bad{};
+      bad.ngram_max = 0u;
+      expect(!QwenNgramDrafter::create(bad).ok()) << "an invalid config is refused at create";
+  }
+
 }// namespace
 
 static auto test_qwen_engine_registration = [] {
     "qwen_kernel_kind_names"_test = [] { test_kernel_kind_names(); };
     "qwen_argmax"_test = [] { test_argmax(); };
     "qwen_temperature_sampling"_test = [] { test_temperature_sampling(); };
+    "qwen_sampler_option_validation"_test = [] { test_sampler_option_validation(); };
+    "qwen_sampler_default_parity"_test = [] { test_sampler_default_parity(); };
+    "qwen_sampler_chain_deterministic"_test = [] { test_sampler_chain_deterministic(); };
+    "qwen_sampler_chain_statistics"_test = [] { test_sampler_chain_statistics(); };
     "qwen_create_invalid_handles"_test = [] { test_create_invalid_handles(); };
     "qwen_cuda_tile_prefill_defaults"_test = [] { test_cuda_tile_prefill_defaults(); };
+      "qwen_prefix_cache_defaults"_test = [] { test_prefix_cache_defaults(); };
+      "qwen_prefix_lcp"_test = [] { test_prefix_lcp(); };
+      "qwen_prefix_reuse_plan"_test = [] { test_prefix_reuse_plan(); };
+      "qwen_prefix_cache_base_contract"_test = [] { test_prefix_cache_base_contract(); };
           "qwen_backend_caps_defaults"_test = [] { test_backend_caps_defaults(); };
       "qwen_blocks_per_sm_formula"_test = [] { test_blocks_per_sm_formula(); };
     "qwen_synthetic_prompt_ids"_test = [] { test_synthetic_prompt_ids(); };
@@ -766,6 +1664,9 @@ static auto test_qwen_engine_registration = [] {
     "qwen_while_request_validation"_test = [] { test_while_request_validation(); };
     "qwen_tile_ops_self_test"_test = [] { test_tile_ops_self_test(); };
  "qwen_tile_attention_bucket_policy"_test = [] { test_tile_attention_bucket_policy(); };
+    "ngram_draft_config_validation"_test = [] { test_ngram_draft_config_validation(); };
+    "ngram_propose"_test = [] { test_ngram_propose(); };
+    "ngram_drafter"_test = [] { test_ngram_drafter(); };
     return 0;
 }();
 

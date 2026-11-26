@@ -41,6 +41,13 @@
 
 #include <cstring>// std::memcpy (independent bf16 oracle decode)
 #include <limits>// std::numeric_limits (independent fp8 NaN code)
+#include <algorithm>// std::partial_sort (sampler distribution statistics)
+#include <chrono>// the device sampler draw-rate measurement
+#include <cstdlib>// std::getenv / std::atoi (QWEN_SAMPLER_DRAWS)
+// The host FP64 sampler reference and its option struct: the device sampler chain
+// (plan P1-4) is compared against the SAME reference the CLI can run with
+// --device-sampler 0, not against a second implementation in the test.
+#include "qwen/engine.h"
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -539,6 +546,148 @@ void test_gemm_mt(Device &dev, Stream &stream, Rng &rng, Buffer<float> &dummy_f)
           "gemm mt accepts the model fp8 group");
 }
 
+  // ---------------------------------------------------------------------------
+  // plan.md P2-3: the staged-A-tile MT GEMM against the RAGGED geometry that the
+  // shared tile plus its block barriers can break.
+  //  * ragged M (17 rows): the last m stripe has ONE live row of mt = 16,
+  //  * ragged N (37 columns, not a multiple of warps = 4): the last column block
+  //    carries THREE tail warps, which must neither reduce, nor read `residual`,
+  //    nor write `y` (at col >= n that store lands in the next row's element or
+  //    past the end of the output),
+  //  * ragged K (not a whole number of staged K tiles: 192 = 1.5 tiles for
+  //    fp8/q8_0's k_tile = 128, 384 = 1.5 tiles for w4's k_tile = 256, 132 the
+  //    narrowest ragged bf16 case),
+  // for all four weight formats and both epilogues.
+  // Every output buffer carries a canary TAIL and is pre-filled with the canary,
+  // so (1) any store past [M,N] is caught immediately, (2) every element the
+  // kernel SHOULD write must have left the canary behind, and (3) a tail warp that
+  // wrote into a neighbour's slot fails the comparison against the shared oracle.
+  // ---------------------------------------------------------------------------
+  void test_gemm_mt_ragged_canary(Device &dev, Stream &stream, Rng &rng, Buffer<float> &dummy_f) {
+      constexpr float kCanary = -55555.25f;
+      constexpr size_t kCanaryPad = 16u;
+      const auto fname = [](QwenWeightFormat f) -> const char * {
+          return f == QwenWeightFormat::bf16 ? "bf16"
+                 : f == QwenWeightFormat::fp8_e4m3 ? "fp8"
+                 : f == QwenWeightFormat::q8_0 ? "q8_0"
+                                               : "w4";
+      };
+      // The default configuration is part of the contract: the tests, the engine and
+      // the benchmark all build this kernel with `QwenGemmMtConfig{}`.
+      QwenGemmMtConfig cfg{};
+      check(cfg.mt == 16u && cfg.warps == 4u, "gemm mt config defaults stay 16/4");
+      for (auto format : {QwenWeightFormat::bf16, QwenWeightFormat::fp8_e4m3,
+                          QwenWeightFormat::q8_0, QwenWeightFormat::w4}) {
+          const uint32_t group = format == QwenWeightFormat::w4 ? kQwenW4DefaultGroup
+                                 : format == QwenWeightFormat::q8_0 ? kQwenQ8BlockSize
+                                                                    : 64u;
+          // K per format: every value satisfies that format's own geometry validator
+          // (w4 K % group == 0, q8_0 K % 32 == 0, fp8 K % group == 0, bf16 K even) and
+          // at least one of them is a ragged number of staged K tiles.
+          luisa::vector<uint32_t> ks;
+          ks.emplace_back(384u);
+          ks.emplace_back(format == QwenWeightFormat::w4 ? 256u : 192u);
+          if (format == QwenWeightFormat::bf16) { ks.emplace_back(132u); }
+          for (auto epilogue : {QwenMatmulEpilogue::none, QwenMatmulEpilogue::residual}) {
+              const bool with_residual = epilogue == QwenMatmulEpilogue::residual;
+              auto sh = dev.compile(make_qwen35_gemm_mt_kernel(cfg, format, epilogue));
+              {
+                  const auto name = luisa::string{"gemm mt ragged compile "} + fname(format) +
+                                    (with_residual ? " residual" : " plain");
+                  check(sh.compile_ok(), name.c_str());
+                  if (!sh.compile_ok()) { continue; }
+              }
+              for (uint32_t k : ks) {
+                  const uint32_t M = 17u, N = 37u;
+                  const auto tag = [&](const char *what) {
+                      return luisa::string{"gemm mt ragged "} + what + " " + fname(format) +
+                             " m17 n37 k" + std::to_string(k).c_str() +
+                             (with_residual ? " residual" : " plain");
+                  };
+                  auto plan = plan_qwen35_gemm_mt_dispatch(M, N, k, format, group, cfg);
+                  {
+                      const auto name = tag("plan");
+                      check(plan.ok() && !plan.value->empty(), name.c_str());
+                      if (!plan.ok()) { continue; }
+                  }
+                  luisa::vector<float> x(size_t(M) * k), res(size_t(M) * N);
+                  rng.fill(x, -1.f, 1.f);
+                  rng.fill(res, -0.5f, 0.5f);
+                  luisa::vector<uint32_t> words;
+                  luisa::vector<float> scales;
+                  {
+                      const auto name = tag("host pack");
+                      if (format == QwenWeightFormat::q8_0) {
+                          // Q8_0 only ever comes from already-quantized GGUF blocks:
+                          // full-range signed int8 codes and positive, exactly
+                          // representable FP16 block scales (never a host
+                          // re-quantization), exactly like the multirow arm.
+                          luisa::vector<uint8_t> codes(size_t(k) * N);
+                          luisa::vector<uint16_t> bits(size_t(k) * N / group);
+                          for (auto &c : codes) { c = static_cast<uint8_t>(rng.next() & 0xFFu); }
+                          for (auto &b : bits) {
+                              b = luisa::qwen::f32_to_fp16(
+                                  static_cast<float>(1u + (rng.next() & 0xFFu)) / 4096.0f);
+                          }
+                          const auto st = host_pack_q8_0_codes(codes, bits, k, N, words, scales);
+                          check(st.ok(), name.c_str(), st.message);
+                          if (!st.ok()) { continue; }
+                      } else {
+                          luisa::vector<float> w(size_t(N) * k);
+                          rng.fill(w, -1.f, 1.f);
+                          const auto st = host_pack_matrix(format, w, k, N, group, words, scales);
+                          check(st.ok(), name.c_str(), st.message);
+                          if (!st.ok()) { continue; }
+                      }
+                  }
+                  auto bw = upload(dev, stream, words);
+                  auto bs = upload(dev, stream, scales.empty() ? luisa::vector<float>{0.f} : scales);
+                  auto bx = upload(dev, stream, x);
+                  auto br = upload(dev, stream, res);
+                  auto by = upload(dev, stream,
+                                   luisa::vector<float>(size_t(M) * N + kCanaryPad, kCanary));
+                  stream << sh(bx, bw, bs, br, by, M, N, k, group, plan.value->column_blocks)
+                                .dispatch(plan.value->total_x, plan.value->total_y)
+                         << synchronize();
+                  auto y = download(stream, by, size_t(M) * N + kCanaryPad);
+                  {   // 1. nothing past the end of [M,N] was written.
+                      size_t leaked = 0u;
+                      for (size_t i = size_t(M) * N; i < y.size(); i++) {
+                          leaked += y[i] == kCanary ? 0u : 1u;
+                      }
+                      const auto name = tag("canary tail untouched");
+                      check(leaked == 0u, name.c_str(),
+                            luisa::string{"overwritten canaries: "} +
+                                std::to_string(leaked).c_str());
+                  }
+                  {   // 2. everything inside [M,N] was written.
+                      size_t untouched = 0u;
+                      for (size_t i = 0u; i < size_t(M) * N; i++) {
+                          untouched += y[i] == kCanary ? 1u : 0u;
+                      }
+                      const auto name = tag("every output element written");
+                      check(untouched == 0u, name.c_str(),
+                            luisa::string{"untouched elements: "} +
+                                std::to_string(untouched).c_str());
+                  }
+                  {   // 3. the values, against the shared double-accumulation oracle.
+                      luisa::vector<float> ref;
+                      const auto oracle = tag("cpu oracle");
+                      check(ref_qwen_matmul(format, x, words, scales,
+                                            with_residual ? luisa::span<const float>{res}
+                                                          : luisa::span<const float>{},
+                                            with_residual, M, N, k, group, ref).ok(),
+                            oracle.c_str());
+                      luisa::vector<float> got(y.begin(), y.begin() + size_t(M) * N);
+                      const auto name = tag("vs cpu oracle");
+                      check_close(got, ref, 3e-3f,
+                                  format == QwenWeightFormat::bf16 ? 2e-2f : 4e-1f, name.c_str());
+                  }
+              }
+          }
+      }
+  }
+
 // ---------------------------------------------------------------------------
 // Embedding gather, both formats, ragged hidden; exact decode parity.
 // ---------------------------------------------------------------------------
@@ -888,6 +1037,499 @@ void test_greedy_argmax(Device &dev, Stream &stream) {
     check(run(3u) == vocab, "greedy argmax NaN fail-closed sentinel");
 }
 
+// ---------------------------------------------------------------------------
+// Device-side sampler chain (plan P1-4), included by test_qwen_ops_dsl.cpp.
+//
+// Covers, on EVERY backend (cuda / vk / dx):
+//   1. the device SplitMix64 / uniform_open01 against the host reference,
+//      bit-exactly (the hash) and bit-exactly (the FP32 uniform value);
+//   2. the whole chain (argmax partial -> block sums -> draw) against the host
+//      FP64 `qwen_sample` on deterministic cases: peaked logits, ties, -inf
+//      masking, +inf mass, min_p = 1, NaN / all -inf / filtered fail-closed;
+//   3. the distribution: N draws (default 10^6, QWEN_SAMPLER_DRAWS overrides)
+//      compared with the exact host FP64 distribution through a chi-square
+//      statistic and a KL divergence over the top-64 reference tokens plus one
+//      aggregated tail bucket (so the KL estimator bias dof/(2N) stays ~3e-5).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Exact host FP64 distribution of the device fast path: exp((l - max)/T) with the
+// min_p cutoff, normalized. Written against the CONTRACT (not the sampler code).
+[[nodiscard]] luisa::vector<double> reference_fast_path_probs(
+    const luisa::vector<float> &logits, float temperature, float min_p) {
+    luisa::vector<double> probs(logits.size(), 0.0);
+    double max_logit = -std::numeric_limits<double>::infinity();
+    for (const auto v : logits) { max_logit = std::max(max_logit, static_cast<double>(v)); }
+    const double t = static_cast<double>(temperature);
+    const double cutoff = min_p > 0.0f
+                              ? max_logit + t * std::log(static_cast<double>(min_p))
+                              : -std::numeric_limits<double>::infinity();
+    double total = 0.0;
+    for (size_t i = 0u; i < logits.size(); i++) {
+        const auto v = static_cast<double>(logits[i]);
+        if (v == -std::numeric_limits<double>::infinity() || v < cutoff) { continue; }
+        const auto w = std::exp((v - max_logit) / t);
+        probs[i] = w;
+        total += w;
+    }
+    for (auto &p : probs) { p /= total; }
+    return probs;
+}
+
+// Chi-square + KL over the `buckets` most likely reference tokens, with the whole
+// remainder aggregated into one extra bucket.
+struct SamplerStatistics {
+    double kl{0.0};
+    double chi2{0.0};
+    uint32_t dof{0u};
+    uint64_t outside_top{0u};// draws outside the top buckets (the tail bucket)
+    double tail_reference{0.0};
+};
+
+[[nodiscard]] SamplerStatistics judge_sampler(
+    const luisa::vector<double> &reference, luisa::span<const uint32_t> tokens,
+    uint32_t buckets) {
+    SamplerStatistics s;
+    // Rank the reference tokens by probability (descending) and cut at `buckets`.
+    luisa::vector<uint32_t> order(reference.size());
+    for (uint32_t i = 0u; i < order.size(); i++) { order[i] = i; }
+    const auto desc = [&](uint32_t a, uint32_t b) {
+        return reference[a] != reference[b] ? reference[a] > reference[b] : a < b;
+    };
+    const auto n = std::min<size_t>(buckets, order.size());
+    std::partial_sort(order.begin(), order.begin() + n, order.end(), desc);
+    luisa::vector<int32_t> bucket_of(reference.size(), static_cast<int32_t>(n));// n = tail
+    luisa::vector<double> expected(n + 1u, 0.0);
+    for (uint32_t b = 0u; b < n; b++) {
+        bucket_of[order[b]] = static_cast<int32_t>(b);
+        expected[b] = reference[order[b]];
+    }
+    expected[n] = 0.0;
+    for (const auto p : reference) { expected[n] += p; }
+    for (uint32_t b = 0u; b < n; b++) { expected[n] -= expected[b]; }
+    luisa::vector<double> observed(n + 1u, 0.0);
+    for (const auto token : tokens) {
+        if (token >= bucket_of.size()) { continue; }
+        const auto b = bucket_of[token];
+        observed[static_cast<size_t>(b)] += 1.0;
+        if (static_cast<uint32_t>(b) == n) { s.outside_top++; }
+    }
+    s.tail_reference = expected[n];
+    const auto total = static_cast<double>(tokens.size());
+    for (size_t b = 0u; b <= n; b++) {
+        const auto want = expected[b];
+        const auto got = observed[b];
+        if (got > 0.0 && want > 0.0) {
+            s.kl += (got / total) * std::log((got / total) / want);
+        }
+        if (want * total >= 5.0) {
+            const auto d = got - want * total;
+            s.chi2 += d * d / (want * total);
+            s.dof++;
+        }
+    }
+    return s;
+}
+
+void test_device_sampler(Device &dev, Stream &stream, Rng &rng) {
+    // ---- (1) SplitMix64 / uniform_open01 ----------------------------------
+    constexpr uint32_t rng_count = 4096u;
+    luisa::vector<uint32_t> pairs(4u * rng_count, 0u);
+    const uint64_t seeds[] = {0x51f15eED1234abcdull, 0ull, 0xFFFFFFFFFFFFFFFFull, 12345ull};
+    for (uint32_t i = 0u; i < rng_count; i++) {
+        const auto seed = seeds[i % 4u] + (i / 4u);
+        const uint64_t draw = i < 8u ? i : (static_cast<uint64_t>(rng.next()) << 32u) | rng.next();
+        pairs[i * 4u + 0u] = static_cast<uint32_t>(seed & 0xFFFFFFFFu);
+        pairs[i * 4u + 1u] = static_cast<uint32_t>(seed >> 32u);
+        pairs[i * 4u + 2u] = static_cast<uint32_t>(draw & 0xFFFFFFFFu);
+        pairs[i * 4u + 3u] = static_cast<uint32_t>(draw >> 32u);
+    }
+    auto bpairs = upload(dev, stream, pairs);
+    auto bhash = dev.create_buffer<uint32_t>(2u * rng_count);
+    auto buniform = dev.create_buffer<float>(rng_count);
+    auto rng_sh = dev.compile(make_qwen_sample_rng_kernel());
+    auto rng_plan = plan_qwen_threads(rng_count, qwen_sample_lanes);
+    check(rng_plan.ok(), "device sampler RNG plan");
+    stream << rng_sh(bpairs, bhash, buniform, rng_count).dispatch(qwen_dispatch_threads(*rng_plan.value));
+    auto hash = download(stream, bhash, 2u * rng_count);
+    auto uniform = download(stream, buniform, rng_count);
+    {
+        uint32_t hash_bad = 0u, uniform_bad = 0u;
+        uint64_t first_bad_hash = 0u, first_want_hash = 0u;
+        for (uint32_t i = 0u; i < rng_count; i++) {
+            const auto seed = (static_cast<uint64_t>(pairs[i * 4u + 1u]) << 32u) | pairs[i * 4u + 0u];
+            const auto draw = (static_cast<uint64_t>(pairs[i * 4u + 3u]) << 32u) | pairs[i * 4u + 2u];
+            const auto got_hash = (static_cast<uint64_t>(hash[i * 2u + 0u]) << 32u) | hash[i * 2u + 1u];
+            if (got_hash != luisa::qwen::dsl::host_splitmix64(draw)) {
+                if (hash_bad == 0u) { first_bad_hash = got_hash; first_want_hash = luisa::qwen::dsl::host_splitmix64(draw); }
+                hash_bad++;
+            }
+            if (uniform[i] != luisa::qwen::dsl::host_uniform_open01_f32(seed, draw)) { uniform_bad++; }
+        }
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "%u/%u mismatches (first got=0x%llx want=0x%llx)",
+                      hash_bad, rng_count,
+                      static_cast<unsigned long long>(first_bad_hash),
+                      static_cast<unsigned long long>(first_want_hash));
+        check(hash_bad == 0u, "device splitmix64 bit-matches host_splitmix64", buf);
+        std::snprintf(buf, sizeof(buf), "%u/%u mismatches", uniform_bad, rng_count);
+        check(uniform_bad == 0u, "device uniform_open01 bit-matches the host FP32 image", buf);
+    }
+
+    // ---- (2) the chain, deterministic cases -------------------------------
+    constexpr uint32_t vocab = 248320u;// the real Qwen3.5-4B vocabulary
+    auto partial_sh = dev.compile(make_qwen_greedy_argmax_partial_kernel());
+    auto block_sum_sh = dev.compile(make_qwen_sample_block_sum_kernel());
+    auto draw_sh = dev.compile(make_qwen_sample_draw_kernel());
+    auto logits_buf = dev.create_buffer<float>(vocab);
+    auto pmax = dev.create_buffer<float>(qwen_greedy_argmax_blocks);
+    auto pidx = dev.create_buffer<uint32_t>(qwen_greedy_argmax_blocks);
+    auto pinv = dev.create_buffer<uint32_t>(qwen_greedy_argmax_blocks);
+    auto params_f = dev.create_buffer<float>(qwen_sample_f_count);
+    auto params_u = dev.create_buffer<uint32_t>(qwen_sample_u_count);
+    auto filter_u = dev.create_buffer<uint32_t>(qwen_sample_s_count);
+    auto filter_f = dev.create_buffer<float>(qwen_sample_sf_count);
+    auto next_ids = dev.create_buffer<uint32_t>(1u);
+    auto dec_state = dev.create_buffer<uint32_t>(qwen_dec_state_count);
+    constexpr uint32_t history_capacity = 1u << 20u;
+    auto history = dev.create_buffer<uint32_t>(history_capacity);
+
+    // Runs the chain `draws` times from draw index 0 and returns the tokens. Only
+    // the two argument-free stages run once: the DRAW advances the device draw index
+    // itself, which is exactly the property the static graph relies on.
+    const auto run_chain = [&](const luisa::vector<float> &logits,
+                               const luisa::qwen::dsl::QwenDeviceSampleParams &params,
+                               uint32_t draws, luisa::vector<uint32_t> &tokens,
+                               uint32_t *status_out = nullptr) {
+        tokens.clear();
+        const auto plan = plan_qwen_device_sample(vocab, params);
+        if (!plan.ok()) {
+            check(false, "device sampler plan", plan.status.message);
+            return;
+        }
+        auto block_sums = dev.create_buffer<float>(plan.value->blocks);
+        auto f = luisa::qwen::dsl::host_pack_qwen_sample_f(params);
+        auto u = luisa::qwen::dsl::host_pack_qwen_sample_u(params);
+        auto fu = luisa::qwen::dsl::host_pack_qwen_sample_filter_u();
+        auto ff = luisa::qwen::dsl::host_pack_qwen_sample_filter_f();
+        luisa::vector<uint32_t> state(qwen_dec_state_count, 0u);
+        state[qwen_dec_state_position] = 0u;
+        state[qwen_dec_state_kv_len] = 0u;
+        state[qwen_dec_state_history_slot] = 0u;
+        stream << logits_buf.copy_from(luisa::span{logits})
+               << params_f.copy_from(luisa::span{f})
+               << params_u.copy_from(luisa::span{u})
+                << filter_u.copy_from(luisa::span{fu})
+                << filter_f.copy_from(luisa::span{ff})
+               << dec_state.copy_from(luisa::span{state})
+               << synchronize();
+        stream << partial_sh(logits_buf, pmax, pidx, pinv, vocab)
+                      .dispatch(qwen_dispatch_threads(plan.value->partial))
+               << block_sum_sh(logits_buf, pmax, pinv, block_sums, params_f, params_u, filter_u, filter_f,
+                               vocab, plan.value->blocks)
+                      .dispatch(qwen_dispatch_threads(plan.value->block_sum));
+        for (uint32_t i = 0u; i < draws; i++) {
+            stream << draw_sh(logits_buf, block_sums, next_ids, history, dec_state, params_f,
+                            params_u, filter_u, filter_f, vocab, plan.value->blocks,
+                            history_capacity)
+                          .dispatch(qwen_dispatch_threads(plan.value->draw));
+            // Bound the pending command list: the tokens live on the device anyway.
+            if ((i & 8191u) == 8191u) { stream << synchronize(); }
+        }
+        if (status_out != nullptr) {
+            auto words = download(stream, params_u, qwen_sample_u_count);
+            *status_out = words[qwen_sample_u_status];
+        }
+        tokens = download(stream, history, draws);
+    };
+
+    // (2a) peaked logits: every draw is the argmax.
+    {
+        luisa::vector<float> logits(vocab, -30.0f);
+        logits[1234] = 40.0f;
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 0.8f;
+        luisa::vector<uint32_t> tokens;
+        run_chain(logits, params, 64u, tokens);
+        uint32_t bad = 0u;
+        for (const auto token : tokens) {
+            if (token != 1234u) { bad++; }
+        }
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%u/64 draws off the argmax", bad);
+        check(bad == 0u, "device sampler peaked logits select the argmax", buf);
+    }
+    // (2b) token-for-token agreement with the host FP64 reference on a multi-modal
+    //      row. The FP32 cumulative sums can disagree with the FP64 reference within
+    //      one ulp of a prefix boundary, so the assertion is a RATE bound, and the
+    //      distribution test (2f) pins the probabilities themselves.
+    {
+        luisa::vector<float> logits(vocab);
+        for (uint32_t i = 0u; i < vocab; i++) {
+            const auto x = static_cast<double>(i % 4096u);
+            logits[i] = static_cast<float>(
+                6.0 * std::exp(-0.5 * (x - 3.0) * (x - 3.0) / 4.0) +
+                4.0 * std::exp(-0.5 * (x - 17.0) * (x - 17.0) / 9.0) +
+                2.5 * std::exp(-0.5 * (x - 61.0) * (x - 61.0) / 25.0) +
+                0.4 * std::sin(x * 0.7) - 0.004 * x);
+        }
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 0.8f;
+        params.min_p = 0.05f;
+        constexpr uint32_t draws = 1024u;
+        luisa::vector<uint32_t> tokens;
+        run_chain(logits, params, draws, tokens);
+        luisa::qwen::QwenSampleOptions options;
+        options.temperature = params.temperature;
+        options.min_p = params.min_p;
+        options.seed = params.seed;
+        uint32_t mismatch = 0u;
+        for (uint32_t i = 0u; i < draws; i++) {
+            const auto want = luisa::qwen::qwen_sample(luisa::span{logits}, options, i);
+            if (!want.ok() || *want.value != tokens[i]) { mismatch++; }
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%u/%u tokens differ from the host FP64 reference", mismatch, draws);
+        check(mismatch <= draws / 100u, "device sampler agrees with the host FP64 chain", buf);
+    }
+    // (2c) min_p = 1.0 keeps only the max-tied set: uniform over the tied indices.
+    {
+        luisa::vector<float> logits(vocab, -12.0f);
+        logits[7] = 5.0f;
+        logits[300] = 5.0f;
+        logits[70000] = 5.0f;
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 1.0f;
+        params.min_p = 1.0f;
+        constexpr uint32_t draws = 3072u;
+        luisa::vector<uint32_t> tokens;
+        run_chain(logits, params, draws, tokens);
+        uint32_t hit[3] = {0u, 0u, 0u};
+        uint32_t other = 0u;
+        for (const auto t : tokens) {
+            if (t == 7u) { hit[0]++; }
+            else if (t == 300u) { hit[1]++; }
+            else if (t == 70000u) { hit[2]++; }
+            else { other++; }
+        }
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "counts %u/%u/%u, %u outside the tied set",
+                      hit[0], hit[1], hit[2], other);
+        const auto want = draws / 3u;
+        const bool balanced = hit[0] > want / 2u && hit[0] < want * 2u &&
+                             hit[1] > want / 2u && hit[1] < want * 2u &&
+                             hit[2] > want / 2u && hit[2] < want * 2u;
+        check(other == 0u && balanced, "device sampler min_p = 1 is uniform over the max-tied set", buf);
+    }
+    // (2d) -inf masks entries; +inf entries share the mass.
+    {
+        luisa::vector<float> logits(vocab, -std::numeric_limits<float>::infinity());
+        logits[11] = 0.0f;
+        logits[500000u % vocab] = -2.0f;
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 0.7f;
+        luisa::vector<uint32_t> tokens;
+        run_chain(logits, params, 256u, tokens);
+        uint32_t bad = 0u;
+        for (const auto t : tokens) {
+            if (t != 11u && t != (500000u % vocab)) { bad++; }
+        }
+        check(bad == 0u, "device sampler never selects a -inf masked token");
+        // +inf mass: only the three +inf entries may win, uniformly.
+        luisa::vector<float> inf_logits(vocab, -100.0f);
+        inf_logits[100] = std::numeric_limits<float>::infinity();
+        inf_logits[200] = std::numeric_limits<float>::infinity();
+        inf_logits[300] = std::numeric_limits<float>::infinity();
+        luisa::vector<uint32_t> inf_tokens;
+        run_chain(inf_logits, params, 300u, inf_tokens);
+        uint32_t inf_hit = 0u, inf_other = 0u;
+        for (const auto t : inf_tokens) {
+            if (t == 100u || t == 200u || t == 300u) { inf_hit++; }
+            else { inf_other++; }
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%u hits, %u misses", inf_hit, inf_other);
+        check(inf_other == 0u && inf_hit == 300u, "device sampler +inf entries own the mass", buf);
+    }
+    // (2e) fail-closed paths: NaN, all -inf, and a filtered (top_k / top_p) request.
+    {
+        luisa::vector<float> logits(vocab, -1.0f);
+        logits[5] = std::numeric_limits<float>::quiet_NaN();
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 1.0f;
+        luisa::vector<uint32_t> tokens;
+        uint32_t status = 0u;
+        run_chain(logits, params, 1u, tokens, &status);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "status=%u token=%u", status, tokens.empty() ? 0u : tokens[0]);
+        check(status == luisa::qwen::dsl::qwen_sample_status_nan && !tokens.empty() && tokens[0] == vocab,
+              "device sampler NaN fail-closed", buf);
+
+        luisa::vector<float> all_inf(vocab, -std::numeric_limits<float>::infinity());
+        run_chain(all_inf, params, 1u, tokens, &status);
+        std::snprintf(buf, sizeof(buf), "status=%u token=%u", status, tokens.empty() ? 0u : tokens[0]);
+        check(status == luisa::qwen::dsl::qwen_sample_status_zero_mass && !tokens.empty() && tokens[0] == vocab,
+              "device sampler all -inf fail-closed", buf);
+
+              // The filtered chain (plan P1-4) is served by the device now, and its whole
+              // contract lives in test_qwen_sampler so this suite stays fast; only the
+              // planner's mode selection is checked here.
+              auto filtered = params;
+              filtered.top_k = 40u;
+              filtered.top_p = 0.9f;
+              const auto filtered_plan = plan_qwen_device_sample(vocab, filtered);
+              check(filtered_plan.ok() && filtered_plan.value->filtered() &&
+                        filtered_plan.value->top_k_active && filtered_plan.value->top_p_active,
+                    "the planner reports a filtered request as filtered");
+        auto invalid = params;
+        invalid.temperature = -1.0f;
+        check(!plan_qwen_device_sample(vocab, invalid).ok(),
+              "the planner refuses an invalid temperature");
+        check(!plan_qwen_device_sample(0u, params).ok(), "the planner refuses an empty vocabulary");
+        check(!plan_qwen_device_sample(262145u, params).ok(),
+              "the planner refuses a vocabulary above the block envelope");
+    }
+
+    // (2f) UNIFORM logits: every weight is exactly 1.0, so the block sums are exact
+    // integers and the crossing is analytic: the selected token MUST be
+    // floor(u * vocab). This isolates the RNG + crossing logic from every FP32
+    // summation detail, and it covers the far end of the block envelope (970
+    // blocks, the last one partial).
+    {
+        luisa::vector<float> uniform_logits(vocab, 0.0f);
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 1.0f;
+        constexpr uint32_t draws = 4096u;
+        luisa::vector<uint32_t> tokens;
+        run_chain(uniform_logits, params, draws, tokens);
+        // Two references: the EXACT device rule (the FP32 threshold and an exact
+        // integer cumulative, i.e. the first token whose cumulative reaches
+        // ceil(threshold) - 1) must match token for token, and the FP64 reference
+        // may differ only where a 24-bit threshold lands on the other side of an
+        // integer -- a boundary effect of the FP32 draw, not of the crossing logic.
+        uint32_t bad_device = 0u, bad_fp64 = 0u, worst = 0u;
+        for (uint32_t i = 0u; i < draws; i++) {
+            const auto u32 = luisa::qwen::dsl::host_uniform_open01_f32(params.seed, i);
+            const auto threshold = u32 * static_cast<float>(vocab);// the kernel's FP32 product
+            const auto expect = static_cast<uint32_t>(std::ceil(static_cast<double>(threshold))) - 1u;
+            if (tokens[i] != expect) {
+                bad_device++;
+                const auto diff = tokens[i] > expect ? tokens[i] - expect : expect - tokens[i];
+                worst = std::max(worst, diff);
+            }
+            const auto u64 = luisa::qwen::dsl::host_uniform_open01(params.seed, i);
+            const auto expect64 = static_cast<uint32_t>(u64 * static_cast<double>(vocab));
+            if (tokens[i] != expect64) { bad_fp64++; }
+        }
+        char buf[224];
+        std::snprintf(buf, sizeof(buf),
+                      "%u/%u FP32-threshold mismatches (worst offset %u), %u/%u FP64-boundary draws",
+                      bad_device, draws, worst, bad_fp64, draws);
+        check(bad_device == 0u, "device sampler reproduces the exact FP32 uniform crossing", buf);
+        check(bad_fp64 <= draws / 100u,
+              "device sampler uniform crossing matches the FP64 reference except at boundaries", buf);
+    }
+
+    // (2g) exp FIDELITY ladder: a handful of tokens whose probabilities span eight
+    // decades (1, e^-1, ..., e^-7 at T = 1). The empirical frequencies expose an
+    // exp() that loses accuracy on large negative arguments, which is invisible in
+    // a peaked distribution but dominates a long tail.
+    {
+        constexpr uint32_t ladder = 8u;
+        luisa::vector<float> ladder_logits(vocab, -100.0f);
+        for (uint32_t k = 0u; k < ladder; k++) {
+            ladder_logits[k * 1000u] = -static_cast<float>(k);
+        }
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = 1.0f;
+        constexpr uint32_t draws = 200000u;
+        luisa::vector<uint32_t> tokens;
+        run_chain(ladder_logits, params, draws, tokens);
+        const auto reference = reference_fast_path_probs(ladder_logits, params.temperature, params.min_p);
+        luisa::vector<uint32_t> counts(ladder, 0u);
+        uint32_t outside = 0u;
+        for (const auto t : tokens) {
+            if (t % 1000u == 0u && t / 1000u < ladder) { counts[t / 1000u]++; }
+            else { outside++; }
+        }
+        char buf[512];
+        auto len = std::snprintf(buf, sizeof(buf), "outside=%u |", outside);
+        bool ok = outside == 0u;
+        for (uint32_t k = 0u; k < ladder; k++) {
+            const auto got = static_cast<double>(counts[k]);
+            const auto want = reference[k * 1000u] * draws;
+            // Four binomial standard deviations plus one draw: a 1% weight error
+            // (what a relaxed-precision exp produced on Vulkan) is far outside this
+            // band for every bucket with a meaningful count.
+            const auto sigma = std::sqrt(want * (1.0 - reference[k * 1000u]));
+            if (std::fabs(got - want) > 4.0 * sigma + 1.0) { ok = false; }
+            len += std::snprintf(buf + len, sizeof(buf) - len, " e^-%u: %.5g/%.5g", k,
+                                 got / draws, want / draws);
+        }
+        check(ok, "device sampler exp fidelity across eight decades", buf);
+    }
+
+    // ---- (3) distribution -------------------------------------------------
+    // 10^6 draws per case by default (QWEN_SAMPLER_DRAWS overrides). Each draw is
+    // ONE launch of the draw kernel: the chain's argument-free stages run once and
+    // the device advances its own draw index, so no host upload is in the loop.
+    const auto draws = [] {
+        if (const auto *env = std::getenv("QWEN_SAMPLER_DRAWS")) {
+            const auto v = std::atoi(env);
+            if (v > 0) { return static_cast<uint32_t>(v); }
+        }
+        return 1000000u;
+    }();
+    luisa::vector<float> logits(vocab);
+    for (uint32_t i = 0u; i < vocab; i++) {
+        const auto x = static_cast<double>(i);
+        logits[i] = static_cast<float>(
+            7.0 * std::exp(-0.5 * (x - 3.0) * (x - 3.0) / 6.0) +
+            5.0 * std::exp(-0.5 * (x - 40.0) * (x - 40.0) / 30.0) +
+            3.0 * std::exp(-0.5 * (x - 900.0) * (x - 900.0) / 400.0) +
+            1.5 * std::exp(-0.5 * (x - 20000.0) * (x - 20000.0) / 9000.0) +
+            0.5 * std::sin(x * 0.11) - 0.00005 * x);
+    }
+    struct Case {
+        const char *name;
+        float temperature;
+        float min_p;
+    };
+    const Case cases[] = {
+        {"T=0.8", 0.8f, 0.0f},
+        {"T=0.8,min_p=0.05", 0.8f, 0.05f},
+        {"T=0.5", 0.5f, 0.0f},
+        {"T=1.5", 1.5f, 0.0f},
+        {"T=0.8,min_p=0.5", 0.8f, 0.5f},
+    };
+    for (const auto &c : cases) {
+        luisa::qwen::dsl::QwenDeviceSampleParams params;
+        params.temperature = c.temperature;
+        params.min_p = c.min_p;
+        luisa::vector<uint32_t> tokens;
+        const auto t0 = std::chrono::steady_clock::now();
+        run_chain(logits, params, draws, tokens);
+        const auto ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        const auto reference = reference_fast_path_probs(logits, c.temperature, c.min_p);
+        const auto judgement = judge_sampler(reference, tokens, 64u);
+        const auto chi2_bound = static_cast<double>(judgement.dof) +
+                                6.0 * std::sqrt(2.0 * static_cast<double>(judgement.dof)) + 10.0;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "draws=%u support=%u tail=%.4g kl=%.3e chi2=%.1f/%u bound=%.1f (%.1f ms)",
+                      draws, judgement.dof, judgement.tail_reference, judgement.kl,
+                      judgement.chi2, judgement.dof, chi2_bound, ms);
+        // KL bound: the estimator bias over `dof` buckets is dof / (2 * draws)
+        // (~3e-5 at 10^6 draws), so 1e-3 is a real margin, not noise.
+        const luisa::string label = luisa::string{"device sampler distribution "} + c.name;
+        check(judgement.kl < 1e-3 && judgement.chi2 < chi2_bound, label.c_str(), buf);
+    }
+}
+
+}// namespace
 // ---------------------------------------------------------------------------
 // Full attention chain: prepare(+append) -> prefill -> decode -> standalone
 // RoPE / KV append. GQA 4q/2kv, hd=64, rope 16, history pos0=3, T=5, cap=11.
@@ -5649,6 +6291,850 @@ void test_merged_decode_gemv(Device &dev, Stream &stream, Rng &rng) {
           "merged attn plan refuses a K that violates the packed contract (fp8 K % 512)");
 }
 
+// ---------------------------------------------------------------------------
+// plan.md P2-1: ADJACENT-NODE FUSION CATALOGUE
+//
+// Every fusion is a DIFFERENTIAL test: the fused kernel is compared against the
+// exact sequence of launches it replaces in the engine, so "the fusion changed no
+// number" is a measured property, not a claim. The projection fusions must agree
+// BIT FOR BIT (they run the same per-row dot realization in the same order); the
+// embedding and attention fusions also share the reference realization's code path,
+// and every family is additionally checked against the independent CPU oracles
+// (`ref_qwen_embedding`, `ref_qwen_rmsnorm_snapshot`, `ref_qwen_attn_decode`).
+// ---------------------------------------------------------------------------
+
+// Host packer shared by the multi-buffer projection tests: the SAME packing the
+// per-projection reference launches consume, one buffer per projection (that is
+// exactly the difference to the offline-merged tests above, which pack ONE
+// concatenated matrix). q8_0 goes through the native block ABI, W4 through the
+// clipping search of the shared packer.
+void pack_projection_host(Rng &rng, QwenWeightFormat format, luisa::span<const float> w,
+                          uint64_t k, uint32_t n, uint32_t group,
+                          luisa::vector<uint32_t> &words, luisa::vector<float> &scales) {
+    if (format != QwenWeightFormat::q8_0) {
+        host_pack_matrix(format, w, k, n, group, words, scales);
+        return;
+    }
+    luisa::vector<uint8_t> codes(static_cast<size_t>(k) * n);
+    luisa::vector<uint16_t> bits(static_cast<size_t>(k) * n / group);
+    for (auto &c : codes) { c = static_cast<uint8_t>(rng.next() & 0xFFu); }
+    for (auto &b : bits) {
+        b = luisa::qwen::f32_to_fp16(static_cast<float>(1u + (rng.next() & 0xFFu)) / 65536.0f);
+    }
+    host_pack_q8_0_codes(codes, bits, k, n, words, scales);
+}
+
+// items 1 and 2: GDN QKV+Z+alpha+beta and attention Q+K+V in ONE launch each.
+void test_fused_projection_multibuffer(Device &dev, Stream &stream, Rng &rng) {
+    using namespace luisa::qwen::dsl;
+    constexpr uint32_t K = 2560u;
+    const auto label = [](QwenWeightFormat f) {
+        return f == QwenWeightFormat::bf16    ? "bf16"
+               : f == QwenWeightFormat::q8_0 ? "q8_0"
+               : f == QwenWeightFormat::w4   ? "w4"
+                                             : "fp8";
+    };
+    // W4 packs through the clipping search, so the shapes stay small there; the
+    // K contract is the one that matters (2560 divides every format's pack).
+    for (auto format : {QwenWeightFormat::bf16, QwenWeightFormat::fp8_e4m3,
+                        QwenWeightFormat::q8_0, QwenWeightFormat::w4}) {
+        const uint32_t group = format == QwenWeightFormat::q8_0 ? kQwenQ8BlockSize
+                               : format == QwenWeightFormat::w4 ? 128u
+                                                                : 64u;
+        const bool generic = format == QwenWeightFormat::bf16;
+        const auto tag = [&](const char *what) {
+            return luisa::string{what} + " " + label(format);
+        };
+        auto gemv = generic ? dev.compile(make_qwen_gemv_kernel(format, QwenMatmulEpilogue::none))
+                            : dev.compile(make_qwen35_decode_gemv_kernel(
+                                  format, QwenMatmulEpilogue::none));
+
+        // ---- item 1: GDN input projection + gates in ONE launch --------------
+        {
+            constexpr uint32_t G_QKV = 510u, G_Z = 254u, G_H = 17u;
+            luisa::vector<float> x(K), w_qkv(size_t(G_QKV) * K), w_z(size_t(G_Z) * K);
+            luisa::vector<float> w_a(size_t(G_H) * K), w_b(size_t(G_H) * K);
+            luisa::vector<float> ssm_a(G_H), dt_bias(G_H);
+            rng.fill(x, -1.f, 1.f);
+            rng.fill(w_qkv, -1.f, 1.f);
+            rng.fill(w_z, -1.f, 1.f);
+            rng.fill(w_a, -1.f, 1.f);
+            rng.fill(w_b, -1.f, 1.f);
+            rng.fill(ssm_a, -2.f, -0.1f);
+            rng.fill(dt_bias, -0.5f, 0.5f);
+            luisa::vector<uint32_t> qw, zw, aw, bw;
+            luisa::vector<float> qs, zs, as, bs;
+            pack_projection_host(rng, format, w_qkv, K, G_QKV, group, qw, qs);
+            pack_projection_host(rng, format, w_z, K, G_Z, group, zw, zs);
+            pack_projection_host(rng, format, w_a, K, G_H, group, aw, as);
+            pack_projection_host(rng, format, w_b, K, G_H, group, bw, bs);
+            const auto dummy = luisa::vector<float>{0.f};
+            auto bx = upload(dev, stream, x);
+            auto bqw = upload(dev, stream, qw);
+            auto bqs = upload(dev, stream, qs.empty() ? dummy : qs);
+            auto bzw = upload(dev, stream, zw);
+            auto bzs = upload(dev, stream, zs.empty() ? dummy : zs);
+            auto baw = upload(dev, stream, aw);
+            auto bas = upload(dev, stream, as.empty() ? dummy : as);
+            auto bbw = upload(dev, stream, bw);
+            auto bbs = upload(dev, stream, bs.empty() ? dummy : bs);
+            auto bssm = upload(dev, stream, ssm_a);
+            auto bdt = upload(dev, stream, dt_bias);
+            auto f_qkv = dev.create_buffer<float>(G_QKV);
+            auto f_z = dev.create_buffer<float>(G_Z);
+            auto f_beta = dev.create_buffer<float>(G_H);
+            auto f_g = dev.create_buffer<float>(G_H);
+            auto r_qkv = dev.create_buffer<float>(G_QKV);
+            auto r_z = dev.create_buffer<float>(G_Z);
+            auto r_beta = dev.create_buffer<float>(G_H);
+            auto r_g = dev.create_buffer<float>(G_H);
+            auto fused = dev.compile(make_qwen35_fused_gdn_in_gemv_kernel(format));
+            auto fused_plan = plan_qwen35_fused_gdn_in_gemv_dispatch(G_QKV, G_Z, G_H, K, format, group);
+            check(fused_plan.ok(), tag("fused gdn plan").c_str());
+            if (fused_plan.ok()) {
+                stream << fused(bx, bqw, bqs, bzw, bzs, baw, bas, bbw, bbs, bssm, bdt,
+                                f_qkv, f_z, f_beta, f_g,
+                                K, group, G_QKV, G_Z, G_H, 20.f)
+                              .dispatch(qwen_dispatch_threads(*fused_plan.value));
+            }
+            // Reference: the four launches the engine records without the fusion.
+            const auto run_gemv = [&](Buffer<uint32_t> &w, Buffer<float> &s, uint32_t rows,
+                                      Buffer<float> &dst) {
+                auto planned = plan_qwen35_decode_gemv_dispatch(rows, K, format, group);
+                check(planned.ok(), tag("fused gdn reference gemv plan").c_str());
+                if (!planned.ok()) { return; }
+                stream << gemv(bx.view(), w.view(), s.view(), s.view(), dst.view(),
+                               1u, rows, K, group)
+                              .dispatch(qwen_dispatch_threads(*planned.value));
+            };
+            run_gemv(bqw, bqs, G_QKV, r_qkv);
+            run_gemv(bzw, bzs, G_Z, r_z);
+            {
+                auto gates = dev.compile(make_qwen_gdn_decode_gates_kernel(format));
+                auto planned = plan_qwen_gdn_decode_gates_dispatch(G_H, K, format, group);
+                check(planned.ok(), tag("fused gdn reference gates plan").c_str());
+                if (planned.ok()) {
+                    stream << gates(bx, baw, bas, bbw, bbs, bssm, bdt, r_beta, r_g,
+                                    K, G_H, group, 20.f)
+                                  .dispatch(qwen_dispatch_threads(*planned.value));
+                }
+            }
+            // CUDA and Vulkan match the unmerged GEMV bit-for-bit; DXC on DX12 may
+            // contract `x * w * scale + acc` into `mad` slightly differently across
+            // branch arms (~1 ULP on q8_0/w4 over K=2560).
+            const bool is_dx = dev.backend_name() == luisa::string_view{"dx"};
+            const auto check_fused = [&](const luisa::vector<float> &got,
+                                         const luisa::vector<float> &want, const char *name) {
+                if (is_dx && (format == QwenWeightFormat::q8_0 || format == QwenWeightFormat::w4)) {
+                    check_close(got, want, 1e-5f, 1e-5f, name);
+                } else {
+                    check_exact(got, want, name);
+                }
+            };
+            check_fused(download(stream, f_qkv, G_QKV), download(stream, r_qkv, G_QKV),
+                        tag("fused gdn QKV == the QKV GEMV, bit for bit").c_str());
+            check_fused(download(stream, f_z, G_Z), download(stream, r_z, G_Z),
+                        tag("fused gdn Z == the Z GEMV, bit for bit").c_str());
+            check_fused(download(stream, f_beta, G_H), download(stream, r_beta, G_H),
+                        tag("fused gdn beta == the fused gate kernel, bit for bit").c_str());
+            check_fused(download(stream, f_g, G_H), download(stream, r_g, G_H),
+                        tag("fused gdn g == the fused gate kernel, bit for bit").c_str());
+            // Epilogue sanity on the fused launch's own outputs: ssm_a < 0 and
+            // softplus > 0 => g <= 0, sigmoid lands in [0, 1].
+            const auto g_got = download(stream, f_g, G_H);
+            const auto b_got = download(stream, f_beta, G_H);
+            bool ok = true;
+            for (uint32_t h = 0; h < G_H; h++) {
+                ok = ok && std::isfinite(g_got[h]) && g_got[h] <= 0.0f &&
+                     std::isfinite(b_got[h]) && b_got[h] >= 0.0f && b_got[h] <= 1.0f;
+            }
+            check(ok, tag("fused gdn gate epilogue range").c_str());
+        }
+
+        // ---- item 2: attention Q + K + V in ONE launch ----------------------
+        {
+            constexpr uint32_t A_Q = 508u, A_KV = 126u;
+            luisa::vector<float> x(K), w_q(size_t(A_Q) * K), w_k(size_t(A_KV) * K), w_v(size_t(A_KV) * K);
+            rng.fill(x, -1.f, 1.f);
+            rng.fill(w_q, -1.f, 1.f);
+            rng.fill(w_k, -1.f, 1.f);
+            rng.fill(w_v, -1.f, 1.f);
+            luisa::vector<uint32_t> qw, kw, vw;
+            luisa::vector<float> qs, ks, vs;
+            pack_projection_host(rng, format, w_q, K, A_Q, group, qw, qs);
+            pack_projection_host(rng, format, w_k, K, A_KV, group, kw, ks);
+            pack_projection_host(rng, format, w_v, K, A_KV, group, vw, vs);
+            const auto dummy = luisa::vector<float>{0.f};
+            auto bx = upload(dev, stream, x);
+            auto bqw = upload(dev, stream, qw);
+            auto bqs = upload(dev, stream, qs.empty() ? dummy : qs);
+            auto bkw = upload(dev, stream, kw);
+            auto bks = upload(dev, stream, ks.empty() ? dummy : ks);
+            auto bvw = upload(dev, stream, vw);
+            auto bvs = upload(dev, stream, vs.empty() ? dummy : vs);
+            auto f_q = dev.create_buffer<float>(A_Q);
+            auto f_k = dev.create_buffer<float>(A_KV);
+            auto f_v = dev.create_buffer<float>(A_KV);
+            auto r_q = dev.create_buffer<float>(A_Q);
+            auto r_k = dev.create_buffer<float>(A_KV);
+            auto r_v = dev.create_buffer<float>(A_KV);
+            auto fused = dev.compile(make_qwen35_fused_attn_qkv_gemv_kernel(format));
+            auto fused_plan = plan_qwen35_fused_attn_qkv_gemv_dispatch(A_Q, A_KV, K, format, group);
+            check(fused_plan.ok(), tag("fused attn plan").c_str());
+            if (fused_plan.ok()) {
+                stream << fused(bx, bqw, bqs, bkw, bks, bvw, bvs, f_q, f_k, f_v,
+                                K, group, A_Q, A_KV)
+                              .dispatch(qwen_dispatch_threads(*fused_plan.value));
+            }
+            const auto run_gemv = [&](Buffer<uint32_t> &w, Buffer<float> &s, uint32_t rows,
+                                      Buffer<float> &dst) {
+                auto planned = plan_qwen35_decode_gemv_dispatch(rows, K, format, group);
+                check(planned.ok(), tag("fused attn reference gemv plan").c_str());
+                if (!planned.ok()) { return; }
+                stream << gemv(bx.view(), w.view(), s.view(), s.view(), dst.view(),
+                               1u, rows, K, group)
+                              .dispatch(qwen_dispatch_threads(*planned.value));
+            };
+            run_gemv(bqw, bqs, A_Q, r_q);
+            run_gemv(bkw, bks, A_KV, r_k);
+            run_gemv(bvw, bvs, A_KV, r_v);
+            const bool is_dx = dev.backend_name() == luisa::string_view{"dx"};
+            const auto check_fused = [&](const luisa::vector<float> &got,
+                                         const luisa::vector<float> &want, const char *name) {
+                if (is_dx && (format == QwenWeightFormat::q8_0 || format == QwenWeightFormat::w4)) {
+                    check_close(got, want, 1e-5f, 1e-5f, name);
+                } else {
+                    check_exact(got, want, name);
+                }
+            };
+            check_fused(download(stream, f_q, A_Q), download(stream, r_q, A_Q),
+                        tag("fused attn Q == the Q GEMV, bit for bit").c_str());
+            check_fused(download(stream, f_k, A_KV), download(stream, r_k, A_KV),
+                        tag("fused attn K == the K GEMV, bit for bit").c_str());
+            check_fused(download(stream, f_v, A_KV), download(stream, r_v, A_KV),
+                        tag("fused attn V == the V GEMV, bit for bit").c_str());
+        }
+    }
+    // ---- fail-closed plans, and W4 acceptance (the multi-buffer route needs no
+    // merged matrix, so unlike the offline merge it DOES cover W4) --------------
+    check(!plan_qwen35_fused_gdn_in_gemv_dispatch(0u, 254u, 17u, K, QwenWeightFormat::bf16, 0u).ok(),
+          "fused gdn plan refuses an empty qkv segment");
+    check(!plan_qwen35_fused_gdn_in_gemv_dispatch(510u, 254u, 0u, K, QwenWeightFormat::bf16, 0u).ok(),
+          "fused gdn plan refuses an empty gate segment");
+    check(!plan_qwen35_fused_gdn_in_gemv_dispatch(510u, 254u, 17u, 2304u,
+                                                  QwenWeightFormat::fp8_e4m3, 64u)
+               .ok(),
+          "fused gdn plan refuses a K that violates the packed contract (fp8 K % 512)");
+    check(!plan_qwen35_fused_attn_qkv_gemv_dispatch(0u, 128u, K, QwenWeightFormat::bf16, 0u).ok(),
+          "fused attn plan refuses an empty q segment");
+    check(plan_qwen35_fused_gdn_in_gemv_dispatch(510u, 254u, 17u, K, QwenWeightFormat::w4, 128u).ok(),
+          "fused gdn plan accepts W4 (no merged matrix involved)");
+    check(plan_qwen35_fused_attn_qkv_gemv_dispatch(508u, 126u, K, QwenWeightFormat::w4, 128u).ok(),
+          "fused attn plan accepts W4");
+}
+
+// item 3: embedding gather + layer-0 input RMSNorm + residual snapshot.
+void test_embedding_rmsnorm_fused(Device &dev, Stream &stream, Rng &rng) {
+    using namespace luisa::qwen::dsl;
+    constexpr uint32_t dim = qwen35_rmsnorm_model_dim;// 2560: the compile-time contract
+    constexpr uint32_t block = 256u;
+    constexpr uint32_t tokens = 3u;
+    for (auto format : {QwenWeightFormat::bf16, QwenWeightFormat::fp8_e4m3,
+                        QwenWeightFormat::q8_0, QwenWeightFormat::w4}) {
+        const uint32_t group = format == QwenWeightFormat::q8_0 ? kQwenQ8BlockSize
+                               : format == QwenWeightFormat::w4 ? 128u
+                                                                : 64u;
+        // W4 packs through the clipping search: keep its table small.
+        const uint32_t vocab = format == QwenWeightFormat::w4 ? 257u : 2048u;
+        luisa::vector<uint32_t> ids(tokens);
+        for (auto &id : ids) { id = rng.next() % vocab; }
+        ids[0] = vocab - 1u;// exercise the last row of the table
+        luisa::vector<float> table_w(static_cast<size_t>(vocab) * dim), norm_w(dim);
+        rng.fill(table_w, -1.f, 1.f);
+        rng.fill(norm_w, -1.f, 1.f);
+        luisa::vector<uint32_t> words;
+        luisa::vector<float> scales;
+        pack_projection_host(rng, format, table_w, dim, vocab, group, words, scales);
+        auto bids = upload(dev, stream, ids);
+        auto bwords = upload(dev, stream, words);
+        auto bscales = upload(dev, stream, scales.empty() ? luisa::vector<float>{0.f} : scales);
+        auto bnorm = upload(dev, stream, norm_w);
+        auto emb = dev.create_buffer<float>(size_t(tokens) * dim);
+        auto ref_y = dev.create_buffer<float>(size_t(tokens) * dim);
+        auto ref_res = dev.create_buffer<float>(size_t(tokens) * dim);
+        auto f_y = dev.create_buffer<float>(size_t(tokens) * dim);
+        auto f_res = dev.create_buffer<float>(size_t(tokens) * dim);
+        // Reference: the two launches the engine records without the fusion.
+        auto emb_plan = plan_qwen_embedding_dispatch(tokens, dim);
+        auto norm_plan = plan_qwen35_rmsnorm_reg_dispatch(tokens, dim, block);
+        check(emb_plan.ok() && norm_plan.ok(), "embedding+rmsnorm reference plans");
+        auto gather = dev.compile(make_qwen_embedding_kernel(format));
+        auto norm = dev.compile(make_qwen35_rmsnorm_reg_kernel(QwenNormEpilogue::snapshot, dim, block));
+        if (emb_plan.ok() && norm_plan.ok()) {
+            stream << gather(bids, bwords, bscales, emb, tokens, dim, vocab, group,
+                             emb_plan.value->padded_cols)
+                          .dispatch(emb_plan.value->total_x, emb_plan.value->total_y)
+                   << norm(emb, bnorm, bscales, ref_y, ref_res, tokens, dim, 1e-6f)
+                          .dispatch(qwen_dispatch_threads(*norm_plan.value));
+        }
+        auto fused = dev.compile(make_qwen35_embedding_rmsnorm_kernel(format, dim, block));
+        auto fused_plan = plan_qwen35_embedding_rmsnorm_dispatch(tokens, dim, block);
+        check(fused_plan.ok(), "embedding+rmsnorm fused plan");
+        if (fused_plan.ok()) {
+            stream << fused(bids, bwords, bscales, bnorm, f_y, f_res, tokens, dim, vocab, group, 1e-6f)
+                          .dispatch(qwen_dispatch_threads(*fused_plan.value));
+        }
+        const auto name = [&](const char *what) {
+            return luisa::string{"embedding+rmsnorm "} + what + " " +
+                   luisa::string{qwen_weight_format_name(format)};
+        };
+        check_exact(download(stream, f_res, size_t(tokens) * dim),
+                    download(stream, ref_res, size_t(tokens) * dim),
+                    name("residual snapshot == the gather, bit for bit").c_str());
+        const auto fused_y = download(stream, f_y, size_t(tokens) * dim);
+        check_exact(fused_y, download(stream, ref_y, size_t(tokens) * dim),
+                    name("normed output == the snapshot pass, bit for bit").c_str());
+        // Independent CPU oracles (double accumulation, separate code path).
+        const auto cpu_scales = scales.empty() ? luisa::vector<float>{0.f} : scales;
+        luisa::vector<float> cpu_emb, cpu_y, cpu_res;
+        check(ref_qwen_embedding(format, ids, words, cpu_scales, dim, vocab, group, cpu_emb).ok(),
+              name("cpu gather oracle").c_str());
+        check(ref_qwen_rmsnorm_snapshot(cpu_emb, norm_w, tokens, dim, 1e-6f, cpu_y, cpu_res).ok(),
+              name("cpu snapshot oracle").c_str());
+        check_close(fused_y, cpu_y, 2e-5f, 2e-5f, name("normed output vs the cpu oracle").c_str());
+        // The geometry guard: a runtime dim that is not the compiled one is a no-op.
+        if (fused_plan.ok() && format == QwenWeightFormat::bf16) {
+            luisa::vector<float> poison(size_t(tokens) * dim, -7.0f);
+            stream << f_y.copy_from(luisa::span<const float>{poison})
+                   << fused(bids, bwords, bscales, bnorm, f_y, f_res, tokens, dim - block,
+                            vocab, group, 1e-6f)
+                          .dispatch(qwen_dispatch_threads(*fused_plan.value));
+            const auto after = download(stream, f_y, size_t(tokens) * dim);
+            bool untouched = true;
+            for (size_t i = 0; i < after.size(); i++) { untouched = untouched && after[i] == -7.0f; }
+            check(untouched, "embedding+rmsnorm is a guarded no-op on a geometry mismatch");
+        }
+    }
+    check(!plan_qwen35_embedding_rmsnorm_dispatch(4u, 2500u, 256u).ok(),
+          "embedding+rmsnorm planner refuses dim % block != 0");
+    check(plan_qwen35_embedding_rmsnorm_dispatch(4u, dim, block).ok(),
+          "embedding+rmsnorm planner accepts the model geometry");
+}
+
+// item 4: inline packed BF16 KV append inside the model prepare. The stored WORDS
+// must match the standalone packed-append kernel exactly (same packing helper, same
+// address arithmetic), for both realizations and every position.
+void test_attn_prepare_inline_bf16(Device &dev, Stream &stream, Rng &rng) {
+    using namespace luisa::qwen::dsl;
+    QwenDslConfig cfg{};
+    cfg.hidden = qwen35_rmsnorm_model_dim;
+    cfg.ffn = 9216u;
+    cfg.vocab = 151936u;
+    cfg.q_heads = qwen35_attn_model_q_heads;
+    cfg.kv_heads = qwen35_attn_model_kv_heads;
+    cfg.attn_head_dim = qwen35_attn_model_head_dim;
+    cfg.rope_dim = qwen35_attn_model_rope_dim;
+    cfg.rope_theta = 10000000.0f;
+    cfg.norm_eps = 1e-6f;
+    const uint32_t qh = cfg.q_heads, kvh = cfg.kv_heads, hd = cfg.attn_head_dim;
+    constexpr uint32_t capacity = 64u;
+    const auto storage = qwen_kv_storage_native(luisa::qwen::QwenKvDType::bf16);
+    auto region_words = qwen_kv_region_words(storage, capacity, kvh, hd);
+    check(region_words.ok(), "inline bf16 prepare: region word count");
+    if (!region_words.ok()) { return; }
+    const auto words_n = size_t(*region_words.value);
+    for (uint32_t tokens : {1u, 3u}) {
+        const auto qn = size_t(tokens) * qh * hd;
+        const auto kn = size_t(tokens) * kvh * hd;
+        luisa::vector<float> qp(size_t(tokens) * qh * 2u * hd), kp(kn), vp(kn), qnw(hd), knw(hd);
+        rng.fill(qp, -1.f, 1.f);
+        rng.fill(kp, -1.f, 1.f);
+        rng.fill(vp, -1.f, 1.f);
+        rng.fill(qnw, -1.f, 1.f);
+        rng.fill(knw, -1.f, 1.f);
+        auto bqp = upload(dev, stream, qp);
+        auto bkp = upload(dev, stream, kp);
+        auto bvp = upload(dev, stream, vp);
+        auto bqnw = upload(dev, stream, qnw);
+        auto bknw = upload(dev, stream, knw);
+        auto q_f = dev.create_buffer<float>(qn);
+        auto g_f = dev.create_buffer<float>(qn);
+        auto k_f = dev.create_buffer<float>(kn);
+        auto v_f = dev.create_buffer<float>(kn);
+        auto q_r = dev.create_buffer<float>(qn);
+        auto g_r = dev.create_buffer<float>(qn);
+        auto k_r = dev.create_buffer<float>(kn);
+        auto v_r = dev.create_buffer<float>(kn);
+        auto kc_f = dev.create_buffer<uint32_t>(words_n);
+        auto vc_f = dev.create_buffer<uint32_t>(words_n);
+        auto kc_r = dev.create_buffer<uint32_t>(words_n);
+        auto vc_r = dev.create_buffer<uint32_t>(words_n);
+        auto state = dev.create_buffer<uint32_t>(qwen_dec_state_count);
+        auto dummy_u = dev.create_buffer<uint32_t>(1u);
+        auto plan = plan_qwen35_attn_prepare_model_dispatch(tokens);
+        auto append_plan = plan_qwen_kv_append_packed_dispatch(tokens, kvh, hd, storage);
+        check(plan.ok() && append_plan.ok(), "inline bf16 prepare: plans");
+        if (!plan.ok() || !append_plan.ok()) { continue; }
+        // Reference pair: the element-view prepare compiled WITHOUT the inline
+        // append, then the standalone packed-word append (the pre-P2-1 launch list).
+        auto ref_prepare = dev.compile(make_qwen35_attn_prepare_model_kernel(false, storage));
+        auto ref_prepare_dev = dev.compile(make_qwen35_attn_prepare_model_dev_kernel(false, storage));
+        auto ref_append = dev.compile(make_qwen_kv_append_packed_kernel(storage, false));
+        auto ref_append_dev = dev.compile(make_qwen_kv_append_packed_kernel(storage, true));
+        // Fused: the WORD-view prepare that appends inside the same launch.
+        auto fused = dev.compile(make_qwen35_attn_prepare_model_bf16_kernel(true, storage));
+        auto fused_dev = dev.compile(make_qwen35_attn_prepare_model_bf16_dev_kernel(true, storage));
+        check(fused.compile_ok() && fused_dev.compile_ok(),
+              "inline bf16 prepare: shaders compile");
+        for (uint32_t pos0 : {0u, 1u, 5u, 37u}) {
+            const auto label = luisa::format("inline bf16 prepare tokens={} pos0={}", tokens, pos0);
+            for (bool device_state : {false, true}) {
+                const auto name = [&](const char *what) {
+                    return label + (device_state ? " dev " : " host ") + what;
+                };
+                luisa::vector<uint32_t> st(qwen_dec_state_count, 0u);
+                st[qwen_dec_state_position] = pos0;
+                const luisa::vector<uint32_t> zero_words(words_n, 0u);
+                stream << state.copy_from(luisa::span<const uint32_t>{st}) << synchronize();
+                // Fused run.
+                stream << kc_f.copy_from(luisa::span<const uint32_t>{zero_words})
+                       << vc_f.copy_from(luisa::span<const uint32_t>{zero_words}) << synchronize();
+                if (device_state) {
+                    stream << fused_dev(bqp, bkp, bvp, bqnw, bknw, q_f, g_f, k_f, v_f,
+                                        kc_f, vc_f, state, tokens, cfg.rope_theta, cfg.norm_eps,
+                                        capacity)
+                                  .dispatch(qwen_dispatch_threads(*plan.value));
+                } else {
+                    stream << fused(bqp, bkp, bvp, bqnw, bknw, q_f, g_f, k_f, v_f,
+                                    kc_f, vc_f, tokens, cfg.rope_theta, cfg.norm_eps, pos0,
+                                    capacity)
+                                  .dispatch(qwen_dispatch_threads(*plan.value));
+                }
+                // Reference run (prepare without the append, then the packed append).
+                stream << kc_r.copy_from(luisa::span<const uint32_t>{zero_words})
+                       << vc_r.copy_from(luisa::span<const uint32_t>{zero_words}) << synchronize();
+                if (device_state) {
+                    stream << ref_prepare_dev(bqp, bkp, bvp, bqnw, bknw, q_r, g_r, k_r, v_r,
+                                              kc_r.view().as<float>(), vc_r.view().as<float>(),
+                                              state, tokens, cfg.rope_theta, cfg.norm_eps, capacity)
+                                  .dispatch(qwen_dispatch_threads(*plan.value))
+                           << ref_append_dev(k_r, v_r, kc_r, vc_r, state, tokens, kvh, hd, pos0,
+                                             capacity)
+                                  .dispatch(qwen_dispatch_threads(*append_plan.value));
+                } else {
+                    stream << ref_prepare(bqp, bkp, bvp, bqnw, bknw, q_r, g_r, k_r, v_r,
+                                          kc_r.view().as<float>(), vc_r.view().as<float>(),
+                                          tokens, cfg.rope_theta, cfg.norm_eps, pos0, capacity)
+                                  .dispatch(qwen_dispatch_threads(*plan.value))
+                           << ref_append(k_r, v_r, kc_r, vc_r, dummy_u, tokens, kvh, hd, pos0,
+                                         capacity)
+                                  .dispatch(qwen_dispatch_threads(*append_plan.value));
+                }
+                check_exact(download(stream, q_f, qn), download(stream, q_r, qn), name("q").c_str());
+                check_exact(download(stream, g_f, qn), download(stream, g_r, qn), name("gate").c_str());
+                check_exact(download(stream, k_f, kn), download(stream, k_r, kn), name("k").c_str());
+                check_exact(download(stream, v_f, kn), download(stream, v_r, kn), name("v").c_str());
+                // WORD-FOR-WORD equality with the standalone packed append: the
+                // property the inline fusion must preserve (same packing helper, same
+                // address arithmetic), so any difference is a real bug.
+                const auto f_kw = download(stream, kc_f, words_n);
+                const auto r_kw = download(stream, kc_r, words_n);
+                const auto f_vw = download(stream, vc_f, words_n);
+                const auto r_vw = download(stream, vc_r, words_n);
+                check(f_kw == r_kw, name("K cache words == the packed append, word for word").c_str());
+                check(f_vw == r_vw, name("V cache words == the packed append, word for word").c_str());
+                // ... and nonzero: prove the append really wrote this position.
+                bool wrote = false;
+                for (auto w : f_kw) { wrote = wrote || w != 0u; }
+                check(wrote, name("K cache words are written").c_str());
+            }
+        }
+    }
+}
+
+// item 5: unified short+long decode attention. ONE static grid must produce
+//  * the split-KV partials (bit-identical to the split kernel + combine) for
+//    kv_len >= threshold, and
+//  * the per-q_head result directly (the same tiled GQA-deduped sweep over
+//    [0, n_keys), normalized by the running denominator and gated) below it.
+void test_attn_decode_unified(Device &dev, Stream &stream, Rng &rng) {
+    auto bscale_dummy = dev.create_buffer<float>(1);
+    QwenDslConfig dsl_cfg;
+    const uint32_t qh = dsl_cfg.q_heads, kvh = dsl_cfg.kv_heads, hd = dsl_cfg.attn_head_dim;
+    const uint32_t capacity = 1024u;
+    const uint32_t qn = qh * hd;
+    luisa::vector<float> q(qn), gate(qn), k_cache(size_t(capacity) * kvh * hd), v_cache(size_t(capacity) * kvh * hd);
+    rng.fill(q, -1.f, 1.f);
+    rng.fill(gate, -2.f, 2.f);
+    rng.fill(k_cache, -1.f, 1.f);
+    rng.fill(v_cache, -1.f, 1.f);
+    auto bq = upload(dev, stream, q);
+    auto bg = upload(dev, stream, gate);
+    auto bk = upload(dev, stream, k_cache);
+    auto bv = upload(dev, stream, v_cache);
+    const float scale = dsl_cfg.attn_scale();
+    // 64 keys per split so a 1024-key context really exercises a 16-way reduction,
+    // and a 128-key threshold so BOTH arms are covered well inside the cache.
+    QwenAttnDecodeSplitConfig cfg{};
+    cfg.threshold = 128u;
+    cfg.split_chunk = 64u;
+    check(validate_qwen_attn_decode_split_config(cfg).ok(), "unified attn: config valid");
+    const auto partial_acc_elems = static_cast<size_t>(cfg.max_splits) * qh * hd;
+    const auto partial_ml_elems = static_cast<size_t>(cfg.max_splits) * qh * 2u;
+    auto sh_unified = dev.compile(make_qwen_attn_decode_unified_kernel(cfg));
+    auto sh_unified_dev = dev.compile(make_qwen_attn_decode_unified_dev_kernel(cfg));
+    auto sh_split = dev.compile(make_qwen_attn_decode_split_kernel(cfg));
+    auto sh_split_dev = dev.compile(make_qwen_attn_decode_split_dev_kernel(cfg));
+    auto sh_combine = dev.compile(make_qwen_attn_decode_combine_kernel(cfg));
+    auto sh_combine_dev = dev.compile(make_qwen_attn_decode_combine_dev_kernel(cfg));
+    check(sh_unified.compile_ok() && sh_unified_dev.compile_ok() && sh_split.compile_ok() &&
+              sh_split_dev.compile_ok() && sh_combine.compile_ok() && sh_combine_dev.compile_ok(),
+          "unified attn: shaders compile");
+    auto unified_plan = plan_qwen_attn_decode_unified_dispatch(cfg);
+    auto split_plan = plan_qwen_attn_decode_split_dispatch(cfg);
+    auto combine_plan = plan_qwen_attn_decode_combine_dispatch(cfg);
+    check(unified_plan.ok() && split_plan.ok() && combine_plan.ok(), "unified attn: plans");
+    if (!unified_plan.ok() || !split_plan.ok() || !combine_plan.ok()) { return; }
+    check(unified_plan.value->work_items == kvh * cfg.max_splits,
+          "unified attn: the static kv_heads * max_splits grid");
+    // The reassociation envelope of the split reduction (same as test_decode_split).
+    constexpr float kSplitAtol = 2.0e-4f;
+    constexpr float kSplitRtol = 2.0e-3f;
+    for (uint32_t kv_len : {1u, 63u, 127u, 128u, 129u, 512u, capacity}) {
+        const bool short_context = kv_len < cfg.threshold;
+        auto bpartial_acc = dev.create_buffer<float>(partial_acc_elems);
+        auto bpartial_ml = dev.create_buffer<float>(partial_ml_elems);
+        auto bout = dev.create_buffer<float>(qn);
+        auto bout_split = dev.create_buffer<float>(qn);
+        // Poison the partials so a short-context step that READ them would show up.
+        const luisa::vector<float> poison_acc(partial_acc_elems, 7.0f);
+        const luisa::vector<float> poison_ml(partial_ml_elems, 7.0f);
+        stream << bpartial_acc.copy_from(luisa::span<const float>{poison_acc})
+               << bpartial_ml.copy_from(luisa::span<const float>{poison_ml}) << synchronize();
+        luisa::vector<float> out_poison(qn, -5.0f);
+        stream << bout.copy_from(luisa::span<const float>{out_poison}) << synchronize();
+        stream << sh_unified(bq, bk, bv, bscale_dummy.view(), bscale_dummy.view(), bpartial_acc,
+                            bpartial_ml, bg, bout, kv_len, scale, capacity)
+                      .dispatch(qwen_dispatch_threads(*unified_plan.value))
+               << sh_combine(bpartial_acc, bpartial_ml, bg, bout, kv_len, capacity)
+                      .dispatch(qwen_dispatch_threads(*combine_plan.value));
+        auto d_out = download(stream, bout, qn);
+        luisa::vector<float> ref;
+        check(ref_qwen_attn_decode(q, gate, k_cache, v_cache, qh, kvh, hd, scale, kv_len, ref).ok(),
+              "unified attn oracle");
+        char name[160];
+        std::snprintf(name, sizeof(name), "unified attn vs oracle kv_len=%u (%s arm)", kv_len,
+                      short_context ? "short" : "split");
+        check_close(d_out, ref, kSplitAtol, kSplitRtol, name);
+        std::snprintf(name, sizeof(name), "unified attn finite kv_len=%u", kv_len);
+        bool finite = true;
+        for (auto x : d_out) { finite = finite && std::isfinite(x); }
+        check(finite, name);
+        // Short arm: the partials must be UNTOUCHED (the combine is a guarded no-op).
+        if (short_context) {
+            const auto d_acc = download(stream, bpartial_acc, partial_acc_elems);
+            const auto d_ml = download(stream, bpartial_ml, partial_ml_elems);
+            std::snprintf(name, sizeof(name), "unified attn short arm leaves the partials alone kv_len=%u",
+                          kv_len);
+            check(d_acc == poison_acc && d_ml == poison_ml, name);
+        } else {
+            // Long arm: bit-identical to the split kernel + combine (same code path).
+            stream << sh_split(bq, bk, bv, bscale_dummy.view(), bscale_dummy.view(), bpartial_acc,
+                               bpartial_ml, kv_len, scale, capacity)
+                          .dispatch(qwen_dispatch_threads(*split_plan.value));
+            stream << sh_combine(bpartial_acc, bpartial_ml, bg, bout_split, kv_len, capacity)
+                          .dispatch(qwen_dispatch_threads(*combine_plan.value));
+            const auto d_split_out = download(stream, bout_split, qn);
+            std::snprintf(name, sizeof(name),
+                          "unified attn long arm == split+combine, bit for bit kv_len=%u", kv_len);
+            check_exact(d_out, d_split_out, name);
+        }
+        // Device-state realization: same arithmetic, so bit-identical output.
+        {
+            luisa::vector<uint32_t> words(qwen_dec_state_count, 0u);
+            words[qwen_dec_state_position] = kv_len - 1u;
+            words[qwen_dec_state_kv_len] = kv_len;
+            auto bstate = upload(dev, stream, words);
+            auto bout_dev = dev.create_buffer<float>(qn);
+            auto pacc_dev = dev.create_buffer<float>(partial_acc_elems);
+            auto pml_dev = dev.create_buffer<float>(partial_ml_elems);
+            stream << pacc_dev.copy_from(luisa::span<const float>{poison_acc})
+                   << pml_dev.copy_from(luisa::span<const float>{poison_ml}) << synchronize();
+            stream << sh_unified_dev(bq, bk, bv, bscale_dummy.view(), bscale_dummy.view(), pacc_dev,
+                                     pml_dev, bg, bout_dev, bstate, scale, capacity)
+                          .dispatch(qwen_dispatch_threads(*unified_plan.value))
+                   << sh_combine_dev(pacc_dev, pml_dev, bg, bout_dev, bstate, capacity)
+                          .dispatch(qwen_dispatch_threads(*combine_plan.value));
+            const auto d_dev = download(stream, bout_dev, qn);
+            std::snprintf(name, sizeof(name), "unified attn dev-state == host kv_len=%u", kv_len);
+            check_exact(d_dev, d_out, name);
+            // The kernels must never write the device state back.
+            luisa::vector<uint32_t> after(qwen_dec_state_count, 0u);
+            stream << bstate.view().copy_to(luisa::span<uint32_t>{after}) << synchronize();
+            std::snprintf(name, sizeof(name), "unified attn never writes the device state kv_len=%u", kv_len);
+            check(after[qwen_dec_state_kv_len] == kv_len &&
+                      after[qwen_dec_state_position] == kv_len - 1u,
+                  name);
+        }
+    }
+    // Fail-closed: the planner is the split planner's, so an invalid config is refused.
+    {
+        auto bad = cfg;
+        bad.max_splits = qwen_attn_decode_split_cap + 1u;
+        check(!plan_qwen_attn_decode_unified_dispatch(bad).ok(),
+              "unified attn plan refuses a max_splits above the cap");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2).
+//
+// The buckets are 2/4/8, so m in {2,3,4,5,7,8} covers every bucket AND the ragged
+// m < mr tails (3 in the 4 bucket, 5 and 7 in the 8 bucket, i.e. rows that exist
+// in the accumulators but must never be written). Every case runs all four weight
+// formats and both epilogues on
+//   * a ragged N (37: the last 128-thread block has 1 of its 4 output columns live,
+//     so three whole warps sit behind `col >= n` while the block-uniform barriers
+//     still execute -- the shared-tile safety contract),
+//   * a ragged K (384 = one full 256-element K tile + a 128-element tail, so the
+//     `k0 + e >= k` zero padding and the `wi < words` word guard both run).
+// plus one model-shaped width per format (N = 64, K = 2560 = ten whole K tiles).
+//
+// References, all independent of the kernel:
+//   1. the CPU FP64 oracle `ref_qwen_matmul`, which decodes the SAME stored
+//      packed words (so only FP32 accumulation-order noise remains),
+//   2. `make_qwen35_gemm_mt_kernel` on the same packed weights -- the realization
+//      this family replaces for 2..8 rows (same products, different lane->word
+//      partition, so the differential is reassociation-level),
+//   3. the planner's fail-closed boundary checks (mr = 1 / mr = 9 / m > mr / bad
+//      packed-word or scale-group geometry).
+// ---------------------------------------------------------------------------
+void test_multirow_gemv(Device &dev, Stream &stream, Rng &rng, Buffer<float> &dummy_f) {
+    // ---- planner contract (device-free, fail closed) ----------------------
+    {
+        check(qwen_multirow_gemv_min_rows == 2u && qwen_multirow_gemv_max_rows == 8u,
+              "multirow gemv row envelope is [2,8]");
+        check(qwen_multirow_gemv_buckets[0] == 2u && qwen_multirow_gemv_buckets[1] == 4u &&
+                  qwen_multirow_gemv_buckets[2] == 8u,
+              "multirow gemv buckets are 2/4/8");
+        check(qwen_multirow_gemv_bucket_index(2u) == 0u &&
+                  qwen_multirow_gemv_bucket_index(3u) == 1u &&
+                  qwen_multirow_gemv_bucket_index(4u) == 1u &&
+                  qwen_multirow_gemv_bucket_index(5u) == 2u &&
+                  qwen_multirow_gemv_bucket_index(7u) == 2u &&
+                  qwen_multirow_gemv_bucket_index(8u) == 2u,
+              "multirow gemv bucket index (smallest bucket >= rows)");
+        constexpr uint32_t K = 384u, N = 37u, G = 64u;
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::bf16, G, 1u).ok(),
+              "multirow gemv rejects mr = 1 (decode keeps its GEMV)");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::bf16, G, 9u).ok(),
+              "multirow gemv rejects mr = 9 (above the row envelope)");
+        check(!plan_qwen35_gemv_multirow_dispatch(5u, N, K, QwenWeightFormat::bf16, G, 4u).ok(),
+              "multirow gemv rejects m > mr");
+        check(plan_qwen35_gemv_multirow_dispatch(4u, N, K, QwenWeightFormat::bf16, G, 4u).ok(),
+              "multirow gemv accepts m == mr");
+        const auto empty_m = plan_qwen35_gemv_multirow_dispatch(0u, N, K, QwenWeightFormat::bf16, G, 2u);
+        check(empty_m.ok() && empty_m.value->empty(), "multirow gemv m = 0 plans an empty launch");
+        const auto empty_k = plan_qwen35_gemv_multirow_dispatch(2u, N, 0u, QwenWeightFormat::bf16, G, 2u);
+        check(empty_k.ok() && empty_k.value->empty(), "multirow gemv k = 0 plans an empty launch");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, 385u, QwenWeightFormat::bf16, G, 2u).ok(),
+              "multirow gemv rejects an odd bf16 K");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, 386u, QwenWeightFormat::fp8_e4m3, G, 2u).ok(),
+              "multirow gemv rejects fp8 K % 4 != 0");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::fp8_e4m3, 62u, 2u).ok(),
+              "multirow gemv rejects an fp8 group that is not a multiple of 4");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::fp8_e4m3, 0u, 2u).ok(),
+              "multirow gemv rejects an fp8 group of 0");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::q8_0, 64u, 2u).ok(),
+              "multirow gemv rejects the q8_0 group 64 (the GGUF block is 32)");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, 376u, QwenWeightFormat::q8_0, 32u, 2u).ok(),
+              "multirow gemv rejects q8_0 K % 32 != 0");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::w4, 96u, 2u).ok(),
+              "multirow gemv rejects the w4 group 96");
+        check(!plan_qwen35_gemv_multirow_dispatch(2u, N, 380u, QwenWeightFormat::w4, 128u, 2u).ok(),
+              "multirow gemv rejects w4 K % 8 != 0");
+        // Launch shape: 128-thread blocks, four output columns per block, one warp
+        // per column (ceil(N / 4) blocks for the ragged N = 37).
+        const auto plan = plan_qwen35_gemv_multirow_dispatch(8u, N, K, QwenWeightFormat::bf16, G, 8u);
+        check(plan.ok() && !plan.value->empty(), "multirow gemv plan");
+        if (plan.ok() && !plan.value->empty()) {
+            check(plan.value->block == 128u && plan.value->warp_size == 32u &&
+                      plan.value->work_items == N && plan.value->total_y == 1u &&
+                      plan.value->total_x == ((N + 3u) / 4u) * 128u,
+                  "multirow gemv plan is ceil(N/4) blocks of 128 threads");
+        }
+        const auto scaled_plan =
+            plan_qwen35_gemv_multirow_dispatch(2u, N, K, QwenWeightFormat::q8_0, 32u, 2u);
+        check(scaled_plan.ok() && !scaled_plan.value->empty(),
+              "multirow gemv accepts the q8_0 block group");
+    }
+
+    const auto fname = [](QwenWeightFormat f) -> const char * {
+        return f == QwenWeightFormat::bf16      ? "bf16"
+               : f == QwenWeightFormat::fp8_e4m3 ? "fp8"
+               : f == QwenWeightFormat::q8_0     ? "q8_0"
+                                                 : "w4";
+    };
+    const auto run = [&](QwenWeightFormat format, uint32_t group, uint32_t m, uint32_t n,
+                         uint32_t k, QwenMatmulEpilogue epilogue, uint32_t mr,
+                         const auto &sh, const auto &mt_sh) {
+        const bool with_residual = epilogue == QwenMatmulEpilogue::residual;
+        const auto tag = [&](const char *what) {
+            return luisa::string{"multirow "} + what + " " + fname(format) + " m" +
+                   std::to_string(m).c_str() + "/mr" + std::to_string(mr).c_str() + " N" +
+                   std::to_string(n).c_str() + " K" + std::to_string(k).c_str() +
+                   (with_residual ? " residual" : " plain");
+        };
+        const auto check_tagged = [&](bool ok, const char *what, const luisa::string &extra = {}) {
+            const auto name = tag(what);
+            check(ok, name.c_str(), extra);
+        };
+        const auto check_close_tagged = [&](luisa::span<const float> got,
+                                            luisa::span<const float> want, float atol, float rtol,
+                                            const char *what) {
+            const auto name = tag(what);
+            check_close(got, want, atol, rtol, name.c_str());
+        };
+        luisa::vector<float> x(size_t(m) * k), residual(size_t(m) * n);
+        rng.fill(x, -1.f, 1.f);
+        rng.fill(residual, -0.5f, 0.5f);
+        luisa::vector<uint32_t> words;
+        luisa::vector<float> scales;
+        if (format == QwenWeightFormat::q8_0) {
+            // Q8_0 is only ever populated from already-quantized GGUF blocks: full
+            // range signed int8 codes and positive, exactly representable FP16
+            // block scales (never a host re-quantization).
+            luisa::vector<uint8_t> codes(size_t(k) * n);
+            luisa::vector<uint16_t> bits(size_t(k) * n / group);
+            for (auto &c : codes) { c = static_cast<uint8_t>(rng.next() & 0xFFu); }
+            for (auto &b : bits) {
+                b = luisa::qwen::f32_to_fp16(static_cast<float>(1u + (rng.next() & 0xFFu)) / 4096.0f);
+            }
+            const auto st = host_pack_q8_0_codes(codes, bits, k, n, words, scales);
+            check_tagged(st.ok(), "weight pack", st.message);
+            if (!st.ok()) { return; }
+        } else {
+            luisa::vector<float> w(size_t(k) * n);
+            rng.fill(w, -1.f, 1.f);
+            const auto st = host_pack_matrix(format, w, k, n, group, words, scales);
+            check_tagged(st.ok(), "weight pack", st.message);
+            if (!st.ok()) { return; }
+        }
+        auto bw = upload(dev, stream, words);
+        auto bs = upload(dev, stream, scales.empty() ? luisa::vector<float>{0.f} : scales);
+        auto bx = upload(dev, stream, x);
+        auto br = upload(dev, stream, residual);
+        auto by = dev.create_buffer<float>(size_t(m) * n);
+        // Canary: a value the kernel can never produce, so a missing store is
+        // distinguishable from a wrong one.
+        {
+            luisa::vector<float> poison(size_t(m) * n, -55555.25f);
+            stream << by.copy_from(luisa::span<const float>{poison}) << synchronize();
+        }
+        // ---- the multi-row GEMV under test ---------------------------------
+        auto plan = plan_qwen35_gemv_multirow_dispatch(m, n, k, format, group, mr);
+        check_tagged(plan.ok() && !plan.value->empty(), "plan");
+        if (!plan.ok() || plan.value->empty()) { return; }
+        stream << sh(bx, bw, bs, with_residual ? br : dummy_f, by, m, n, k, group)
+                      .dispatch(qwen_dispatch_threads(*plan.value));
+        auto y = download(stream, by, size_t(m) * n);
+        {
+            size_t canary_left = 0u;
+            for (auto v : y) { canary_left += v == -55555.25f ? 1u : 0u; }
+            check_tagged(canary_left == 0u, "every output element was written",
+                         luisa::string{"canary survivors: "} +
+                             std::to_string(canary_left).c_str());
+        }
+        // ---- 1. CPU FP64 oracle (decodes the same stored words) -------------
+        {
+            luisa::vector<float> ref;
+            const auto st = ref_qwen_matmul(
+                format, x, words, scales,
+                with_residual ? luisa::span<const float>{residual} : luisa::span<const float>{},
+                with_residual, m, n, k, group, ref);
+            check_tagged(st.ok(), "cpu fp64 oracle", st.message);
+            if (st.ok()) { check_close_tagged(y, ref, 1e-2f, 1e-3f, "vs cpu fp64 oracle"); }
+        }
+        // ---- 2. the realization it replaces for 2..8 rows -------------------
+        {
+            QwenGemmMtConfig cfg{};
+            auto mt_plan = plan_qwen35_gemm_mt_dispatch(m, n, k, format, group, cfg);
+            check_tagged(mt_plan.ok() && !mt_plan.value->empty(), "mt reference plan");
+            if (mt_plan.ok() && !mt_plan.value->empty()) {
+                auto by_mt = dev.create_buffer<float>(size_t(m) * n);
+                stream << mt_sh(bx, bw, bs, with_residual ? br : dummy_f, by_mt, m, n, k, group,
+                                mt_plan.value->column_blocks)
+                              .dispatch(mt_plan.value->total_x, mt_plan.value->total_y);
+                auto y_mt = download(stream, by_mt, size_t(m) * n);
+                double max_diff = 0.0, max_val = 0.0;
+                bool finite = true;
+                for (size_t i = 0; i < y.size(); i++) {
+                    finite = finite && std::isfinite(y[i]) && std::isfinite(y_mt[i]);
+                    max_diff = std::max(max_diff, std::fabs(double(y[i]) - double(y_mt[i])));
+                    max_val = std::max(max_val, std::fabs(double(y_mt[i])));
+                }
+                char extra[160];
+                std::snprintf(extra, sizeof(extra), "max_abs=%.3g value_scale=%.3g", max_diff,
+                              max_val);
+                check_tagged(finite && max_diff <= 2e-3 * max_val + 1e-4, "vs mt gemm", extra);
+                if (!(finite && max_diff <= 2e-3 * max_val + 1e-4)) {
+                    size_t shown = 0u, bad = 0u;
+                    for (size_t i = 0; i < y.size(); i++) {
+                        const double d = std::fabs(double(y[i]) - double(y_mt[i]));
+                        if (d <= 2e-3 * std::fabs(double(y_mt[i])) + 1e-4) { continue; }
+                        bad++;
+                        if (shown++ < 40u) {
+                            std::printf("    MISMATCH r=%zu c=%zu got=%.6g want=%.6g d=%.3g\n",
+                                        i / n, i % n, double(y[i]), double(y_mt[i]), d);
+                        }
+                    }
+                    std::printf("    %zu mismatching elements of %zu\n", bad, y.size());
+                    std::fflush(stdout);
+                }
+            }
+        }
+    };
+
+    // One compile per (format, bucket, epilogue) and per (format, epilogue) for the
+    // mt reference: every m of a bucket reuses the SAME kernel, exactly like the
+    // engine does.
+    constexpr uint32_t kRaggedM[6] = {2u, 3u, 4u, 5u, 7u, 8u};
+    for (auto format : {QwenWeightFormat::bf16, QwenWeightFormat::fp8_e4m3,
+                        QwenWeightFormat::q8_0, QwenWeightFormat::w4}) {
+        const uint32_t group = format == QwenWeightFormat::w4     ? kQwenW4DefaultGroup
+                               : format == QwenWeightFormat::q8_0 ? kQwenQ8BlockSize
+                                                                  : 64u;
+        for (auto epilogue : {QwenMatmulEpilogue::none, QwenMatmulEpilogue::residual}) {
+            QwenGemmMtConfig cfg{};
+            auto mt_sh = dev.compile(make_qwen35_gemm_mt_kernel(cfg, format, epilogue));
+            for (uint32_t b = 0u; b < 3u; b++) {
+                const auto mr = qwen_multirow_gemv_buckets[b];
+                // The engine compiles this family with fast math OFF (it is a
+                // numerics-bearing projection, not a helper), so the test must too.
+                compute::ShaderOption mr_option;
+                mr_option.enable_fast_math = false;
+                auto sh = dev.compile(make_qwen35_gemv_multirow_kernel(mr, format, epilogue),
+                                      mr_option);
+                {
+                    const auto name = luisa::string{"multirow shader compile "} + fname(format) +
+                                      " mr" + std::to_string(mr).c_str() +
+                                      (epilogue == QwenMatmulEpilogue::residual ? " residual"
+                                                                                : " plain");
+                    check(sh.compile_ok() && mt_sh.compile_ok(), name.c_str());
+                    if (!sh.compile_ok() || !mt_sh.compile_ok()) { continue; }
+                }
+                // (a) ragged N and ragged K, every bucket plus its ragged m < mr tails.
+                for (uint32_t m : kRaggedM) {
+                    if (qwen_multirow_gemv_bucket_index(m) != b) { continue; }
+                    run(format, group, m, 37u, 384u, epilogue, mr, sh, mt_sh);
+                }
+                // (b) a model-shaped width in the widest bucket (ten whole K tiles).
+                if (b == 2u) { run(format, group, 8u, 64u, 2560u, epilogue, mr, sh, mt_sh); }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     unbuffered_output();
     if (argc < 2 || argv[1][0] == '\0') {
@@ -5673,6 +7159,8 @@ int main(int argc, char **argv) {
     test_matmul_packed_paths(dev, stream, rng, dummy_f);
     test_qwen35_decode_gemv(dev, stream, rng, dummy_f);
   test_gemm_mt(dev, stream, rng, dummy_f);
+  // plan.md P2-3: ragged M/N/K plus canary tails for the staged-A-tile MT GEMM.
+  test_gemm_mt_ragged_canary(dev, stream, rng, dummy_f);
     test_embedding(dev, stream, rng);
     test_rmsnorm(dev, stream, rng, dummy_f);
     test_rmsnorm_snapshot_ragged(dev, stream, rng, dummy_f);
@@ -5681,6 +7169,7 @@ int main(int argc, char **argv) {
     test_swiglu(dev, stream, rng);
     test_ffn_decode_fusion(dev, stream, rng);
     test_greedy_argmax(dev, stream);
+    test_device_sampler(dev, stream, rng);
     test_attention(dev, stream, rng);
     test_attn_prefill_tiled_plan();
     test_attn_prefill_tiled(dev, stream, rng);
@@ -5706,6 +7195,13 @@ int main(int argc, char **argv) {
     test_qwen_q8_native(dev, stream, rng, dummy_f);
     test_qwen_w4(dev, stream, rng, dummy_f);
  test_merged_decode_gemv(dev, stream, rng);
+    // plan.md P2-1: the adjacent-node fusion catalogue.
+    test_fused_projection_multibuffer(dev, stream, rng);
+    test_embedding_rmsnorm_fused(dev, stream, rng);
+    test_attn_prepare_inline_bf16(dev, stream, rng);
+    test_attn_decode_unified(dev, stream, rng);
+    // plan.md P2-2: the multi-row (2..8) GEMV that serves verify / MTP rows.
+    test_multirow_gemv(dev, stream, rng, dummy_f);
     test_utilities(dev, stream, rng);
     test_fixtures(dev, stream, dummy_f);
 

@@ -13,6 +13,7 @@
 
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -95,27 +96,78 @@ void append_cp(luisa::string &out, uint32_t cp) {
     }
 }
 
-// GPT-2 bytes_to_unicode: byte -> vocab code point (identical to the OCR map).
-[[nodiscard]] uint32_t byte_to_cp(uint8_t b) noexcept {
-    const bool printable = (b >= 0x21u && b <= 0x7eu) || (b >= 0xa1u && b <= 0xacu) ||
-                           (b >= 0xaeu && b <= 0xffu);
-    if (printable) { return b; }
-    uint32_t offset = 0;
-    for (uint32_t k = 0; k < b; k++) {
-        const auto kb = static_cast<uint8_t>(k);
-        const bool kp = (kb >= 0x21u && kb <= 0x7eu) || (kb >= 0xa1u && kb <= 0xacu) ||
-                        (kb >= 0xaeu && kb <= 0xffu);
-        if (!kp) { offset += 1; }
+// GPT-2 bytes_to_unicode printable byte ranges: these bytes are their own code
+// point; every other byte is renumbered into 256.. (see the codec below).
+[[nodiscard]] constexpr bool gpt2_byte_is_printable(uint32_t b) noexcept {
+    return (b >= 0x21u && b <= 0x7eu) || (b >= 0xa1u && b <= 0xacu) ||
+           (b >= 0xaeu && b <= 0xffu);
+}
+
+// GPT-2 bytes_to_unicode alphabet as CONSTANT lookup tables (P3-3).
+//
+// The mapping is fixed: the printable byte ranges (0x21..0x7e, 0xa1..0xac,
+// 0xae..0xff) map to themselves and every other byte maps to 256 + its rank
+// among the non-printable bytes below it. The old code recomputed that rank by
+// scanning 0..b for every byte and then re-derived the inverse by scanning all
+// 256 bytes per code point; building the inverse table for the 248K-token
+// vocabulary (once per merge side and once per non-special piece) cost ~48
+// billion loop iterations, i.e. seconds of pure startup. Both directions are
+// now O(1) array reads of tables built once at COMPILE time by exactly the same
+// formula:
+//   * byte_to_cp[b]  = b when printable, else 256 + (number of non-printable
+//                      bytes < b)                        (injective, < 512)
+//   * cp_to_byte[cp] = the unique byte whose code point is cp, else -1.
+// `cp_to_byte` is indexed with `cp < 512`: no GPT-2 code point reaches 512
+// (255 stays printable -> 255; the last non-printable byte -> 256 + 161 = 417).
+struct Gpt2ByteCodec {
+    std::array<uint32_t, 256> byte_to_cp{};
+    std::array<int16_t, 512> cp_to_byte{};
+    constexpr Gpt2ByteCodec() noexcept {
+        for (auto &v : cp_to_byte) { v = -1; }
+        uint32_t non_printable_below = 0;
+        for (uint32_t b = 0; b < 256u; ++b) {
+            const uint32_t cp = gpt2_byte_is_printable(b) ? b : 256u + non_printable_below;
+            if (!gpt2_byte_is_printable(b)) { non_printable_below += 1u; }
+            byte_to_cp[b] = cp;
+            cp_to_byte[cp] = static_cast<int16_t>(b);
+        }
     }
-    return 256u + offset;
+};
+// constexpr static => the tables are built by the compiler, never at startup.
+inline constexpr Gpt2ByteCodec kGpt2ByteCodec{};
+
+// Compile-time invariants of the two tables (the Python-exhaustive equivalence proof
+// lives in the phase notes; these keep it true if the formula is ever touched):
+// * every code point the forward map produces fits the inverse table (max 323);
+// * the two tables are exact inverses for all 256 bytes.
+[[nodiscard]] constexpr uint32_t gpt2_max_code_point() noexcept {
+    uint32_t max_cp = 0;
+    for (auto cp : kGpt2ByteCodec.byte_to_cp) { max_cp = cp > max_cp ? cp : max_cp; }
+    return max_cp;
+}
+[[nodiscard]] constexpr bool gpt2_tables_are_inverse() noexcept {
+    for (uint32_t b = 0; b < 256u; ++b) {
+        if (kGpt2ByteCodec.cp_to_byte[kGpt2ByteCodec.byte_to_cp[b]] !=
+            static_cast<int16_t>(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(gpt2_max_code_point() < kGpt2ByteCodec.cp_to_byte.size(),
+              "GPT-2 byte codec: the inverse table is too small for the alphabet");
+static_assert(gpt2_tables_are_inverse(),
+              "GPT-2 byte codec: byte_to_cp and cp_to_byte are not exact inverses");
+
+// byte -> vocab code point (identical to the OCR map).
+[[nodiscard]] uint32_t byte_to_cp(uint8_t b) noexcept {
+    return kGpt2ByteCodec.byte_to_cp[b];
 }
 
 // Inverse: vocab code point -> byte, or -1 when outside the GPT-2 alphabet.
 [[nodiscard]] int cp_to_byte(uint32_t cp) noexcept {
-    for (uint32_t b = 0; b < 256u; b++) {
-        if (byte_to_cp(static_cast<uint8_t>(b)) == cp) { return static_cast<int>(b); }
-    }
-    return -1;
+    if (cp >= kGpt2ByteCodec.cp_to_byte.size()) { return -1; }
+    return static_cast<int>(kGpt2ByteCodec.cp_to_byte[cp]);
 }
 
 // Piece text -> raw bytes through the GPT-2 alphabet. Fails on any code point
@@ -894,7 +946,12 @@ struct TokFixture {
         (void)im_start;
     }
 
-    [[nodiscard]] luisa::filesystem::path write(const luisa::filesystem::path &dir) const {
+    // `file_name` exists because a reader keeps the file READ-ONLY MAPPED, and Windows
+    // refuses to TRUNCATE a file that has a mapped view: rewriting the same path while
+    // a fixture reader is still alive would silently keep the OLD bytes. Every
+    // malformed fixture therefore gets its own file name.
+    [[nodiscard]] luisa::filesystem::path write(const luisa::filesystem::path &dir,
+                                                const char *file_name = "qwen_tok_fixture.gguf") const {
         FixtureGguf g;
         g.bytes.emplace_back(static_cast<std::byte>('G'));
         g.bytes.emplace_back(static_cast<std::byte>('G'));
@@ -925,7 +982,7 @@ struct TokFixture {
         // pad to the 32-byte data-section alignment, then the 4-byte payload
         while (g.bytes.size() % 32u != 0u) { g.bytes.emplace_back(std::byte{0}); }
         g.u32(0);
-        const auto path = dir / "qwen_tok_fixture.gguf";
+        const auto path = dir / file_name;
         std::FILE *f = std::fopen(path.string().c_str(), "wb");
         if (f != nullptr) {
             std::fwrite(g.bytes.data(), 1, g.bytes.size(), f);
@@ -1141,7 +1198,7 @@ struct TokFixture {
     {
         auto bad_fx = fx;
         bad_fx.tokens[5] = bad_fx.tokens[6];// duplicate piece
-        const auto p2 = bad_fx.write(dir);
+        const auto p2 = bad_fx.write(dir, "qwen_tok_dup.gguf");
         auto r2 = GgufReader::open(p2);
         if (r2.ok()) {
             auto t2 = QwenTokenizer::load(**r2.value, bad_fx.tokens.size());
@@ -1150,7 +1207,7 @@ struct TokFixture {
         auto bad_fx2 = fx;
         bad_fx2.merges[0] = "\xc4\xa0 z";// unknown merge side 'z'? z IS a base token; use a truly unknown piece
         bad_fx2.merges[0] = "\xc4\xa0\xc4\xa0\xc4\xa0 x";
-        const auto p3 = bad_fx2.write(dir);
+        const auto p3 = bad_fx2.write(dir, "qwen_tok_merge.gguf");
         auto r3 = GgufReader::open(p3);
         if (r3.ok()) {
             auto t3 = QwenTokenizer::load(**r3.value, bad_fx2.tokens.size());
@@ -1158,7 +1215,7 @@ struct TokFixture {
         }
         auto bad_fx3 = fx;
         bad_fx3.eos = 0;// base byte token, not special
-        const auto p4 = bad_fx3.write(dir);
+        const auto p4 = bad_fx3.write(dir, "qwen_tok_eos.gguf");
         auto r4 = GgufReader::open(p4);
         if (r4.ok()) {
             auto t4 = QwenTokenizer::load(**r4.value, bad_fx3.tokens.size());

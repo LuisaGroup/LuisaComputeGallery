@@ -79,11 +79,17 @@ namespace {
  // the same math, so verify and replay must not disagree by softmax precision.
  forced.native_tensor_attention = false;
     forced.dsl_cuda_graph = false;
-    // The executor splits the prompt with the fixed chunk above and copies each
-    // chunk's hidden rows into its own history buffer, so it keeps the exact
-    // fixed-chunk schedule instead of the adaptive rule (which is a plain
-    // single-sequence prefill feature).
-    forced.prefill_chunk_adaptive = false;
+// The executor splits the prompt with the fixed chunk above and copies each
+      // chunk's hidden rows into its own history buffer, so it keeps the exact
+      // fixed-chunk schedule instead of the adaptive rule (which is a plain
+      // single-sequence prefill feature).
+      forced.prefill_chunk_adaptive = false;
+      // Plan P3-1: the hybrid prefix cache is a PUBLIC prefill/decode feature. MTP
+      // snapshots and replays the target's KV/GDN state behind the engine's back
+      // (verify, accepted-prefix replay), so the engine's live token mirror and its
+      // saved checkpoints would silently stop describing the device state. Refuse
+      // instead of degrading: an MTP session runs the plain full-prefill path.
+      forced.prefix_cache_reuse = false;
     auto target = QwenDslEngine::create(device, stream, model, trunk_weights, forced);
     if (!target.ok()) { return R::failure(target.status); }
 

@@ -1138,6 +1138,98 @@ namespace {
 }
 
 // ---------------------------------------------------------------------------
+// 2a. FUSED embedding gather + input RMSNorm + residual snapshot (plan.md P2-1).
+// See dsl_ops.h. One block per row, register-cached, two global touches per element
+// (one read of the packed table, one store of the pre-norm residual, one store of
+// the normalized value) instead of the gather's store + the norm's read + the
+// norm's store.
+// ---------------------------------------------------------------------------
+[[nodiscard]] QwenEmbeddingRmsNormKernel make_qwen35_embedding_rmsnorm_kernel(
+    QwenWeightFormat format, uint32_t dim, uint32_t block_size) noexcept {
+    QwenEmbeddingRmsNormKernel kernel = [format, dim, block_size](
+        BufferUInt ids, BufferUInt table, BufferFloat scales, BufferFloat norm_w,
+        BufferFloat y_out, BufferFloat residual_out,
+        Var<uint> tokens, Var<uint> arg_dim, Var<uint> vocab, Var<uint> group,
+        Var<float> eps) noexcept {
+        set_block_size(block_size, 1u, 1u);
+        set_warp_size(32u);
+        set_name(luisa::string{"qwen35_embedding_rmsnorm"} + qwen_format_name_suffix(format));
+        const uint32_t elems = block_size == 0u ? 0u : dim / block_size;
+        const uint32_t warps = block_size == 0u ? 0u : block_size / 32u;
+        Shared<float> partial{warps == 0u ? 1u : warps};
+        // Constant-indexed caches -> registers, exactly like the register RMSNorm.
+        Local<float> cache{elems == 0u ? 1u : elems};
+        Local<float> wcache{elems == 0u ? 1u : elems};
+        const auto row = qwen_linear_id() / block_size;
+        const auto tid = thread_x();
+        const auto lane = warp_lane_id();
+        const auto wid = tid / 32u;
+        // `row` is uniform over the block (one block == one row) and both extents are
+        // uniform, so every barrier below is a block-uniform barrier.
+        $if (row < tokens & arg_dim == dim) {
+            const auto base = row * dim;
+            const auto id = ids.read(row);
+            // Per-row scale base of the gathered table row (fp8/q8_0/w4). Folds away
+            // for bf16, which has no scales at all.
+            const auto gpr = (dim + group - 1u) / group;
+            Var<float> sumsq = def(0.0f);
+            for (uint32_t j = 0u; j < elems; j++) {
+                const auto col = tid + j * block_size;
+                // EXACT same decode as make_qwen_embedding_kernel, defensively guarded
+                // on the id: an out-of-range id contributes the zero row instead of an
+                // out-of-bounds table read.
+                Var<float> v = def(0.0f);
+                $if (id < vocab) {
+                    const auto index = id * dim + col;
+                    if (format == QwenWeightFormat::bf16) {
+                        const auto word = table.read(index >> 1u);
+                        v = qwen_bf16_to_f32((word >> ((index & 1u) * 16u)) & 0xFFFFu);
+                    } else if (format == QwenWeightFormat::w4) {
+                        const auto word = table.read(index >> 3u);
+                        const auto code = (word >> ((index & 7u) * 4u)) & 0xFu;
+                        v = qwen_w4_to_f32(code) * scales.read(id * gpr + col / group);
+                    } else {
+                        const auto word = table.read(index >> 2u);
+                        const auto code = (word >> ((index & 3u) * 8u)) & 0xFFu;
+                        if (format == QwenWeightFormat::q8_0) {
+                            v = qwen_q8_0_to_f32(code) * scales.read(id * gpr + col / group);
+                        } else {
+                            v = qwen_fp8_e4m3_to_f32(code) * scales.read(id * gpr + col / group);
+                        }
+                    }
+                };
+                // The gathered row IS the layer-0 pre-norm residual stream: store it
+                // bit-exactly (no arithmetic on v, exactly like the snapshot epilogue)
+                // while the sum-of-squares pass consumes the same register value.
+                residual_out.write(base + col, v);
+                cache[j] = v;
+                wcache[j] = norm_w.read(col);
+                sumsq += v * v;
+            };
+            sumsq = warp_active_sum(sumsq);
+            $if (lane == 0u) { partial[wid] = sumsq; };
+            sync_block();
+            // Same ascending fixed-order fold as make_qwen35_rmsnorm_reg_kernel.
+            sumsq = 0.0f;
+            for (uint32_t p = 0u; p < warps; p++) {
+                sumsq += partial.read(p);
+            }
+            const auto inv = rsqrt(sumsq / static_cast<float>(dim) + eps);
+            for (uint32_t j = 0u; j < elems; j++) {
+                const auto col = tid + j * block_size;
+                y_out.write(base + col, cache[j] * inv * wcache[j]);
+            };
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] Result<QwenLaunch1D> plan_qwen35_embedding_rmsnorm_dispatch(
+    uint64_t rows, uint64_t dim, uint32_t block_size) {
+    return plan_qwen35_rmsnorm_reg_dispatch(rows, dim, block_size);
+}
+
+// ---------------------------------------------------------------------------
 // 3/4. Packed GEMV / GEMM
 // ---------------------------------------------------------------------------
 namespace {
@@ -1688,6 +1780,230 @@ namespace {
       return plan_warp_rows(rows, 128u);
   }
 
+  // ---------------------------------------------------------------------------
+  // 3a-ter. MULTI-BUFFER fused decode input projections (plan.md P2-1). See
+  // dsl_ops.h. Same per-warp dot realizations as the merged family above, but each
+  // segment keeps its own packed weight/scales buffers, so no offline merge is
+  // needed and W4 (which the merged pack does not carry) is covered.
+  // ---------------------------------------------------------------------------
+  namespace {
+
+  // Per-row scale base of the packed formats: row * ceil(K/group). 0 for BF16,
+  // which stores no scales at all (the load folds away and only a dummy buffer is
+  // ever bound).
+  [[nodiscard]] inline auto qwen_fused_scale_base(Var<uint> row, Var<uint> k, Var<uint> group,
+                                                  QwenWeightFormat format) noexcept {
+      Var<uint> base = def(0u);
+      if (format != QwenWeightFormat::bf16) {
+          base = row * ((k + group - 1u) / group);
+      }
+      return base;
+  }
+
+  // Projection-row dot: the realization the UNMERGED decode route compiles for this
+  // format (so the result is bit-identical to that projection's own GEMV launch).
+  [[nodiscard]] inline auto qwen_fused_projection_dot(
+      const BufferVar<float> &x, const BufferVar<uint32_t> &w, const BufferVar<float> &scales,
+      Shared<float> &lut, Var<uint> row, Var<uint> k, Var<uint> group, Var<uint> lane,
+      QwenWeightFormat format, bool specialized) noexcept {
+      const auto w_base = row * k;
+      const auto scale_base = qwen_fused_scale_base(row, k, group, format);
+      Var<float> acc = def(0.0f);
+      if (specialized) {
+          acc = qwen35_decode_dot(x, w, scales, lut, w_base, scale_base, k, group, lane, format);
+      } else {
+          const auto word_base = w_base / 2u;
+          $if (qwen_gemv_packed_ok(k, group, format)) {
+              acc = qwen_gemv_dot_packed(x, w, scales, 0u, word_base, scale_base, k, group, lane,
+                                         32u, format);
+          } $else {
+              acc = qwen_matmul_dot(x, w, scales, 0u, w_base, scale_base, k, group, lane, 32u,
+                                    format);
+          };
+      }
+      return acc;
+  }
+
+  // Fail-closed geometry contract shared by both multi-buffer plans: non-empty
+  // segments inside the uint32 envelope, K accepted by the DECODE GEMV planner of
+  // this format (all four formats have a realization), and a weight word count that
+  // cannot wrap.
+  [[nodiscard]] Status validate_fused_segments(uint64_t rows, uint64_t k,
+                                               QwenWeightFormat format, uint32_t group) {
+      if (rows == 0u || rows > 0xFFFFFFFFull) {
+          return err_invalid("fused decode projection row count is outside the uint32 envelope");
+      }
+      auto probe = plan_qwen35_decode_gemv_dispatch(1u, k, format, group);
+      if (!probe.ok()) { return probe.status; }
+      const auto words = checked_product_u32(rows, k, "fused decode projection weights");
+      if (!words.ok()) { return words.status; }
+      return Status::success();
+  }
+
+  }// namespace
+
+  [[nodiscard]] QwenFusedGdnInGemvKernel make_qwen35_fused_gdn_in_gemv_kernel(
+      QwenWeightFormat format) noexcept {
+      const bool specialized = format != QwenWeightFormat::bf16;
+      QwenFusedGdnInGemvKernel kernel = [format, specialized](
+          BufferFloat x,
+          BufferUInt w_qkv, BufferFloat s_qkv,
+          BufferUInt w_z, BufferFloat s_z,
+          BufferUInt w_alpha, BufferFloat s_alpha,
+          BufferUInt w_beta, BufferFloat s_beta,
+          BufferFloat ssm_a, BufferFloat dt_bias,
+          BufferFloat qkv_out, BufferFloat z_out, BufferFloat beta_out, BufferFloat g_out,
+          Var<uint> k, Var<uint> group, Var<uint> qkv_rows, Var<uint> z_rows,
+          Var<uint> gate_heads, Var<float> softplus_threshold) noexcept {
+          set_block_size(128u, 1u, 1u);
+          set_warp_size(32u);
+          set_name(luisa::string{"qwen35_fused_gdn_in_gemv"} + qwen_format_name_suffix(format));
+          Shared<float> lut{format == QwenWeightFormat::fp8_e4m3 ? 256u : 1u};
+          if (format == QwenWeightFormat::fp8_e4m3) {
+              $for (i, thread_x(), 256u, 128u) { lut[i] = qwen_fp8_e4m3_to_f32(i); };
+              sync_block();
+          }
+          const auto warp = qwen_linear_id() / 32u;
+          const auto lane = warp_lane_id();
+          const auto gate_begin = qkv_rows + z_rows;
+          const auto beta_begin = gate_begin + gate_heads;
+          const auto rows = beta_begin + gate_heads;
+          // Every guard below is warp-uniform (the warp id decides the segment), so
+          // all 32 lanes of a warp take the same branch and every dot / reduction
+          // inside it stays a full-warp collective.
+          $if (warp < rows & k > 0u) {
+              Var<float> acc = def(0.0f);
+              $if (warp < qkv_rows) {
+                  // QKV segment: row `warp` of gdn_qkv.
+                  acc = qwen_fused_projection_dot(x, w_qkv, s_qkv, lut, warp, k, group, lane,
+                                                  format, specialized);
+              } $elif (warp < gate_begin) {
+                  // Z segment: row `warp - qkv_rows` of gdn_gate.
+                  acc = qwen_fused_projection_dot(x, w_z, s_z, lut, warp - qkv_rows, k, group,
+                                                  lane, format, specialized);
+              } $elif (warp < beta_begin) {
+                  // Alpha segment: the fused gate kernel's own dot, so the epilogue
+                  // below reproduces make_qwen_gdn_decode_gates_kernel bit for bit.
+                  const auto g = warp - gate_begin;
+                  acc = qwen35_decode_dot(x, w_alpha, s_alpha, lut, g * k,
+                                          qwen_fused_scale_base(g, k, group, format), k, group,
+                                          lane, format);
+              } $else {
+                  // Beta segment.
+                  const auto g = warp - beta_begin;
+                  acc = qwen35_decode_dot(x, w_beta, s_beta, lut, g * k,
+                                          qwen_fused_scale_base(g, k, group, format), k, group,
+                                          lane, format);
+              };
+              acc = warp_active_sum(acc);
+              $if (lane == 0u) {
+                  // Segment-aware destinations: no intermediate, one scalar per row.
+                  $if (warp < qkv_rows) {
+                      qkv_out.write(warp, acc);
+                  };
+                  $if (warp >= qkv_rows & warp < gate_begin) {
+                      z_out.write(warp - qkv_rows, acc);
+                  };
+                  $if (warp >= gate_begin & warp < beta_begin) {
+                      const auto g = warp - gate_begin;
+                      const auto av = acc + dt_bias.read(g);
+                      Var<float> sp = def(0.0f);
+                      $if (av > softplus_threshold) {
+                          sp = av;
+                      } $else {
+                          sp = log(1.0f + exp(av));
+                      };
+                      g_out.write(g, ssm_a.read(g) * sp);
+                  };
+                  $if (warp >= beta_begin) {
+                      beta_out.write(warp - beta_begin, qwen_sigmoid(acc));
+                  };
+              };
+          };
+      };
+      return kernel;
+  }
+
+  [[nodiscard]] Result<QwenLaunch1D> plan_qwen35_fused_gdn_in_gemv_dispatch(
+      uint64_t qkv_rows, uint64_t z_rows, uint64_t gate_heads, uint64_t k,
+      QwenWeightFormat format, uint32_t group) {
+      if (qkv_rows == 0u || z_rows == 0u || gate_heads == 0u ||
+          qkv_rows > 0xFFFFFFFFull || z_rows > 0xFFFFFFFFull || gate_heads > 0xFFFFFFFFull) {
+          return Result<QwenLaunch1D>::failure(
+              err_invalid("fused GDN input projection requires four non-empty segments"));
+      }
+      const uint64_t rows = qkv_rows + z_rows + 2ull * gate_heads;
+      if (auto s = validate_fused_segments(rows, k, format, group); !s.ok()) {
+          return Result<QwenLaunch1D>::failure(std::move(s));
+      }
+      return plan_warp_rows(rows, 128u);
+  }
+
+  [[nodiscard]] QwenFusedAttnQkvGemvKernel make_qwen35_fused_attn_qkv_gemv_kernel(
+      QwenWeightFormat format) noexcept {
+      const bool specialized = format != QwenWeightFormat::bf16;
+      QwenFusedAttnQkvGemvKernel kernel = [format, specialized](
+          BufferFloat x,
+          BufferUInt w_q, BufferFloat s_q,
+          BufferUInt w_k, BufferFloat s_k,
+          BufferUInt w_v, BufferFloat s_v,
+          BufferFloat q_out, BufferFloat k_out, BufferFloat v_out,
+          Var<uint> k, Var<uint> group, Var<uint> q_rows, Var<uint> kv_rows) noexcept {
+          set_block_size(128u, 1u, 1u);
+          set_warp_size(32u);
+          set_name(luisa::string{"qwen35_fused_attn_qkv_gemv"} + qwen_format_name_suffix(format));
+          Shared<float> lut{format == QwenWeightFormat::fp8_e4m3 ? 256u : 1u};
+          if (format == QwenWeightFormat::fp8_e4m3) {
+              $for (i, thread_x(), 256u, 128u) { lut[i] = qwen_fp8_e4m3_to_f32(i); };
+              sync_block();
+          }
+          const auto warp = qwen_linear_id() / 32u;
+          const auto lane = warp_lane_id();
+          const auto k_begin = q_rows;
+          const auto v_begin = q_rows + kv_rows;
+          const auto rows = v_begin + kv_rows;
+          $if (warp < rows & k > 0u) {
+              Var<float> acc = def(0.0f);
+              $if (warp < k_begin) {
+                  acc = qwen_fused_projection_dot(x, w_q, s_q, lut, warp, k, group, lane, format,
+                                                  specialized);
+              } $elif (warp < v_begin) {
+                  acc = qwen_fused_projection_dot(x, w_k, s_k, lut, warp - k_begin, k, group,
+                                                  lane, format, specialized);
+              } $else {
+                  acc = qwen_fused_projection_dot(x, w_v, s_v, lut, warp - v_begin, k, group,
+                                                  lane, format, specialized);
+              };
+              acc = warp_active_sum(acc);
+              $if (lane == 0u) {
+                  $if (warp < k_begin) {
+                      q_out.write(warp, acc);
+                  };
+                  $if (warp >= k_begin & warp < v_begin) {
+                      k_out.write(warp - k_begin, acc);
+                  };
+                  $if (warp >= v_begin) {
+                      v_out.write(warp - v_begin, acc);
+                  };
+              };
+          };
+      };
+      return kernel;
+  }
+
+  [[nodiscard]] Result<QwenLaunch1D> plan_qwen35_fused_attn_qkv_gemv_dispatch(
+      uint64_t q_rows, uint64_t kv_rows, uint64_t k, QwenWeightFormat format, uint32_t group) {
+      if (q_rows == 0u || kv_rows == 0u || q_rows > 0xFFFFFFFFull || kv_rows > 0xFFFFFFFFull) {
+          return Result<QwenLaunch1D>::failure(
+              err_invalid("fused attention projection requires three non-empty segments"));
+      }
+      const uint64_t rows = q_rows + 2ull * kv_rows;
+      if (auto s = validate_fused_segments(rows, k, format, group); !s.ok()) {
+          return Result<QwenLaunch1D>::failure(std::move(s));
+      }
+      return plan_warp_rows(rows, 128u);
+  }
+
 
 // ---------------------------------------------------------------------------
 // 3b. Vectorized 128-bit decode GEMV (opt_plan/09 N2). See dsl_ops.h.
@@ -1867,7 +2183,10 @@ namespace {
         return err_invalid("mt GEMM: mt must be in [1,32] (live FP32 accumulator set)");
     }
     if (cfg.warps == 0u || cfg.warps > 8u) {
-        return err_invalid("mt GEMM: warps must be in [1,8] (one 32-lane warp per output column)");
+        return err_invalid("mt GEMM: warps must be in [1,8] (32-lane warps per block)");
+    }
+    if (cfg.cols_per_warp == 0u || cfg.cols_per_warp > 4u) {
+        return err_invalid("mt GEMM: cols_per_warp must be in [1,4] (output columns per warp)");
     }
     return Status::success();
 }
@@ -1885,17 +2204,147 @@ namespace {
     return Status::success();
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// plan.md P2-3 -- the shared-memory staged A tile of the MT prefill GEMM.
+// ---------------------------------------------------------------------------
+// One staged K tile holds the `mt`-row activation stripe's `mt * k_tile` floats,
+// stored as
+//     sx[(r * pack + j) * k_stride + w_idx]
+// so that
+//  * the COMPUTE read (fixed r/j, the lanes of a warp walk `w_idx`) touches
+//    consecutive floats, i.e. the 32 banks in one conflict-free wavefront, and
+//  * the cooperative STORE (one thread per float) walks bank
+//    (w_idx + j * k_stride) mod 32. One store round of a warp covers 32/pack words
+//    in `pack` planes, so a row stride of `k_words_tile + 32/pack` puts those
+//    planes 32/pack banks apart and makes the store rounds conflict free as well.
+//    (A stride of `k_words_tile + 1`, the minimum that keeps the compute read
+//    conflict free, leaves the store rounds 2-way conflicted: MEASURED on CUDA,
+//    M = 1024 ffn_gate_up, the padding is worth 1.11x on bf16, 1.08x on fp8,
+//    1.07x on q8_0 and 1.02x on w4 over the +1 stride.)
+// `block` threads cover the tile in `stage_iters` rounds and round `it` makes
+// thread `tid` read element `tid + it * block`, i.e. consecutive threads read
+// consecutive floats of `x`: one fully coalesced 128 B-per-warp load per round.
+// That replaces the pre-P2-3 inner loop, which re-read `x` once per row of the
+// stripe with a `pack`-float lane STRIDE and therefore pulled 2 (bf16) to 8 (w4)
+// input sectors per instruction out of L1/L2 -- the reason the staged tile is
+// worth most exactly for the widest packed formats.
+// `k_tile = k_words_tile * pack` is always a power of two (64/128/256), so the
+// (r, e) and (w_idx, j) decompositions are a shift and a mask.
+struct QwenMtTileGeometry {
+    uint32_t pack{4u};         // floats per packed word: 2 bf16, 4 fp8/q8_0, 8 w4
+    uint32_t block{128u};      // threads per block (32 * warps)
+    uint32_t k_tile{128u};     // K elements staged per tile
+    uint32_t k_tile_shift{7u}; // log2(k_tile)
+    uint32_t pack_shift{2u};   // log2(pack)
+    uint32_t k_words_tile{32u};// packed words staged per tile (see below)
+    uint32_t k_stride{40u};    // k_words_tile + 32/pack (see above)
+    uint32_t stage_iters{16u}; // ceil(tile_elems / block)
+    uint32_t tile_elems{2048u};// mt * k_tile
+    bool exact{true};          // tile_elems % block == 0 -> no tail predicate
+};
+
+[[nodiscard]] uint32_t qwen_pow2_shift(uint32_t v) noexcept {
+    uint32_t shift = 0u;
+    while ((1u << shift) < v) { shift++; }
+    return shift;
+}
+
+[[nodiscard]] QwenMtTileGeometry qwen_mt_tile_geometry(uint32_t mt, uint32_t block,
+                                                       uint32_t pack) noexcept {
+    // K elements staged per tile: 32 packed words, i.e. one warp-wide weight load
+    // per compute step for EVERY format. MEASURED: 64 words is 1.3x (bf16) to 2.0x
+    // (w4) slower -- the tile doubles the block's shared footprint for no extra
+    // activation reuse.
+    constexpr uint32_t k_words_tile = 32u;
+    QwenMtTileGeometry geo{};
+    geo.pack = pack;
+    geo.block = block;
+    geo.k_words_tile = k_words_tile;
+    geo.k_tile = k_words_tile * pack;
+    geo.k_tile_shift = qwen_pow2_shift(geo.k_tile);
+    geo.pack_shift = qwen_pow2_shift(pack);
+    // 32/pack of row padding makes the store rounds conflict free too (see above).
+    geo.k_stride = k_words_tile + 32u / pack;
+    geo.tile_elems = mt * geo.k_tile;
+    geo.stage_iters = (geo.tile_elems + block - 1u) / block;
+    geo.exact = (geo.tile_elems % block) == 0u;
+    return geo;
+}
+
+[[nodiscard]] constexpr uint32_t qwen_mt_effective_cpw(const QwenGemmMtConfig &cfg) noexcept {
+    if (cfg.mt == 0u) { return 1u; }
+    const uint32_t cap = std::max(1u, 64u / cfg.mt);
+    return std::max(1u, std::min(cfg.cols_per_warp, cap));
+}
+
+// Whether the activation tile is staged in shared memory for this format.
+// With multi-column warps (`columns_per_block = warps * cols_per_warp = 16`),
+// every staged float is reused across 16 columns (4x fewer L2 reads AND 4x fewer
+// LDS instructions per FMA), so ALL four formats benefit from shared staging.
+[[nodiscard]] bool qwen_mt_use_staged_tile(QwenWeightFormat /*format*/) noexcept {
+    return true;
+}
+
+// The staging rounds themselves: `body(idx)` emits the code of one element.
+// The tail predicate exists only when `mt * k_tile` is not a whole multiple of the
+// block size, and it never wraps a barrier.
+template<typename Body>
+void qwen_mt_stage_rounds(const QwenMtTileGeometry &geo, Var<uint> tid, Body &&body) noexcept {
+    for (uint32_t it = 0u; it < geo.stage_iters; it++) {
+        const auto idx = tid + it * geo.block;
+        if (geo.exact) {
+            body(idx);
+        } else {
+            $if (idx < geo.tile_elems) { body(idx); };
+        }
+    }
+}
+
+// Global x -> shared tile at `stage_base`, one element per thread and round.
+void qwen_mt_stage_tile(Shared<float> &sx, const BufferFloat &x, const QwenMtTileGeometry &geo,
+                        Var<uint> tid, Var<uint> tile_k0, Var<uint> row0, Var<uint> m,
+                        Var<uint> k, Var<uint> stage_base) noexcept {
+    qwen_mt_stage_rounds(geo, tid, [&](auto idx) noexcept {
+        const auto r = idx >> geo.k_tile_shift;// idx / k_tile
+        const auto e = idx & (geo.k_tile - 1u);// idx % k_tile
+        const auto w_idx = e >> geo.pack_shift;
+        const auto j = e & (geo.pack - 1u);
+        const auto row = min(row0 + r, m - 1u);
+        Var<float> xv = def(0.0f);
+        $if (tile_k0 + e < k) { xv = x.read(row * k + tile_k0 + e); };
+        sx.write(stage_base + (r * geo.pack + j) * geo.k_stride + w_idx, xv);
+    });
+}
+
+}// namespace
+
 [[nodiscard]] QwenGemmMtKernel make_qwen35_gemm_mt_kernel(
     const QwenGemmMtConfig &cfg, QwenWeightFormat format,
     QwenMatmulEpilogue epilogue) noexcept {
     const uint32_t mt = cfg.mt;
     const uint32_t warps = cfg.warps;
+    const uint32_t cpw = qwen_mt_effective_cpw(cfg);
+    const uint32_t cols_per_block = warps * cpw;
     const uint32_t block = 32u * warps;
     const uint32_t pack = qwen_weight_pack(format);
     const bool fp8 = format == QwenWeightFormat::fp8_e4m3;
     const bool q8 = format == QwenWeightFormat::q8_0;
     const bool w4 = format == QwenWeightFormat::w4;
     const bool scaled = fp8 || q8 || w4;
+    // ---- P2-3 tile geometry + double buffering --------------------------------
+    const bool staged = qwen_mt_use_staged_tile(format);
+    const auto geo = qwen_mt_tile_geometry(mt, block, pack);
+    const uint32_t k_tile = geo.k_tile;
+    const uint32_t k_stride = geo.k_stride;
+    const uint32_t stage_floats = mt * pack * k_stride;
+    const uint64_t lut_bytes = fp8 ? 256ull * sizeof(float) : 0ull;
+    // Double-buffer along K when 2 stages fit within 24 KiB (keeps >= 2-4 blocks/SM
+    // on 48-100 KiB SMs: true for bf16 12 KiB and fp8/q8_0 20-21.5 KiB at mt=16;
+    // w4 at 18 KiB/stage keeps 1 buffer to avoid the 36 KiB occupancy cliff).
+    const bool double_buf = staged && (2ull * stage_floats * sizeof(float) + lut_bytes) <= 24ull * 1024ull;
+    const uint32_t sx_floats = staged ? (double_buf ? 2u * stage_floats : stage_floats) : 1u;
     QwenGemmMtKernel kernel = [=](BufferFloat x, BufferUInt w, BufferFloat scales,
                                  BufferFloat residual, BufferFloat y,
                                  Var<uint> m, Var<uint> n, Var<uint> k, Var<uint> group,
@@ -1903,110 +2352,123 @@ namespace {
         set_block_size(block, 1u, 1u);
         set_warp_size(32u);
         set_name(luisa::string{"qwen35_gemm_mt"} + qwen_format_name_suffix(format));
-        // fp8: one shared 256-entry table of the EXACT E4M3->FP32 values, built
-        // once per block, exactly like make_qwen35_decode_gemv_kernel: it keeps the
-        // subnormal normalization loop out of the inner loop. MEASURED: on this box it
-        // is worth ~0-2 % (the fp8 arm is bound by its per-row activation loads, not by
-        // the decode; without the table fp8 measured 93.5-104.9 GB/s and with it
-        // 95.2-107.0 GB/s), so the identical VALUES -- one shared conversion function --
-        // are the reason to keep it.
-        // (same conversion function), only its cost changes.
-        // Q8_0 needs no table: the int8 decode is two integer ops, so the
-        // shared LUT (and its barrier) exist only for the FP8 realization.
         Shared<float> lut{fp8 ? 256u : 1u};
+        Shared<float> sx{sx_floats};
         if (fp8) {
             $for (i, thread_x(), 256u, block) { lut[i] = qwen_fp8_e4m3_to_f32(i); };
             sync_block();
         }
+        const auto tid = thread_x();
         const auto lane = warp_lane_id();
-        const auto warp = thread_x() / 32u;// one output column per warp
-        // 2D grid (column_blocks, stripes) of 32*warps-thread blocks, one warp
-        // per output column: the linear id is stripe * column_blocks + column
-        // block, i.e. the column block is the fast axis so consecutive blocks
-        // read neighboring weight rows and the x tile they share stays in L1/L2.
+        const auto warp = tid / 32u;
         const auto block_id = qwen_linear_id() / block;
         const auto cb = max(column_blocks, 1u);
-        const auto col = (block_id % cb) * warps + warp;
+        const auto col0 = (block_id % cb) * cols_per_block + warp * cpw;
         const auto row0 = (block_id / cb) * mt;
-        // Warp-uniform guard: col depends on `warp`, row0/k on the block only,
-        // so every lane of a participating warp enters (the butterfly reduction below
-        // requires it).
-        $if (col < n & row0 < m & k > 0u) {
-            const auto words = k / pack;// planner guarantees k % pack == 0
-            const auto w_base = col * words;
-            const auto group_words = group / pack;// planner: group % pack == 0, > 0
-            const auto scale_base = col * ((k + group - 1u) / group);
-            // Register state: mt FP32 accumulators (compile-time extent/index).
-            Local<float> acc{mt};
-            Local<float> wv{pack};
-            for (uint32_t r = 0u; r < mt; r++) { acc[r] = 0.0f; }
-            // Lane l owns packed words l, l+32, ... of this output row: one
-            // coalesced 128 B read per warp instruction, decoded ONCE and then
-            // reused by all mt rows (the whole point of the family).
-            $for (wi, lane, words, 32u) {
-                const auto word = w.read(w_base + wi);
-                if (scaled) {
-                    // One scale load per packed word: the group is a whole
-                    // number of words for every scaled format (fp8 64 = 16
-                    // words, q8_0 32 = 8 words, w4 128 = 16 words).
-                    const auto scale = scales.read(scale_base + wi / group_words);
-                    if (w4) {
-                        wv[0] = qwen_w4_to_f32(word & 0xFu) * scale;
-                        wv[1] = qwen_w4_to_f32((word >> 4u) & 0xFu) * scale;
-                        wv[2] = qwen_w4_to_f32((word >> 8u) & 0xFu) * scale;
-                        wv[3] = qwen_w4_to_f32((word >> 12u) & 0xFu) * scale;
-                        wv[4] = qwen_w4_to_f32((word >> 16u) & 0xFu) * scale;
-                        wv[5] = qwen_w4_to_f32((word >> 20u) & 0xFu) * scale;
-                        wv[6] = qwen_w4_to_f32((word >> 24u) & 0xFu) * scale;
-                        wv[7] = qwen_w4_to_f32((word >> 28u) & 0xFu) * scale;
-                    } else if (q8) {
-                        wv[0] = qwen_q8_0_to_f32(word & 0xFFu) * scale;
-                        wv[1] = qwen_q8_0_to_f32((word >> 8u) & 0xFFu) * scale;
-                        wv[2] = qwen_q8_0_to_f32((word >> 16u) & 0xFFu) * scale;
-                        wv[3] = qwen_q8_0_to_f32((word >> 24u) & 0xFFu) * scale;
-                    } else {
-                        wv[0] = lut.read(word & 0xFFu) * scale;
-                        wv[1] = lut.read((word >> 8u) & 0xFFu) * scale;
-                        wv[2] = lut.read((word >> 16u) & 0xFFu) * scale;
-                        wv[3] = lut.read((word >> 24u) & 0xFFu) * scale;
-                    }
-                } else {
-                    wv[0] = qwen_bf16_to_f32(word & 0xFFFFu);
-                    wv[1] = qwen_bf16_to_f32(word >> 16u);
+        // BLOCK-UNIFORM guard: every thread in the block agrees on row0/m/k, so
+        // every sync_block() below is block-uniform. `col0 < n` is only tested
+        // inside compute/epilogue where no barrier lives.
+        $if (row0 < m & k > 0u) {
+            const auto words = k / pack;
+            const auto group_words = group / pack;
+            const auto groups_per_row = (k + group - 1u) / group;
+            Local<float> acc{cpw * mt};
+            for (uint32_t i = 0u; i < cpw * mt; i++) { acc[i] = 0.0f; }
+            const auto accumulate_word = [&](auto wi, auto tile_off) noexcept {
+                Local<uint> w_words{cpw};
+                Local<float> w_scales{cpw};
+                const auto g_idx = scaled ? (wi / group_words) : def(0u);
+                for (uint32_t c = 0u; c < cpw; c++) {
+                    const auto col_c = col0 + c;
+                    $if (col_c < n) {
+                        w_words[c] = w.read(col_c * words + wi);
+                        if (scaled) {
+                            w_scales[c] = scales.read(col_c * groups_per_row + g_idx);
+                        }
+                    } $else {
+                        w_words[c] = 0u;
+                        if (scaled) { w_scales[c] = 0.0f; }
+                    };
                 }
-                const auto kk = wi * pack;
-                for (uint32_t r = 0u; r < mt; r++) {
-                    // Ragged m tail: clamp the read to the last valid row (always
-                    // in bounds); the epilogue below writes only rows < m.
-                    const auto row = min(row0 + r, m - 1u);
-                    const auto xb = row * k + kk;
-                    for (uint32_t j = 0u; j < pack; j++) {
-                        acc[r] = fma(x.read(xb + j), wv[j], acc[r]);
+                for (uint32_t j = 0u; j < pack; j++) {
+                    Local<float> wj{cpw};
+                    for (uint32_t c = 0u; c < cpw; c++) {
+                        const auto word = w_words[c];
+                        if (w4) {
+                            wj[c] = qwen_w4_to_f32((word >> (j * 4u)) & 0xFu) * w_scales[c];
+                        } else if (q8) {
+                            wj[c] = qwen_q8_0_to_f32((word >> (j * 8u)) & 0xFFu) * w_scales[c];
+                        } else if (fp8) {
+                            wj[c] = lut.read((word >> (j * 8u)) & 0xFFu) * w_scales[c];
+                        } else {
+                            wj[c] = qwen_bf16_to_f32((word >> (j * 16u)) & 0xFFFFu);
+                        }
+                    }
+                    for (uint32_t r = 0u; r < mt; r++) {
+                        // ONE shared load reused across all `cpw` columns!
+                        const auto xv = sx.read(tile_off + (r * pack + j) * k_stride);
+                        for (uint32_t c = 0u; c < cpw; c++) {
+                            acc[c * mt + r] = fma(xv, wj[c], acc[c * mt + r]);
+                        }
                     }
                 }
             };
-            // One warp reduction per m row, ALL of them issued before any lane
-            // diverges: on HLSL/DX a wave intrinsic that follows a divergent
-            // region can execute with the other lanes masked off and return a
-            // single lane's partial, which is exactly the class of bug that made
-            // m >= 2 wrong on dx while m == 1 (one write) looked fine.
-            for (uint32_t r = 0u; r < mt; r++) {
-                acc[r] = qwen_warp_butterfly_sum(acc[r]);
-            }
-            // Then the same epilogue/ABI as the reference GEMM (residual adds
-            // y's existing value elementwise).
-            $if (lane == 0u) {
-                for (uint32_t r = 0u; r < mt; r++) {
-                    const auto row = row0 + r;
-                    $if (row < m) {
-                        const auto idx = row * n + col;
-                        Var<float> v = acc[r];
-                        if (epilogue == QwenMatmulEpilogue::residual) {
-                            v += residual.read(idx);
-                        }
-                        y.write(idx, v);
+            if (double_buf) {
+                // Prologue: stage k0 = 0 into buffer 0.
+                qwen_mt_stage_tile(sx, x, geo, tid, def(0u), row0, m, k, def(0u));
+                sync_block();
+                Var<uint> cur = def(0u);
+                $for (k0, 0u, k, k_tile) {
+                    const auto nxt = 1u - cur;
+                    const auto next_k0 = k0 + k_tile;
+                    $if (next_k0 < k) {
+                        qwen_mt_stage_tile(sx, x, geo, tid, next_k0, row0, m, k, nxt * stage_floats);
                     };
+                    $if (col0 < n) {
+                        const auto wi = (k0 / pack) + lane;
+                        $if (wi < words) {
+                            accumulate_word(wi, cur * stage_floats + lane);
+                        };
+                    };
+                    sync_block();
+                    cur = nxt;
+                };
+            } else {
+                $for (k0, 0u, k, k_tile) {
+                    qwen_mt_stage_tile(sx, x, geo, tid, k0, row0, m, k, def(0u));
+                    sync_block();
+                    $if (col0 < n) {
+                        const auto wi = (k0 / pack) + lane;
+                        $if (wi < words) {
+                            accumulate_word(wi, lane);
+                        };
+                    };
+                    sync_block();
+                };
+            }
+            // All warp butterfly sums before any lane diverges (DX12 wave-intrinsic rule).
+            $if (col0 < n) {
+                for (uint32_t i = 0u; i < cpw * mt; i++) {
+                    acc[i] = qwen_warp_butterfly_sum(acc[i]);
                 }
+                $if (lane == 0u) {
+                    for (uint32_t c = 0u; c < cpw; c++) {
+                        const auto col_c = col0 + c;
+                        $if (col_c < n) {
+                            for (uint32_t r = 0u; r < mt; r++) {
+                                const auto row = row0 + r;
+                                $if (row < m) {
+                                    const auto idx = row * n + col_c;
+                                    Var<float> v = acc[c * mt + r];
+                                    if (epilogue == QwenMatmulEpilogue::residual) {
+                                        v += residual.read(idx);
+                                    }
+                                    y.write(idx, v);
+                                };
+                            }
+                        };
+                    }
+                };
             };
         };
     };
@@ -2018,7 +2480,8 @@ namespace {
     const QwenGemmMtConfig &cfg) {
     QwenGemmMtPlan plan;
     plan.mt = cfg.mt;
-    plan.columns_per_block = cfg.warps;
+    const uint32_t cols_per_block = cfg.warps * qwen_mt_effective_cpw(cfg);
+    plan.columns_per_block = cols_per_block;
     if (auto s = validate_qwen35_gemm_mt_config(cfg); !s.ok()) {
         return Result<QwenGemmMtPlan>::failure(s);
     }
@@ -2063,7 +2526,7 @@ namespace {
         const auto sc = checked_product_u32(n, groups_per_row, "mt GEMM weight scales");
         if (!sc.ok()) { return Result<QwenGemmMtPlan>::failure(sc.status); }
     }
-    const uint64_t column_blocks = (n + cfg.warps - 1u) / cfg.warps;
+    const uint64_t column_blocks = (n + cols_per_block - 1u) / cols_per_block;
     const uint64_t stripes = (m + cfg.mt - 1u) / cfg.mt;
     // Portable grid envelope: one thread group per column block (x) and one per
     // m stripe (y). Failing closed here keeps the reference GEMM in charge
@@ -2088,6 +2551,605 @@ namespace {
     plan.stripes = static_cast<uint32_t>(stripes);
     plan.blocks = *blocks.value;
     return Result<QwenGemmMtPlan>::success(plan);
+}
+
+// ---------------------------------------------------------------------------
+// 4b-1b. MULTI-ROW (2..8) GEMV for verify / MTP rows (plan.md P2-2). See dsl_ops.h.
+// ---------------------------------------------------------------------------
+[[nodiscard]] QwenGemvMultiRowKernel make_qwen35_gemv_multirow_kernel(
+    uint32_t mr, QwenWeightFormat format, QwenMatmulEpilogue epilogue) noexcept {
+    // Fixed geometry, exactly as documented in the header: 4 warps of 32 lanes,
+    // 4 output columns per block, one 256-element K tile per step.
+    const uint32_t block = 128u;
+    const uint32_t warps = block / 32u;
+    const uint32_t k_tile = 256u;// K elements staged per step, ALL formats
+    const uint32_t pack = qwen_weight_pack(format);
+    const uint32_t k_words_tile = k_tile / pack;
+    // Odd stride: consecutive (row, element) planes start one float off, so both
+    // the cooperative store and the strided compute read walk the 32 banks with
+    // no systematic conflict.
+    const uint32_t k_stride = k_words_tile + 1u;
+    const bool fp8 = format == QwenWeightFormat::fp8_e4m3;
+    const bool q8 = format == QwenWeightFormat::q8_0;
+    const bool w4 = format == QwenWeightFormat::w4;
+    const bool scaled = fp8 || q8 || w4;
+    QwenGemvMultiRowKernel kernel = [=](BufferFloat x, BufferUInt w, BufferFloat scales,
+                                        BufferFloat residual, BufferFloat y,
+                                        Var<uint> m, Var<uint> n, Var<uint> k,
+                                        Var<uint> group) noexcept {
+        set_block_size(block, 1u, 1u);
+        set_warp_size(32u);
+        set_name(luisa::string{"qwen35_gemv_multirow"} + qwen_format_name_suffix(format) +
+                 "_mr" + std::to_string(mr).c_str());
+        // fp8: the same exact 256-entry E4M3 table the decode GEMV and the MT GEMM
+        // build, populated once per block before the first barrier. Q8_0/W4 decode
+        // arithmetically and keep a 1-element dummy.
+        Shared<float> lut{fp8 ? 256u : 1u};
+        if (fp8) {
+            $for (i, thread_x(), 256u, block) { lut[i] = qwen_fp8_e4m3_to_f32(i); };
+            sync_block();
+        }
+        // Activation tile: mr * pack planes of k_words_tile floats (+1 pad). At
+        // most 8 * 8 * 33 * 4 = 8448 B (w4), 8320 B (fp8/q8_0), 8256 B (bf16).
+        Shared<float> sx{mr * pack * k_stride};
+        const auto tid = thread_x();
+        const auto lane = warp_lane_id();
+        const auto warp = tid / 32u;
+        const auto block_id = qwen_linear_id() / block;
+        const auto col = block_id * warps + warp;// one output column per warp
+        // BLOCK-UNIFORM guard: `m`, `mr` and `k` are scalars, so every thread of
+        // the block agrees and the barriers below stay legal. `col < n` is only
+        // tested INSIDE, where no barrier lives.
+        $if (m > 0u & m <= mr & k > 0u) {
+            const auto words = k / pack;// planner guarantees k % pack == 0
+            const auto w_base = col * words;
+            const auto group_words = group / pack;// planner: group % pack == 0, > 0
+            const auto scale_base = col * ((k + group - 1u) / group);
+            Local<float> acc{mr};
+            Local<float> wv{pack};
+            for (uint32_t r = 0u; r < mr; r++) { acc[r] = 0.0f; }
+            // The K loop is BLOCK-UNIFORM (it advances the shared tile), so its
+            // bounds may not depend on `col`.
+            $for (k0, 0u, k, k_tile) {
+                // ---- step 1: all 128 threads stage this K tile for all mr rows.
+                // A ragged m tail clamps to the last valid row (the epilogue below
+                // writes only rows < m). The K tail's out-of-range slots must read
+                // 0: each slot is zeroed first and then overwritten from global x
+                // under a per-thread predicate, so the global load is never executed
+                // out of range and no select wraps the load.
+                for (uint32_t r = 0u; r < mr; r++) {
+                    const auto row = min(r, m - 1u);
+                    const auto x_row = row * k + k0;
+                    for (uint32_t s = 0u; s < 2u; s++) {
+                        const auto e = tid + s * block;
+                        const auto w_idx = e / pack;
+                        const auto j = e % pack;
+                        const auto slot = (r * pack + j) * k_stride + w_idx;
+                        // Two stores to the same shared address from the same
+                        // thread: program order decides, the predicate only gates
+                        // the second one (NO barrier may be inside it).
+                        sx.write(slot, 0.0f);
+                        $if (k0 + e < k) { sx.write(slot, x.read(x_row + e)); };
+                    }
+                }
+                sync_block();
+                // ---- step 2: compute. DIVERGENT (`col < n`, `wi < words`): no
+                // barrier may live in here.
+                $if (col < n) {
+                    const auto w_tile0 = k0 / pack;
+                    for (uint32_t step = 0u; step < k_words_tile / 32u; step++) {
+                        const auto w_idx = step * 32u + lane;
+                        const auto wi = w_tile0 + w_idx;
+                        $if (wi < words) {
+                            const auto word = w.read(w_base + wi);
+                            if (scaled) {
+                                // One scale load per packed word, hoisted out of the
+                                // mr * pack FMAs: the group is a whole number of
+                                // words for every scaled format (fp8 64 = 16 words,
+                                // q8_0 32 = 8 words, w4 128 = 16 words).
+                                const auto scale = scales.read(scale_base + wi / group_words);
+                                if (w4) {
+                                    wv[0] = qwen_w4_to_f32(word & 0xFu) * scale;
+                                    wv[1] = qwen_w4_to_f32((word >> 4u) & 0xFu) * scale;
+                                    wv[2] = qwen_w4_to_f32((word >> 8u) & 0xFu) * scale;
+                                    wv[3] = qwen_w4_to_f32((word >> 12u) & 0xFu) * scale;
+                                    wv[4] = qwen_w4_to_f32((word >> 16u) & 0xFu) * scale;
+                                    wv[5] = qwen_w4_to_f32((word >> 20u) & 0xFu) * scale;
+                                    wv[6] = qwen_w4_to_f32((word >> 24u) & 0xFu) * scale;
+                                    wv[7] = qwen_w4_to_f32((word >> 28u) & 0xFu) * scale;
+                                } else if (q8) {
+                                    wv[0] = qwen_q8_0_to_f32(word & 0xFFu) * scale;
+                                    wv[1] = qwen_q8_0_to_f32((word >> 8u) & 0xFFu) * scale;
+                                    wv[2] = qwen_q8_0_to_f32((word >> 16u) & 0xFFu) * scale;
+                                    wv[3] = qwen_q8_0_to_f32((word >> 24u) & 0xFFu) * scale;
+                                } else {
+                                    wv[0] = lut.read(word & 0xFFu) * scale;
+                                    wv[1] = lut.read((word >> 8u) & 0xFFu) * scale;
+                                    wv[2] = lut.read((word >> 16u) & 0xFFu) * scale;
+                                    wv[3] = lut.read((word >> 24u) & 0xFFu) * scale;
+                                }
+                            } else {
+                                wv[0] = qwen_bf16_to_f32(word & 0xFFFFu);
+                                wv[1] = qwen_bf16_to_f32(word >> 16u);
+                            }
+                            // mr * pack FMAs from the register-resident fragment and
+                            // the shared activation tile.
+                            for (uint32_t r = 0u; r < mr; r++) {
+                                for (uint32_t j = 0u; j < pack; j++) {
+                                    acc[r] = fma(sx.read((r * pack + j) * k_stride + w_idx),
+                                                 wv[j], acc[r]);
+                                }
+                            }
+                        };
+                    }
+                };
+                // ---- step 3: BLOCK-UNIFORM barrier before the next K tile
+                // overwrites `sx` (write-after-read hazard).
+                sync_block();
+            };
+            // ALL warp butterfly sums are issued before any lane diverges (DX12
+            // wave-intrinsic rule: a shuffle inside a divergent region may execute
+            // with the other lanes masked off). `col` is warp-uniform; guarding on
+            // `col < n` prevents tail warps in the last block from writing past row
+            // `r` into row `r + 1` (or past the end of `y`/`residual`).
+            $if (col < n) {
+                for (uint32_t r = 0u; r < mr; r++) {
+                    acc[r] = qwen_warp_butterfly_sum(acc[r]);
+                }
+                // Then the decode GEMV epilogue/ABI: [M,N] row-major, optional residual.
+                $if (lane == 0u) {
+                    for (uint32_t r = 0u; r < mr; r++) {
+                        $if (m > r) {
+                            const auto idx = r * n + col;
+                            Var<float> v = acc[r];
+                            if (epilogue == QwenMatmulEpilogue::residual) {
+                                v += residual.read(idx);
+                            }
+                            y.write(idx, v);
+                        };
+                    }
+                };
+            };
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] Result<QwenLaunch1D> plan_qwen35_gemv_multirow_dispatch(
+    uint64_t m, uint64_t n, uint64_t k, QwenWeightFormat format, uint32_t group,
+    uint32_t mr) {
+    if (mr < qwen_multirow_gemv_min_rows || mr > qwen_multirow_gemv_max_rows) {
+        return Result<QwenLaunch1D>::failure(err_invalid(luisa::format(
+            "multi-row GEMV mr must be in [{}, {}] (got {})", qwen_multirow_gemv_min_rows,
+            qwen_multirow_gemv_max_rows, mr)));
+    }
+    // Empty geometry: nothing to dispatch (same rule as the MT GEMM planner).
+    if (m == 0u || n == 0u || k == 0u) {
+        return Result<QwenLaunch1D>::success(QwenLaunch1D{});
+    }
+    // A bucket serves AT MOST mr rows; more rows must take the prefill GEMM.
+    if (m > mr) {
+        return Result<QwenLaunch1D>::failure(err_invalid(luisa::format(
+            "multi-row GEMV mr = {} cannot serve m = {} rows (use the prefill GEMM)",
+            mr, m)));
+    }
+    // Same packed-word / scale-group contract as plan_qwen35_gemm_mt_dispatch: the
+    // kernel decodes whole packed words and one word never straddles a scale group.
+    const uint64_t pack = qwen_weight_pack(format);
+    if (k % pack != 0u) {
+        return Result<QwenLaunch1D>::failure(err_invalid(
+            luisa::string{"multi-row GEMV requires K % "} +
+            luisa::string{std::to_string(pack).c_str()} +
+            " == 0 (packed-word aligned weight rows); use the prefill GEMM"));
+    }
+    if (format == QwenWeightFormat::w4) {
+        if (auto st = validate_qwen_w4_geometry(k, group); !st.ok()) {
+            return Result<QwenLaunch1D>::failure(std::move(st));
+        }
+    } else if (format == QwenWeightFormat::q8_0) {
+        if (auto st = validate_qwen_q8_0_geometry(k, group); !st.ok()) {
+            return Result<QwenLaunch1D>::failure(std::move(st));
+        }
+    } else if (format == QwenWeightFormat::fp8_e4m3 && (group == 0u || group % pack != 0u)) {
+        return Result<QwenLaunch1D>::failure(err_invalid(
+            "multi-row GEMV requires an fp8 group that is a nonzero multiple of the "
+            "packed width (4)"));
+    }
+    const auto mu = checked_u32(m, "multi-row GEMV M");
+    if (!mu.ok()) { return Result<QwenLaunch1D>::failure(mu.status); }
+    const auto nu = checked_u32(n, "multi-row GEMV N");
+    if (!nu.ok()) { return Result<QwenLaunch1D>::failure(nu.status); }
+    const auto ku = checked_u32(k, "multi-row GEMV K");
+    if (!ku.ok()) { return Result<QwenLaunch1D>::failure(ku.status); }
+    // Element envelopes (the kernel indexes with uint32): x [M,K], W [N,K] words,
+    // y/residual [M,N], scales [N, ceil(K/group)].
+    const auto xk = checked_product_u32(m, k, "multi-row GEMV x");
+    if (!xk.ok()) { return Result<QwenLaunch1D>::failure(xk.status); }
+    const auto wn = checked_product_u32(n, k, "multi-row GEMV weights");
+    if (!wn.ok()) { return Result<QwenLaunch1D>::failure(wn.status); }
+    const auto yn = checked_product_u32(m, n, "multi-row GEMV output");
+    if (!yn.ok()) { return Result<QwenLaunch1D>::failure(yn.status); }
+    if (format != QwenWeightFormat::bf16) {
+        const auto groups_per_row = (k + group - 1u) / group;
+        const auto sc = checked_product_u32(n, groups_per_row, "multi-row GEMV weight scales");
+        if (!sc.ok()) { return Result<QwenLaunch1D>::failure(sc.status); }
+    }
+    return plan_warp_rows(n, 128u);
+}
+
+// ---------------------------------------------------------------------------
+// 4b-2. DP4A Q8_0 MT prefill GEMM (plan P0-2 step 2). See dsl_ops.h.
+// ---------------------------------------------------------------------------
+Status validate_qwen35_gemm_mt_dp4a_config(const QwenGemmDp4aConfig &cfg) noexcept {
+    // One measured geometry, fail closed. Every number is compile-time inside the
+    // kernel, so an accepted config is exactly the kernel that was measured.
+    if (cfg.block_m != 64u || cfg.block_n != 64u || cfg.threads != 256u) {
+        return err_invalid(luisa::format(
+            "dp4a GEMM is the fixed 64x64x32 tile with 256 threads (got block_m = {}, "
+            "block_n = {}, threads = {})",
+            cfg.block_m, cfg.block_n, cfg.threads));
+    }
+    return Status::success();
+}
+
+Status validate_qwen35_gemm_mt_dp4a_shape(uint64_t m, uint64_t n, uint64_t k,
+                                          QwenWeightFormat format, uint32_t group) noexcept {
+    if (format != QwenWeightFormat::q8_0) {
+        return Status::error(StatusCode::unsupported,
+                             "dp4a prefill GEMM realizes Q8_0 only",
+                             luisa::string{qwen_weight_format_name(format)});
+    }
+    // One Q8_0 block IS the K step, so K must be a whole number of blocks and the
+    // scale group must be the block size (reuse the format's own validator so the
+    // engine, the uploader and this kernel cannot disagree).
+    if (auto s = validate_qwen_q8_0_geometry(k, group); !s.ok()) { return s; }
+    if (n == 0u) {
+        return err_invalid("dp4a prefill GEMM needs n > 0");
+    }
+    if (m == 0u) { return Status::success(); }
+    if (m > 0xFFFFFFFFull || n > 0xFFFFFFFFull || k > 0xFFFFFFFFull) {
+        return err_overflow("dp4a prefill GEMM geometry exceeds the 32-bit kernel ABI");
+    }
+    // uint32 element envelopes: x [M,K], w [N, K/4] words, y/residual [M,N],
+    // scales [N, K/32].
+    if (auto r = checked_product_u32(m, k, "dp4a GEMM x"); !r.ok()) { return r.status; }
+    if (auto r = checked_product_u32(n, k, "dp4a GEMM weights"); !r.ok()) { return r.status; }
+    if (auto r = checked_product_u32(m, n, "dp4a GEMM output"); !r.ok()) { return r.status; }
+    return Status::success();
+}
+
+[[nodiscard]] QwenGemmMtKernel make_qwen35_gemm_mt_dp4a_kernel(
+    const QwenGemmDp4aConfig &cfg, QwenMatmulEpilogue epilogue) noexcept {
+    const uint32_t bm = cfg.block_m;
+    const uint32_t bn = cfg.block_n;
+    const uint32_t threads = cfg.threads;
+    constexpr uint32_t words_per_block = 8u;// 32 int8 codes = 8 packed words
+    const uint32_t thread_cols = bn / 4u;
+    const uint32_t thread_rows = threads / thread_cols;
+    const uint32_t rows_per_thread = bm / thread_rows;
+    const uint32_t a_rows_per_pass = threads / 8u;
+    const uint32_t a_passes = bm / a_rows_per_pass;
+    const uint32_t b_threads_per_row = threads / bn;
+    const uint32_t b_words_per_thread = words_per_block / b_threads_per_row;
+    QwenGemmMtKernel kernel = [=](BufferFloat x, BufferUInt w, BufferFloat scales,
+                                  BufferFloat residual, BufferFloat y,
+                                  Var<uint> m, Var<uint> n, Var<uint> k, Var<uint> group,
+                                  Var<uint> column_blocks) noexcept {
+        set_block_size(threads, 1u, 1u);
+        set_warp_size(32u);
+        set_name(luisa::string{"qwen35_gemm_mt_dp4a"} + qwen_format_name_suffix(QwenWeightFormat::q8_0));
+        // Double-buffered int8 tiles (one buffer == one 32-element K block).
+        // The shared row stride is PADDED (8 words -> 9): a thread's four output
+        // columns are 4*stride words apart, and with stride == 8 that is a multiple
+        // of the 32-bank period, i.e. every lane of a warp hits the same bank (a
+        // 16-way conflict on every weight load). MEASURED: the padding is what turns
+        // this kernel from shared-conflict bound into dot4x8 bound.
+        const uint32_t stride = words_per_block + 1u;
+        Shared<uint> sA{2u * bm * stride};
+        Shared<float> sAs{2u * bm};
+        Shared<uint> sB{2u * bn * stride};
+        Shared<float> sBs{2u * bn};
+
+        const auto tid = thread_x();
+        // Activation staging cursors: 8 lanes own one row (4 activations each).
+        const auto lane8 = tid & 7u;
+        const auto a_row = tid >> 3u;
+        // Weight staging cursors: `b_threads_per_row` threads copy one Q8_0 row.
+        const auto b_row = tid / b_threads_per_row;
+        const auto b_word = (tid % b_threads_per_row) * b_words_per_thread;
+        // Output cursors: a (rows_per_thread x 4) sub-tile per thread.
+        const auto out_row = (tid / thread_cols) * rows_per_thread;
+        const auto out_col = (tid % thread_cols) * 4u;
+        const auto lane = warp_lane_id();
+
+        // 2D grid (column blocks on x, row blocks on y), column block fastest so
+        // consecutive blocks share the activation tile they just left in L1/L2.
+        const auto block_id = qwen_linear_id() / threads;
+        const auto cb = max(column_blocks, 1u);
+        const auto col0 = (block_id % cb) * bn;
+        const auto row0 = (block_id / cb) * bm;
+        const auto words_per_row = k / 4u;
+        const auto groups_per_row = (k + group - 1u) / group;
+        const auto kb_count = k / 32u;
+
+        // ---- signed/unsigned byte helpers (exact, backend independent) --------
+        const auto sext8 = [](Var<uint> code) noexcept {
+            return cast<int>(code & 0x7Fu) - cast<int>(code & 0x80u);
+        };
+        const auto abs_f = [](Var<float> v) noexcept { return max(v, -v); };
+        // clamp(rint(v), -127, 127) as one signed int8 in the low byte.
+        // `rint` (round-half-to-EVEN) rather than `round` (ties away from zero): the
+        // host oracle q8_quantize_activation() uses std::nearbyint and the CUDA arm
+        // uses cvt.rni, both ties-to-even, so a halfway case must round the same way
+        // or one activation code changes by 1 and the differential gate sees a
+        // 5e-4 relative deviation instead of FP32 reassociation noise.
+        const auto quant8 = [](Var<float> v) noexcept {
+            const auto q = clamp(cast<int>(rint(v)), -127, 127);
+            return cast<uint>(q) & 0xFFu;
+        };
+        // Butterfly max over the 8 lanes that own one activation row (offsets
+        // 1/2/4 never leave that 8-lane group, so one warp serves 4 rows).
+        const auto max_xor8 = [&](Var<float> v) noexcept {
+            Var<float> a = max(v, warp_read_lane(v, lane ^ 1u));
+            Var<float> b = max(a, warp_read_lane(a, lane ^ 2u));
+            return max(b, warp_read_lane(b, lane ^ 4u));
+        };
+
+        // ---- register stage of one K block -----------------------------------
+        Local<float> areg{a_passes * 4u};
+        Local<uint> breg{b_words_per_thread};
+        Local<float> bscale{1u};
+        const auto prefetch = [&](Var<uint> k0) noexcept {
+            for (uint32_t s = 0u; s < a_passes; s++) {
+                const auto row = row0 + a_row + s * a_rows_per_pass;
+                const auto kk = k0 + lane8 * 4u;
+                const auto base = row * k + kk;
+                // A ragged M row reads zeros (its outputs are never written) and a
+                // K tail cannot exist (K % 32 == 0 is a host precondition), so the
+                // four reads are guarded by ONE predicate.
+                $if (row < m) {
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        areg[4u * s + j] = x.read(base + j);
+                    }
+                }
+                $else {
+                    for (uint32_t j = 0u; j < 4u; j++) { areg[4u * s + j] = 0.0f; }
+                };
+            }
+            const auto nn = col0 + b_row;
+            for (uint32_t s = 0u; s < b_words_per_thread; s++) {
+                const auto word_index = (k0 >> 2u) + b_word + s;
+                $if (nn < n) {
+                    breg[s] = w.read(nn * words_per_row + word_index);
+                }
+$else { breg[s] = 0u; };
+              }
+              $if (b_word == 0u) {
+                  const auto scale_index = nn * groups_per_row + (k0 / group);
+                  $if (nn < n) {
+                      bscale[0] = scales.read(scale_index);
+                  }
+                  $else { bscale[0] = 0.0f; };
+              };
+          };
+        // ---- shared commit of the register stage ------------------------------
+        const auto commit = [&](Var<uint> buf) noexcept {
+            for (uint32_t s = 0u; s < a_passes; s++) {
+                const auto r = a_row + s * a_rows_per_pass;
+                const auto f0 = areg[4u * s + 0u];
+                const auto f1 = areg[4u * s + 1u];
+                const auto f2 = areg[4u * s + 2u];
+                const auto f3 = areg[4u * s + 3u];
+                const auto amax = max_xor8(max(max(abs_f(f0), abs_f(f1)),
+                                               max(abs_f(f2), abs_f(f3))));
+                const auto inv = ite(amax > 0.0f, 127.0f / amax, 0.0f);
+                sA[buf * (bm * stride) + r * stride + lane8] =
+                    quant8(f0 * inv) |
+                    (quant8(f1 * inv) << 8u) |
+                    (quant8(f2 * inv) << 16u) |
+                    (quant8(f3 * inv) << 24u);
+                $if (lane8 == 0u) { sAs[buf * bm + r] = amax / 127.0f; };
+            }
+            for (uint32_t s = 0u; s < b_words_per_thread; s++) {
+                sB[buf * (bn * stride) + b_row * stride + b_word + s] = breg[s];
+            }
+            $if (b_word == 0u) { sBs[buf * bn + b_row] = bscale[0]; };
+        };
+
+        $if (col0 < n & row0 < m & k >= 32u) {
+            Local<float> acc{rows_per_thread * 4u};
+            Local<int> iacc{rows_per_thread * 4u};
+            Local<uint> aw{rows_per_thread};
+            Local<uint> bw{4u};
+            for (uint32_t i = 0u; i < rows_per_thread * 4u; i++) {
+                acc[i] = 0.0f;
+                iacc[i] = 0;
+            }
+            prefetch(0u);
+            commit(0u);
+            sync_block();
+            Var<uint> kb = def(0u);
+            $while (kb < kb_count) {
+                const auto cur = kb & 1u;
+                const auto more = (kb + 1u) < kb_count;
+                // The next block's global reads issue BEFORE this block's products
+                // retire, so their latency is covered.
+                $if (more) { prefetch((kb + 1u) * 32u); };
+                // int32 dot products of the whole 32-element block, per output.
+                for (uint32_t wi = 0u; wi < words_per_block; wi++) {
+                    for (uint32_t i = 0u; i < rows_per_thread; i++) {
+                        aw[i] = sA[cur * (bm * stride) + (out_row + i) * stride + wi];
+                    }
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        bw[j] = sB[cur * (bn * stride) + (out_col + j) * stride + wi];
+                    }
+                    for (uint32_t i = 0u; i < rows_per_thread; i++) {
+                        for (uint32_t j = 0u; j < 4u; j++) {
+                            iacc[i * 4u + j] = dot4x8(aw[i], bw[j], iacc[i * 4u + j]);
+                        }
+                    }
+                }
+                // Fold the block's exact scale product into the FP32 accumulator:
+                // ONE rounding per 32 products, exactly like the CUDA int8 arm.
+                for (uint32_t i = 0u; i < rows_per_thread; i++) {
+                    const auto da = sAs[cur * bm + out_row + i];
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        const auto db = sBs[cur * bn + out_col + j];
+                        acc[i * 4u + j] = fma(cast<float>(iacc[i * 4u + j]), da * db,
+                                              acc[i * 4u + j]);
+                        iacc[i * 4u + j] = 0;
+                    }
+                }
+                // Writing the OTHER buffer cannot race with any reader (every
+                // thread reads `cur`), so one barrier per K block suffices.
+                $if (more) { commit(cur ^ 1u); };
+                sync_block();
+                kb += 1u;
+            };
+            for (uint32_t i = 0u; i < rows_per_thread; i++) {
+                const auto row = row0 + out_row + i;
+                for (uint32_t j = 0u; j < 4u; j++) {
+                    const auto col = col0 + out_col + j;
+                    $if (row < m & col < n) {
+                        const auto index = row * n + col;
+                        Var<float> v = acc[i * 4u + j];
+                        if (epilogue == QwenMatmulEpilogue::residual) {
+                            v += residual.read(index);
+                        }
+                        y.write(index, v);
+                    };
+                }
+            }
+        };
+    };
+    return kernel;
+}
+
+Result<QwenGemmDp4aPlan> plan_qwen35_gemm_mt_dp4a_dispatch(
+    uint64_t m, uint64_t n, uint64_t k, QwenWeightFormat format, uint32_t group,
+    const QwenGemmDp4aConfig &cfg) {
+    QwenGemmDp4aPlan plan;
+    plan.block_m = cfg.block_m;
+    plan.block_n = cfg.block_n;
+    plan.threads = cfg.threads;
+    if (auto s = validate_qwen35_gemm_mt_dp4a_config(cfg); !s.ok()) {
+        return Result<QwenGemmDp4aPlan>::failure(s);
+    }
+    if (m == 0u || n == 0u || k == 0u) { return Result<QwenGemmDp4aPlan>::success(plan); }
+    if (auto s = validate_qwen35_gemm_mt_dp4a_shape(m, n, k, format, group); !s.ok()) {
+        return Result<QwenGemmDp4aPlan>::failure(s);
+    }
+    const uint64_t column_blocks = (n + cfg.block_n - 1u) / cfg.block_n;
+    const uint64_t row_blocks = (m + cfg.block_m - 1u) / cfg.block_m;
+    if (column_blocks > kQwenMaxGroupsPerDim || row_blocks > kQwenMaxGroupsPerDim) {
+        return Result<QwenGemmDp4aPlan>::failure(err_overflow(
+            "dp4a prefill GEMM grid exceeds the 65535-groups-per-dimension envelope"));
+    }
+    const auto threads_x = checked_product_u32(column_blocks, cfg.threads, "dp4a GEMM grid x");
+    if (!threads_x.ok()) { return Result<QwenGemmDp4aPlan>::failure(threads_x.status); }
+    const auto blocks = checked_product_u32(column_blocks, row_blocks, "dp4a GEMM blocks");
+    if (!blocks.ok()) { return Result<QwenGemmDp4aPlan>::failure(blocks.status); }
+    plan.column_blocks = static_cast<uint32_t>(column_blocks);
+    plan.row_blocks = static_cast<uint32_t>(row_blocks);
+    plan.total_x = static_cast<uint32_t>(*threads_x.value);
+    plan.total_y = static_cast<uint32_t>(row_blocks);
+    plan.blocks = *blocks.value;
+    return Result<QwenGemmDp4aPlan>::success(plan);
+}
+
+// ---------------------------------------------------------------------------
+// 4b-3. Integer dot product self-test (plan P0-2 acceptance). See dsl_ops.h.
+// ---------------------------------------------------------------------------
+namespace {
+// Two's-complement sign extension of one packed byte, spelled out so it cannot
+// depend on the signedness of `char`. Mirrors qn_sext8 in the CUDA kernel.
+[[nodiscard]] int32_t host_sext8(uint32_t code) noexcept {
+    return static_cast<int32_t>(code & 0x7Fu) - static_cast<int32_t>(code & 0x80u);
+}
+}// namespace
+
+int32_t qwen_dot4x8_reference_signed(uint32_t a, uint32_t b, int32_t acc) noexcept {
+    uint32_t sum = static_cast<uint32_t>(acc);
+    for (uint32_t i = 0u; i < 4u; i++) {
+        sum += static_cast<uint32_t>(host_sext8((a >> (i * 8u)) & 0xFFu) *
+                                     host_sext8((b >> (i * 8u)) & 0xFFu));
+    }
+    return static_cast<int32_t>(sum);
+}
+
+uint32_t qwen_dot4x8_reference_unsigned(uint32_t a, uint32_t b, uint32_t acc) noexcept {
+    uint32_t sum = acc;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        sum += ((a >> (i * 8u)) & 0xFFu) * ((b >> (i * 8u)) & 0xFFu);
+    }
+    return sum;
+}
+
+int32_t qwen_dot4x8_reference_mixed(uint32_t a, uint32_t b, int32_t acc) noexcept {
+    uint32_t sum = static_cast<uint32_t>(acc);
+    for (uint32_t i = 0u; i < 4u; i++) {
+        sum += static_cast<uint32_t>(host_sext8((a >> (i * 8u)) & 0xFFu) *
+                                     ((b >> (i * 8u)) & 0xFFu));
+    }
+    return static_cast<int32_t>(sum);
+}
+
+QwenDot4x8SelfTestKernel make_qwen_vk_dot4x8_selftest_kernel() noexcept {
+    QwenDot4x8SelfTestKernel kernel = [](BufferUInt a, BufferUInt b, BufferInt acc,
+                                         BufferInt out_s, BufferUInt out_u, BufferInt out_su,
+                                         BufferInt ref_s, BufferUInt mismatch,
+                                         Var<uint> count) noexcept {
+        set_block_size(256u, 1u, 1u);
+        set_name("qwen_dot4x8_selftest");
+        const auto i = qwen_linear_id();
+        $if (i < count) {
+            const auto av = a.read(i);
+            const auto bv = b.read(i);
+            const auto cv = acc.read(i);
+            // The DSL intrinsic under test.
+            const auto s = dot4x8(av, bv, cv);
+            const auto u = dot4x8_u(av, bv, cast<uint>(cv));
+            const auto su = dot4x8_su(av, bv, cv);
+            // The scalar reference, spelled so it cannot be folded into the
+            // intrinsic: one byte at a time, sign extension by hand.
+            const auto byte_a = [](Var<uint> word, uint32_t shift) noexcept {
+                return (word >> shift) & 0xFFu;
+            };
+            const auto sext = [](Var<uint> code) noexcept {
+                return cast<int>(code & 0x7Fu) - cast<int>(code & 0x80u);
+            };
+            Var<int> ref = def(cv);
+            for (uint32_t k = 0u; k < 4u; k++) {
+                ref += sext(byte_a(av, k * 8u)) * sext(byte_a(bv, k * 8u));
+            }
+            out_s.write(i, s);
+            out_u.write(i, u);
+            out_su.write(i, su);
+            ref_s.write(i, ref);
+            $if (s != ref) {
+                // One atomic per failing lane; 0 means "the intrinsic and the
+                // scalar decomposition agree bit-exactly on every element".
+                const auto prev = mismatch.atomic(0u).fetch_add(1u);
+                (void)prev;
+            };
+        };
+    };
+    return kernel;
+}
+
+Result<QwenLaunch1D> plan_qwen_vk_dot4x8_selftest_dispatch(uint64_t count, uint32_t threads) {
+    if (threads != 256u) {
+        return Result<QwenLaunch1D>::failure(
+            err_invalid("dot4x8 self-test is compiled for 256-thread blocks"));
+    }
+    if (count == 0u) {
+        return Result<QwenLaunch1D>::failure(
+            err_invalid("dot4x8 self-test needs a nonzero element count"));
+    }
+    auto plan = plan_qwen_threads(count, threads);
+    if (!plan.ok()) { return plan; }
+    plan.value->warp_size = 32u;
+    return plan;
 }
 
 // ---------------------------------------------------------------------------
@@ -2276,23 +3338,36 @@ constexpr WsMemberSpec kWsMembers[] = {
 }
 
 [[nodiscard]] QwenPrefillChunkPlan qwen_plan_prefill_chunks(uint64_t rows, uint32_t requested_max,
-                                                            uint32_t backend_limit) noexcept {
+                                                            uint32_t backend_limit,
+                                                            bool prefer_large_chunk) noexcept {
     QwenPrefillChunkPlan plan;
     plan.requested_max = requested_max;
     plan.backend_limit = backend_limit;
+    plan.prefer_large_chunk = prefer_large_chunk;
     if (requested_max == 0u) { requested_max = 1u; }
     if (backend_limit == 0u) { backend_limit = requested_max; }
     plan.max_chunk = std::min(requested_max, backend_limit);
     plan.limited_by_backend = backend_limit < requested_max;
-    // chunk = clamp(next_pow2(rows / 4), 64, max_chunk), then never more than
-    // the prompt itself (a short prompt is a single chunk).
-    const uint64_t target = rows / 4u;
-    uint64_t chunk = qwen_next_pow2_u32(target);
-    const uint64_t floor_chunk = std::min<uint64_t>(64u, plan.max_chunk);
-    chunk = std::max<uint64_t>(chunk, floor_chunk);
-    chunk = std::min<uint64_t>(chunk, plan.max_chunk);
-    if (rows != 0u) { chunk = std::min<uint64_t>(chunk, rows); }
-    chunk = std::max<uint64_t>(chunk, 1u);
+    uint64_t chunk = 0u;
+    if (prefer_large_chunk) {
+        // Tensor-core rule (plan P0-3): the largest chunk the ceiling allows, i.e.
+        // the WHOLE prompt when it fits. The native GEMM's cost is a function of
+        // rows, not of the chunk count, and every extra chunk re-reads the weight
+        // matrix, so one submit is strictly better here (measured -17 % at P=1024
+        // on CUDA dsl-bf16). `rows == 0` keeps the 1-row floor of the other rule.
+        chunk = std::min<uint64_t>(std::max<uint64_t>(rows, 1u), plan.max_chunk);
+    } else {
+        // Fallback rule for kernels that do not scale with rows (Tile, GDN WY/UT,
+        // the FP32 DSL MT GEMM): chunk = clamp(next_pow2(rows / 4), 64, max_chunk),
+        // then never more than the prompt itself (a short prompt is one chunk).
+        const uint64_t target = rows / 4u;
+        chunk = qwen_next_pow2_u32(target);
+        const uint64_t floor_chunk = std::min<uint64_t>(64u, plan.max_chunk);
+        chunk = std::max<uint64_t>(chunk, floor_chunk);
+        chunk = std::min<uint64_t>(chunk, plan.max_chunk);
+        if (rows != 0u) { chunk = std::min<uint64_t>(chunk, rows); }
+        chunk = std::max<uint64_t>(chunk, 1u);
+    }
     plan.chunk = static_cast<uint32_t>(chunk);
     plan.chunks = rows == 0u ? 0u : static_cast<uint32_t>((rows + chunk - 1u) / chunk);
     return plan;
@@ -2921,6 +3996,1272 @@ void qwen_greedy_reduce_shared(Shared<float> &values, Shared<uint> &indices,
 }
 
 // ---------------------------------------------------------------------------
+// Device-side sampler chain (plan P1-4)
+// ---------------------------------------------------------------------------
+namespace {
+
+// ---- exact 64-bit integer arithmetic with 32-bit limbs ---------------------
+// The SplitMix64 counter hash must be bit-identical on CUDA, Vulkan AND DX12, and
+// neither 64-bit integer ALU (VK needs shaderInt64, HLSL needs the right shader
+// model) nor a 64-bit codegen path is part of the portable baseline this layer
+// promises. The hash is therefore evaluated with explicit (hi, lo) word pairs and
+// 16-bit limbs, which are exact in uint32 arithmetic. Verified against the host
+// implementation by test_qwen_ops_dsl (10^6 draws, bit-exact 64-bit output).
+struct QwenSampleU64 {
+    Var<uint32_t> hi;
+    Var<uint32_t> lo;
+};
+
+// Full 32x32 -> 64 product.
+[[nodiscard]] QwenSampleU64 qwen_sample_mul_u32(Var<uint32_t> a, Var<uint32_t> b) noexcept {
+    const auto al = a & 0xFFFFu;
+    const auto ah = a >> 16u;
+    const auto bl = b & 0xFFFFu;
+    const auto bh = b >> 16u;
+    const auto t0 = al * bl;
+    const auto t1 = al * bh;
+    const auto t2 = ah * bl;
+    const auto t3 = ah * bh;
+    const auto mid = (t0 >> 16u) + (t1 & 0xFFFFu) + (t2 & 0xFFFFu);
+    const auto lo = (t0 & 0xFFFFu) | (mid << 16u);
+    const auto hi = (mid >> 16u) + (t1 >> 16u) + (t2 >> 16u) + t3;
+    return {hi, lo};
+}
+
+// Low 64 bits of a 64x64 product.
+[[nodiscard]] QwenSampleU64 qwen_sample_mul_u64(QwenSampleU64 a, QwenSampleU64 b) noexcept {
+    const auto p0 = qwen_sample_mul_u32(a.lo, b.lo);
+    const auto p1 = qwen_sample_mul_u32(a.lo, b.hi);
+    const auto p2 = qwen_sample_mul_u32(a.hi, b.lo);
+    return {p0.hi + p1.lo + p2.lo, p0.lo};
+}
+
+[[nodiscard]] QwenSampleU64 qwen_sample_add_u64(QwenSampleU64 a, QwenSampleU64 b) noexcept {
+    const auto lo = a.lo + b.lo;
+    Var<uint32_t> carry = 0u;
+    $if (lo < a.lo) { carry = 1u; };
+    return {a.hi + b.hi + carry, lo};
+}
+
+[[nodiscard]] QwenSampleU64 qwen_sample_xor_u64(QwenSampleU64 a, QwenSampleU64 b) noexcept {
+    return {a.hi ^ b.hi, a.lo ^ b.lo};
+}
+
+// Logical right shift by a COMPILE-TIME amount in [1, 31].
+template<uint32_t Shift>
+[[nodiscard]] QwenSampleU64 qwen_sample_shr_u64(QwenSampleU64 a) noexcept {
+    static_assert(Shift >= 1u && Shift <= 31u, "the SplitMix64 shifts are all inside [1, 31]");
+    return {a.hi >> Shift, (a.lo >> Shift) | (a.hi << (32u - Shift))};
+}
+
+// The host splitmix64(), bit for bit.
+[[nodiscard]] QwenSampleU64 qwen_sample_splitmix64(QwenSampleU64 x) noexcept {
+    x = qwen_sample_add_u64(x, {0x9E3779B9u, 0x7F4A7C15u});
+    x = qwen_sample_mul_u64(qwen_sample_xor_u64(x, qwen_sample_shr_u64<30u>(x)),
+                            {0xBF58476Du, 0x1CE4E5B9u});
+    x = qwen_sample_mul_u64(qwen_sample_xor_u64(x, qwen_sample_shr_u64<27u>(x)),
+                            {0x94D049BBu, 0x133111EBu});
+    return qwen_sample_xor_u64(x, qwen_sample_shr_u64<31u>(x));
+}
+
+// uniform_open01(seed, draw_index) evaluated in FP32. The kernel keeps exactly the
+// same 53 bits the host keeps (the value is `splitmix64(seed ^ splitmix64(d)) >> 11`)
+// and scales them with two exact float steps, which is the correctly rounded FP32
+// image of the host's FP64 value (verified over 10^6 random (seed, draw) pairs).
+[[nodiscard]] Var<float> qwen_sample_uniform_open01(Var<uint32_t> seed_lo, Var<uint32_t> seed_hi,
+                                                    Var<uint32_t> draw_lo, Var<uint32_t> draw_hi) noexcept {
+    const auto hashed = qwen_sample_splitmix64({draw_hi, draw_lo});
+    const auto mixed = qwen_sample_splitmix64({seed_hi ^ hashed.hi, seed_lo ^ hashed.lo});
+    const auto bits = qwen_sample_shr_u64<11u>(mixed);// 53 bits: hi = bits 32..52, lo = bits 0..31
+    return (cast<float>(bits.hi) * 4294967296.0f + cast<float>(bits.lo)) *
+           (1.0f / 9007199254740992.0f);
+}
+
+// exp(x) with 32-bit arithmetic and NO transcendental intrinsic:
+// exp(x) = 2^n * P(r), where n = round(x / ln2), r = x - n * ln2 lies in
+// [-ln2/2, ln2/2] and P is the degree-7 Taylor polynomial of e^r (relative error
+// ~5e-9 on that interval, plus the FP32 rounding of the argument scaling).
+//
+// WHY NOT `exp`: the Vulkan backend compiles HLSL to SPIR-V through DXC with
+// `enable_fast_math` (the default ShaderOption), and there `exp` of a large
+// negative argument comes out ~1% low. A 1% weight error is invisible in a peaked
+// distribution but shifts a long tail by percent levels -- measured on this box as
+// chi-square 1.19e4 (65 dof) on a T = 0.8 row that the CUDA arm passes with 63.2.
+// The sampler therefore evaluates its own exp so that the block sums, the crossing
+// scan and the host reference agree on every backend.
+[[nodiscard]] Var<float> qwen_sample_exp(Var<float> x) noexcept {
+    // x / 256 keeps |y| <= 0.34 for every argument that can still produce a
+    // non-zero FP32 weight, and eight squarings then build exp(x) = P(y)^256 with
+    // multiplications only -- no bitcast, no float->int cast, no transcendental.
+    // The clamp at -87 (the FP32 underflow limit) also keeps a -inf or a
+    // hugely negative argument out of the polynomial.
+    const auto y = max(x, -87.0f) * (1.0f / 256.0f);
+    const auto p0 = 1.0f + y * (1.0f + y * (0.5f + y * (1.0f / 6.0f + y * (1.0f / 24.0f +
+                                         y * (1.0f / 120.0f + y * (1.0f / 720.0f))))));
+    auto p = p0;
+    for (uint32_t i = 0u; i < 8u; i++) { p = p * p; }
+    return p;
+}
+
+// exp((l - max)/T) with the min_p cutoff and the "+inf owns the mass" rule. Every
+// sampler kernel evaluates the weight through this ONE function, so the block sums
+// and the final crossing scan can never disagree about an element.
+[[nodiscard]] Var<float> qwen_sample_weight(Var<float> logit, Var<float> max_logit,
+                                            Var<float> inv_temperature, Var<float> cutoff,
+                                            Var<uint32_t> max_is_inf) noexcept {
+    Var<float> weight = 0.0f;
+    $if (max_is_inf != 0u) {
+        // The limiting distribution of an infinite logit: equal mass among the +inf
+        // entries only, i.e. weight 1 for each of them and 0 everywhere else.
+        $if (logit == as<float>(0x7F800000u)) { weight = 1.0f; };
+    }
+    $else {
+        // `logit > -inf` keeps a -inf logit out of the exponent (the host's total
+        // also skips it), so exp never sees a non-finite argument.
+        $if (logit >= cutoff & logit > as<float>(0xFF800000u)) {
+            weight = qwen_sample_exp((logit - max_logit) * inv_temperature);
+        };
+    };
+    return weight;
+}
+
+// ---- filtered chain: order-preserving key, survival rules and the cut ----------
+// The 16-bin radix select runs on this map, which is strictly monotonic with FP32
+// order for every non-NaN value (it separates -0.0 from +0.0, the one place where it
+// is finer than IEEE comparison) and inverts with the same sign test.
+[[nodiscard]] Var<uint32_t> qwen_sample_sortable_u32(Var<float> value) noexcept {
+    const auto bits = as<uint32_t>(value);
+    return select(bits ^ 0x80000000u, bits ^ 0xFFFFFFFFu, (bits & 0x80000000u) != 0u);
+}
+
+[[nodiscard]] Var<float> qwen_sample_sortable_to_float(Var<uint32_t> key) noexcept {
+    return as<float>(select(key ^ 0xFFFFFFFFu, key ^ 0x80000000u, (key & 0x80000000u) != 0u));
+}
+
+// 1 when the token carries mass under the min_p / -inf / +inf rules. This is the
+// predicate qwen_sample_weight encodes, factored out because the radix select and the
+// tie resolution need the decision WITHOUT the exponential.
+[[nodiscard]] Var<uint32_t> qwen_sample_survives_basic(Var<float> logit, Var<float> cutoff,
+                                                       Var<uint32_t> max_is_inf) noexcept {
+    Var<uint32_t> keep = 0u;
+    $if (max_is_inf != 0u) {
+        // +inf owns the mass: only the +inf entries survive, exactly like the host
+        // reference (which filters its +inf index list and ignores min_p there).
+        $if (logit == as<float>(0x7F800000u)) { keep = 1u; };
+    }
+    $else {
+        // `logit > -inf` keeps a -inf logit out: it carries no mass and must not
+        // consume a top_k slot (the host skips exactly those).
+        $if (logit >= cutoff & logit > as<float>(0xFF800000u)) { keep = 1u; };
+    };
+    return keep;
+}
+
+// The resolved cut as a predicate: keep(i) = u_i > thresh || (u_i == thresh &&
+// include_ties && i <= tie_max). `active == 0` (the fast path) keeps everything.
+[[nodiscard]] Var<uint32_t> qwen_sample_cut_keep(Var<uint32_t> key, Var<uint32_t> index,
+                                                 Var<uint32_t> active, Var<uint32_t> thresh_u,
+                                                 Var<uint32_t> include_ties,
+                                                 Var<uint32_t> tie_max_idx) noexcept {
+    Var<uint32_t> keep = 1u;
+    $if (active != 0u) {
+        keep = 0u;
+        $if (key > thresh_u) { keep = 1u; };
+        $if (key == thresh_u & include_ties != 0u & index <= tie_max_idx) { keep = 1u; };
+    };
+    return keep;
+}
+
+// std::min is visible next to the DSL's `min` and wins overload resolution when BOTH
+// arguments have the same type (it takes them by const&), so two-key minimums go
+// through this explicit form instead of a name that can bind to the wrong overload.
+[[nodiscard]] inline Var<uint32_t> qwen_sample_min_u32(Var<uint32_t> a, Var<uint32_t> b) noexcept {
+    Var<uint32_t> result = a;
+    $if (b < a) { result = b; };
+    return result;
+}
+
+// The per-element context of the FINAL filter plus the weight rule it refines.
+struct QwenSampleMassCtx {
+    Var<float> max_logit;
+    Var<float> inv_temperature;
+    Var<float> cutoff;
+    Var<uint32_t> max_is_inf;
+    Var<uint32_t> filter_active;
+    Var<uint32_t> final_thresh_u;
+    Var<uint32_t> final_include_ties;
+    Var<uint32_t> final_tie_max_idx;
+};
+
+// Built by the kernel that OWNS the published max/cutoff (block-sum kernel).
+[[nodiscard]] QwenSampleMassCtx qwen_sample_mass_ctx(Var<float> max_logit,
+                                                    Var<float> inv_temperature,
+                                                    Var<float> cutoff,
+                                                    const BufferUInt &filter_u) noexcept {
+    QwenSampleMassCtx ctx{max_logit, inv_temperature, cutoff, Var<uint32_t>{0u},
+                          filter_u.read(qwen_sample_s_filter_active),
+                          filter_u.read(qwen_sample_s_final_thresh_u),
+                          filter_u.read(qwen_sample_s_final_include_ties),
+                          filter_u.read(qwen_sample_s_final_tie_max_idx)};
+    $if (max_logit == as<float>(0x7F800000u)) { ctx.max_is_inf = 1u; };
+    return ctx;
+}
+
+// Built by every kernel that CONSUMES them (the radix passes, the tie resolution and
+// the draw), so no two stages can disagree about the max or the cutoff.
+[[nodiscard]] QwenSampleMassCtx qwen_sample_published_mass_ctx(const BufferFloat &params_f,
+                                                              const BufferUInt &filter_u,
+                                                              const BufferFloat &filter_f) noexcept {
+    const auto max_logit = params_f.read(qwen_sample_f_max);
+    const auto temperature = params_f.read(qwen_sample_f_temperature);
+    return qwen_sample_mass_ctx(max_logit, 1.0f / temperature,
+                                filter_f.read(qwen_sample_sf_min_p_cutoff), filter_u);
+}
+
+// exp((l - max)/T) with the min_p / +inf rule AND the resolved top_k/top_p predicate.
+// `ctx.filter_active == 0` folds the second test away, so the fast path evaluates
+// exactly the expression it always did.
+[[nodiscard]] Var<float> qwen_sample_mass(Var<float> logit, Var<uint32_t> index,
+                                          const QwenSampleMassCtx &ctx) noexcept {
+    Var<float> weight = qwen_sample_weight(logit, ctx.max_logit, ctx.inv_temperature, ctx.cutoff,
+                                           ctx.max_is_inf);
+    $if (ctx.filter_active != 0u) {
+        $if (qwen_sample_cut_keep(qwen_sample_sortable_u32(logit), index, ctx.filter_active,
+                                  ctx.final_thresh_u, ctx.final_include_ties,
+                                  ctx.final_tie_max_idx) == 0u) {
+            weight = 0.0f;
+        };
+    };
+    return weight;
+}
+
+// Everything a filtered pass reads: the published weight context plus the top_k /
+// top_p scratch it descends from and the top_k set the top_p descent is restricted to.
+struct QwenSampleFilterCtx {
+    QwenSampleMassCtx mass;
+    Var<uint32_t> status;
+    Var<uint32_t> top_k;
+    Var<uint32_t> k_active;
+    Var<uint32_t> k_prefix;
+    Var<uint32_t> k_rem;
+    Var<uint32_t> k_thresh_u;
+    Var<uint32_t> k_include_ties;
+    Var<uint32_t> k_tie_max_idx;
+    Var<uint32_t> p_prefix;
+    Var<uint32_t> p_thresh_u;
+    Var<uint32_t> p_tie_count;
+    Var<uint32_t> strict_above_cnt;
+    Var<float> p_rem;
+
+    // The top_k set as a predicate: the top_p descent runs INSIDE it, exactly like the
+    // host reference (which sorts the post-top_k candidate list).
+    [[nodiscard]] Var<uint32_t> k_set_keep(Var<uint32_t> key, Var<uint32_t> index) const noexcept {
+        Var<uint32_t> keep = 1u;
+        $if (k_active != 0u) {
+            keep = 0u;
+            $if (key > k_thresh_u) { keep = 1u; };
+            $if (key == k_thresh_u & k_include_ties != 0u & index <= k_tie_max_idx) { keep = 1u; };
+        };
+        return keep;
+    }
+};
+
+[[nodiscard]] QwenSampleFilterCtx qwen_sample_filter_ctx(const BufferFloat &params_f,
+                                                        const BufferUInt &params_u,
+                                                        const BufferUInt &filter_u,
+                                                        const BufferFloat &filter_f,
+                                                        Var<uint> vocab) noexcept {
+    QwenSampleFilterCtx ctx{qwen_sample_published_mass_ctx(params_f, filter_u, filter_f),
+                            params_u.read(qwen_sample_u_status),
+                            params_u.read(qwen_sample_u_top_k),
+                            Var<uint32_t>{0u},
+                            filter_u.read(qwen_sample_s_k_prefix),
+                            filter_u.read(qwen_sample_s_k_rem),
+                            filter_u.read(qwen_sample_s_k_thresh_u),
+                            filter_u.read(qwen_sample_s_k_include_ties),
+                            filter_u.read(qwen_sample_s_k_tie_max_idx),
+                            filter_u.read(qwen_sample_s_p_prefix),
+                            filter_u.read(qwen_sample_s_p_thresh_u),
+                            filter_u.read(qwen_sample_s_p_tie_count),
+                            filter_u.read(qwen_sample_s_strict_above_cnt),
+                            filter_f.read(qwen_sample_sf_p_rem)};
+    $if (ctx.top_k > 0u & ctx.top_k < vocab) { ctx.k_active = 1u; };
+    return ctx;
+}
+
+// The block histogram reduction of the radix pass: every thread owns the 16 nibble
+// counters, each warp reduces them lane-wise, and the first 16 lanes add the warps.
+// ZERO atomics -- no value is ever written by two threads.
+void qwen_sample_emit_bins(Shared<uint32_t> &warp_cnt, Shared<float> &warp_w,
+                           Local<uint32_t> &cnt, Local<float> &wsum,
+                           const BufferUInt &radix_cnt, const BufferFloat &radix_w,
+                           Var<uint32_t> block) noexcept {
+    const auto tid = thread_x();
+    const auto lane = warp_lane_id();
+    const auto wid = tid / 32u;
+    for (uint32_t b = 0u; b < qwen_sample_radix_bins; b++) {
+        const auto c = warp_active_sum(cnt[b]);
+        const auto w = warp_active_sum(wsum[b]);
+        $if (lane == 0u) {
+            warp_cnt[wid * qwen_sample_radix_bins + b] = c;
+            warp_w[wid * qwen_sample_radix_bins + b] = w;
+        };
+    }
+    sync_block();
+    $if (tid < qwen_sample_radix_bins) {
+        Var<uint32_t> c = 0u;
+        Var<float> w = 0.0f;
+        for (uint32_t k = 0u; k < qwen_sample_radix_lanes / 32u; k++) {
+            c += warp_cnt.read(k * qwen_sample_radix_bins + tid);
+            w += warp_w.read(k * qwen_sample_radix_bins + tid);
+        }
+        radix_cnt.write(block * qwen_sample_radix_bins + tid, c);
+        radix_w.write(block * qwen_sample_radix_bins + tid, w);
+    };
+}
+
+// Inclusive Hillis-Steele scan of the block's 256 lanes, in shared memory. `scan`
+// keeps the scanned values so a monotone search can recover a lane boundary.
+[[nodiscard]] Var<float> qwen_sample_scan_lanes(Shared<float> &scan, Var<float> value) noexcept {
+    const auto tid = thread_x();
+    scan[tid] = value;
+    sync_block();
+    for (uint32_t offset = 1u; offset < qwen_sample_lanes; offset <<= 1u) {
+        Var<float> other = 0.0f;
+        $if (tid >= offset) { other = scan.read(tid - offset); };
+        const auto mine = scan.read(tid);// reads BEFORE the barrier below, the greedy-reduce shape
+        sync_block();
+        scan[tid] = mine + other;
+        sync_block();
+    }
+    return scan.read(tid);
+}
+
+// Tree sum of 256 floats in shared memory; the total is left in lane 0.
+void qwen_sample_sum_lanes(Shared<float> &values) noexcept {
+    sync_block();
+    for (uint32_t stride = qwen_sample_lanes / 2u; stride != 0u; stride >>= 1u) {
+        const auto tid = thread_x();
+        Var<float> mine = 0.0f;
+        Var<float> other = 0.0f;
+        // Guarded reads: `tid + stride` would run past the array for the lanes that
+        // do not participate in this tree level.
+        $if (tid < stride) {
+            mine = values.read(tid);
+            other = values.read(tid + stride);
+        };
+        sync_block();
+        $if (tid < stride) { values[tid] = mine + other; };
+        sync_block();
+    }
+}
+
+// Tree minimum / maximum of 256 uint lanes; the result is left in lane 0.
+void qwen_sample_min_lanes(Shared<uint> &flags) noexcept {
+    sync_block();
+    for (uint32_t stride = qwen_sample_lanes / 2u; stride != 0u; stride >>= 1u) {
+        const auto tid = thread_x();
+        Var<uint> mine = 0xFFFFFFFFu;
+        Var<uint> other = 0xFFFFFFFFu;
+        $if (tid < stride) {
+            mine = flags.read(tid);
+            other = flags.read(tid + stride);
+            $if (other < mine) { flags[tid] = other; };
+        };
+        sync_block();
+    }
+}
+
+void qwen_sample_max_lanes(Shared<uint> &flags) noexcept {
+    sync_block();
+    for (uint32_t stride = qwen_sample_lanes / 2u; stride != 0u; stride >>= 1u) {
+        const auto tid = thread_x();
+        Var<uint> mine = 0xFFFFFFFFu;
+        Var<uint> other = 0xFFFFFFFFu;
+        $if (tid < stride) {
+            mine = flags.read(tid);
+            other = flags.read(tid + stride);
+            $if (other > mine) { flags[tid] = other; };
+        };
+        sync_block();
+    }
+}
+
+}// namespace
+
+[[nodiscard]] uint64_t host_splitmix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31u);
+}
+
+[[nodiscard]] double host_uniform_open01(uint64_t seed, uint64_t draw_index) noexcept {
+    const auto bits = host_splitmix64(seed ^ host_splitmix64(draw_index)) >> 11u;
+    return (static_cast<double>(bits) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+[[nodiscard]] float host_uniform_open01_f32(uint64_t seed, uint64_t draw_index) noexcept {
+    // Same 53 bits, scaled with the two exact float steps the kernel uses. The +0.5
+    // of the FP64 form is below the FP32 resolution of the result, so dropping it is
+    // what makes the device value the correctly rounded image of the host value.
+    const auto bits = host_splitmix64(seed ^ host_splitmix64(draw_index)) >> 11u;
+    const auto hi = static_cast<uint32_t>(bits >> 32u);
+    const auto lo = static_cast<uint32_t>(bits & 0xFFFFFFFFu);
+    return (static_cast<float>(hi) * 4294967296.0f + static_cast<float>(lo)) *
+           (1.0f / 9007199254740992.0f);
+}
+
+[[nodiscard]] bool qwen_device_sample_fast_path(const QwenDeviceSampleParams &params) noexcept {
+    const bool temperature_ok = std::isfinite(params.temperature) && params.temperature > 0.0f;
+    return temperature_ok && !(params.top_k > 0u) && params.top_p >= 1.0f;
+}
+
+[[nodiscard]] Status validate_qwen_device_sample_params(const QwenDeviceSampleParams &params) noexcept {
+    if (!std::isfinite(params.temperature) || params.temperature <= 0.0f) {
+        return err_invalid("the device sampler needs a finite temperature > 0 "
+                           "(temperature 0 is the greedy path)");
+    }
+    if (!std::isfinite(params.min_p) || params.min_p < 0.0f || params.min_p > 1.0f) {
+        return err_invalid("the device sampler needs min_p inside [0, 1]");
+    }
+    if (!std::isfinite(params.top_p) || !(params.top_p > 0.0f) || params.top_p > 1.0f) {
+        return err_invalid("the device sampler needs top_p inside (0, 1]");
+    }
+    return Status::success();
+}
+
+[[nodiscard]] luisa::vector<float> host_pack_qwen_sample_f(const QwenDeviceSampleParams &params) {
+    luisa::vector<float> words(qwen_sample_f_count, 0.0f);
+    words[qwen_sample_f_temperature] = params.temperature;
+    words[qwen_sample_f_min_p] = params.min_p;
+    words[qwen_sample_f_top_p] = params.top_p;
+    words[qwen_sample_f_max] = 0.0f;// written by the block-sum kernel
+    return words;
+}
+
+[[nodiscard]] luisa::vector<uint32_t> host_pack_qwen_sample_u(const QwenDeviceSampleParams &params) {
+    luisa::vector<uint32_t> words(qwen_sample_u_count, 0u);
+    words[qwen_sample_u_top_k] = params.top_k;
+    words[qwen_sample_u_seed_lo] = static_cast<uint32_t>(params.seed & 0xFFFFFFFFu);
+    words[qwen_sample_u_seed_hi] = static_cast<uint32_t>(params.seed >> 32u);
+    words[qwen_sample_u_draw_lo] = static_cast<uint32_t>(params.draw_index & 0xFFFFFFFFu);
+    words[qwen_sample_u_draw_hi] = static_cast<uint32_t>(params.draw_index >> 32u);
+    words[qwen_sample_u_status] = qwen_sample_status_ok;
+    words[qwen_sample_u_token] = 0u;
+    return words;
+}
+
+[[nodiscard]] luisa::vector<uint32_t> host_pack_qwen_sample_filter_u() {
+    // Every word zero: no prefix, no residual, no cut and filter_active == 0, which is
+    // the fast-path fold. The device owns every other value, so a session uploads this
+    // exactly once.
+    return luisa::vector<uint32_t>(qwen_sample_s_count, 0u);
+}
+
+[[nodiscard]] luisa::vector<float> host_pack_qwen_sample_filter_f() {
+    return luisa::vector<float>(qwen_sample_sf_count, 0.0f);
+}
+
+[[nodiscard]] uint32_t host_qwen_sample_sortable_u32(float f) noexcept {
+    const auto bits = [](float v) noexcept {
+        uint32_t u{};
+        std::memcpy(&u, &v, sizeof(u));
+        return u;
+    }(f);
+    return (bits & 0x80000000u) != 0u ? (bits ^ 0xFFFFFFFFu) : (bits ^ 0x80000000u);
+}
+
+[[nodiscard]] float host_qwen_sample_sortable_to_float(uint32_t u) noexcept {
+    const auto bits = (u & 0x80000000u) != 0u ? (u ^ 0x80000000u) : (u ^ 0xFFFFFFFFu);
+    float f{};
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+[[nodiscard]] QwenSampleRngKernel make_qwen_sample_rng_kernel() noexcept {
+    QwenSampleRngKernel kernel = [](BufferUInt pairs, BufferUInt hash, BufferFloat uniform,
+                                    Var<uint> count) noexcept {
+        set_block_size(qwen_sample_lanes, 1u, 1u);
+        set_name("qwen_sample_rng");
+        const auto i = qwen_linear_id();
+        $if (i < count) {
+            const auto seed_lo = pairs.read(i * 4u + 0u);
+            const auto seed_hi = pairs.read(i * 4u + 1u);
+            const auto draw_lo = pairs.read(i * 4u + 2u);
+            const auto draw_hi = pairs.read(i * 4u + 3u);
+            const auto hashed = qwen_sample_splitmix64({draw_hi, draw_lo});
+            hash.write(i * 2u + 0u, hashed.hi);
+            hash.write(i * 2u + 1u, hashed.lo);
+            uniform.write(i, qwen_sample_uniform_open01(seed_lo, seed_hi, draw_lo, draw_hi));
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenSampleBlockSumKernel make_qwen_sample_block_sum_kernel() noexcept {
+    QwenSampleBlockSumKernel kernel = [](BufferFloat logits, BufferFloat partial_max,
+                                         BufferUInt partial_invalid, BufferFloat block_sums,
+                                         BufferFloat params_f, BufferUInt params_u,
+                                         BufferUInt filter_u, BufferFloat filter_f,
+                                         Var<uint> vocab, Var<uint> blocks) noexcept {
+        set_block_size(qwen_sample_lanes, 1u, 1u);
+        set_name("qwen_sample_block_sum");
+        Shared<float> values{256u};
+        Shared<uint> indices{256u};// scratch for the shared argmax reduction
+        Shared<uint> invalid{256u};
+        const auto tid = thread_x();
+        const auto block = qwen_linear_id() / qwen_sample_lanes;
+        // (1) Global max + NaN flag from the argmax partials. Every block re-reduces
+        // the 256 candidates, so no extra launch and no host round trip is needed.
+        values[tid] = partial_max.read(tid);
+        indices[tid] = tid;
+        invalid[tid] = partial_invalid.read(tid);
+        qwen_greedy_reduce_shared(values, indices, invalid);
+        const auto max_logit = values.read(0u);
+        const auto nan_seen = invalid.read(0u);
+        sync_block();// all threads must read values[0] before tid==0 overwrites it below
+        const auto temperature = params_f.read(qwen_sample_f_temperature);
+        const auto min_p = params_f.read(qwen_sample_f_min_p);
+        const auto top_p = params_f.read(qwen_sample_f_top_p);
+        const auto inv_temperature = 1.0f / temperature;
+        Var<uint> max_is_inf = 0u;
+        $if (max_logit == as<float>(0x7F800000u)) { max_is_inf = 1u; };
+        // The min_p cutoff, published for every later stage (the radix passes, the tie
+        // resolution and the draw all read THIS value instead of recomputing it, so no
+        // two kernels can disagree about a token that sits exactly on the cutoff).
+        Var<float> cutoff = as<float>(0xFF800000u);
+        $if (min_p > 0.0f) { cutoff = max_logit + temperature * log(min_p); };
+        // (2) Verdict of this step. Every rejection also forces the fail-closed token
+        // sentinel in the draw kernel, so an invalid step can never look sampled.
+        Var<uint> status = qwen_sample_status_ok;
+        $if (nan_seen != 0u) {
+            status = qwen_sample_status_nan;
+        }
+        $else {
+            $if (max_is_inf == 0u & !(max_logit > as<float>(0xFF800000u))) {
+                status = qwen_sample_status_zero_mass;
+            }
+            $else {
+                $if (!(temperature > 0.0f) | !(temperature < as<float>(0x7F800000u)) |
+                     !(min_p >= 0.0f) | !(min_p <= 1.0f) |
+                     !(top_p > 0.0f) | !(top_p <= 1.0f)) {
+                    status = qwen_sample_status_params;
+                };
+            };
+        };
+        $if (block == 0u & tid == 0u) {
+            params_f.write(qwen_sample_f_max, max_logit);
+            params_u.write(qwen_sample_u_status, status);
+            params_u.write(qwen_sample_u_token, vocab);// fail-closed until the draw writes it
+            filter_f.write(qwen_sample_sf_min_p_cutoff, cutoff);
+        };
+        // (3) Per-block weight sum over the FINAL surviving set: the min_p / -inf /
+        // +inf rule of qwen_sample_weight PLUS the resolved top_k/top_p predicate
+        // (filter_active == 0 on the fast path, where the second test folds away).
+        // The same helper feeds the draw kernel, so the block sums and the crossing
+        // scan can never disagree about an element.
+        const auto ctx = qwen_sample_mass_ctx(max_logit, inv_temperature, cutoff, filter_u);
+        const auto i = block * qwen_sample_lanes + tid;
+        Var<float> weight = 0.0f;
+        $if (status == qwen_sample_status_ok & i < vocab) {
+            weight = qwen_sample_mass(logits.read(i), i, ctx);
+        };
+        values[tid] = weight;
+        qwen_sample_sum_lanes(values);
+        $if (tid == 0u & block < blocks) { block_sums.write(block, values.read(0u)); };
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenSampleDrawKernel make_qwen_sample_draw_kernel() noexcept {
+    QwenSampleDrawKernel kernel = [](BufferFloat logits, BufferFloat block_sums, BufferUInt next_ids,
+                                     BufferUInt history, BufferUInt dec_state, BufferFloat params_f,
+                                     BufferUInt params_u, BufferUInt filter_u, BufferFloat filter_f,
+                                     Var<uint> vocab, Var<uint> blocks,
+                                     Var<uint> history_capacity) noexcept {
+        set_block_size(qwen_sample_lanes, 1u, 1u);
+        set_name("qwen_sample_draw");
+        Shared<float> scan{256u};
+        Shared<float> sums{256u};
+        Shared<uint> flags{256u};
+        Shared<uint> resolved{2u};
+        const auto tid = thread_x();
+        const auto status = params_u.read(qwen_sample_u_status);
+        // The max and the min_p cutoff are the PUBLISHED ones (block-sum kernel), so
+        // the draw never re-derives a boundary another kernel already fixed.
+        const auto ctx = qwen_sample_published_mass_ctx(params_f, filter_u, filter_f);
+        const auto max_logit = ctx.max_logit;
+        const auto inv_temperature = ctx.inv_temperature;
+        const auto max_is_inf = ctx.max_is_inf;
+        // (1) Total mass: every block sum once, in index order per lane, then a shared
+        // tree. Only the RATIO matters, so a different summation order from the
+        // crossing scan is fine (the crossing scan re-clamps when it misses).
+        Var<float> local = 0.0f;
+        for (uint32_t chunk = 0u; chunk < qwen_sample_chunks; chunk++) {
+            const auto b = chunk * qwen_sample_lanes + tid;
+            $if (b < blocks) { local = local + block_sums.read(b); };
+        }
+        sums[tid] = local;
+        qwen_sample_sum_lanes(sums);
+        const auto total = sums.read(0u);
+        // (2) The counter-based draw. u is in (0, 1); threshold = u * total.
+        const auto u = qwen_sample_uniform_open01(
+            params_u.read(qwen_sample_u_seed_lo), params_u.read(qwen_sample_u_seed_hi),
+            params_u.read(qwen_sample_u_draw_lo), params_u.read(qwen_sample_u_draw_hi));
+        Var<float> threshold = u * total;
+        // (3) Walk the blocks in index order to the crossing block. Two attempts: the
+        // second one clamps the threshold to the accumulated total, which is what
+        // makes the search exact even when the FP32 total and the FP32 crossing sum
+        // differ by a few ulps (a ~1e-6 relative boundary, resolution 0 otherwise).
+        Var<uint> found_block = 0xFFFFFFFFu;
+        Var<float> residual = 0.0f;// how much of the threshold is left inside the block
+        for (uint32_t attempt = 0u; attempt < 2u; attempt++) {
+            Var<float> base = 0.0f;
+            for (uint32_t chunk = 0u; chunk < qwen_sample_chunks; chunk++) {
+                const auto b = chunk * qwen_sample_lanes + tid;
+                Var<float> value = 0.0f;
+                $if (found_block == 0xFFFFFFFFu & b < blocks) { value = block_sums.read(b); };
+                const auto inclusive = qwen_sample_scan_lanes(scan, value);
+                const auto chunk_total = scan.read(qwen_sample_lanes - 1u);
+                Var<uint> flag = 0xFFFFFFFFu;
+                // A block is a candidate when it carries mass AND the running prefix
+                // reaches the threshold; the smallest lane satisfying both wins.
+                $if (found_block == 0xFFFFFFFFu & value > 0.0f & base + inclusive >= threshold) {
+                    flag = tid;
+                };
+                flags[tid] = flag;
+                qwen_sample_min_lanes(flags);
+                const auto lane = flags.read(0u);
+                $if (lane != 0xFFFFFFFFu & found_block == 0xFFFFFFFFu) {
+                    Var<float> before = base;
+                    $if (lane > 0u) { before = base + scan.read(lane - 1u); };
+                    residual = threshold - before;
+                    found_block = b - tid + lane;
+                };
+                sync_block();
+                base = base + chunk_total;
+            }
+            // Missed: clamp to the accumulated total so the retry cannot miss again.
+            $if (found_block == 0xFFFFFFFFu) {
+                $if (threshold > base) { threshold = base; };
+            };
+            sync_block();
+        }
+        // (4) Resolve the exact lane inside the crossing block.
+        //
+        // PORTABILITY: this stage needs no scan, no reduction and no barrier inside a
+        // data-dependent branch: the block's 256 surviving weights go to shared memory
+        // and ONE thread walks them in index order, which is exactly the host's
+        // cumulative rule. 256 serial shared-memory reads cost ~5 us per token, 0.05 %
+        // of a decode step, and it removes the whole hazard class that made a
+        // parallel version differ between CUDA and Vulkan.
+        //
+        // The lane weights are recomputed through the SAME qwen_sample_mass the block
+        // sums used, so a filtered-out token can never be the crossing element.
+        const auto draw_valid = (status == qwen_sample_status_ok) &
+                                (found_block != 0xFFFFFFFFu);
+        Var<uint> block_index = 0u;
+        $if (draw_valid) { block_index = found_block; };
+        const auto block_base = block_index * qwen_sample_lanes;
+        scan[tid] = 0.0f;
+        $if (draw_valid & block_base + tid < vocab) {
+            scan[tid] = qwen_sample_mass(logits.read(block_base + tid), block_base + tid, ctx);
+        };
+        sync_block();
+        $if (tid == 0u) {
+            Var<float> cumulative = 0.0f;
+            Var<uint> lane = 0xFFFFFFFFu;
+            Var<uint> last_nonzero = 0xFFFFFFFFu;
+            for (uint32_t k = 0u; k < qwen_sample_lanes; k++) {
+                const auto weight = scan.read(k);
+                cumulative = cumulative + weight;
+                // Only a token that carries mass can be the crossing element: a zero
+                // weight (a filtered-out or -inf token) is skipped even when the
+                // residual collapsed to zero, which is what keeps a filtered draw on
+                // the surviving set for every FP32 boundary case.
+                $if (weight > 0.0f) {
+                    last_nonzero = k;
+                    $if (lane == 0xFFFFFFFFu & cumulative >= residual) { lane = k; };
+                };
+            }
+            // FP32 boundary fallback: the last token of the block that carries mass,
+            // the element the host's `last_nonzero` guard ends on.
+            $if (lane == 0xFFFFFFFFu) { lane = last_nonzero; };
+            resolved[0u] = lane;
+        };
+        sync_block();
+        const auto lane = resolved.read(0u);
+        Var<uint> token = vocab;
+        $if (draw_valid & lane != 0xFFFFFFFFu) {
+            const auto candidate = block_base + lane;
+            $if (candidate < vocab) { token = candidate; };
+        };
+        // (5) ONE thread owns every store, so the step is a single ordered sequence:
+        // the token, the history slot, the decode-state advance and the device draw
+        // index all move together inside the same recorded body.
+        $if (tid == 0u) {
+            next_ids.write(0u, token);
+            const auto slot = dec_state.read(qwen_dec_state_history_slot);
+            $if (slot < history_capacity) { history.write(slot, token); };
+            const auto next_position = dec_state.read(qwen_dec_state_position) + 1u;
+            dec_state.write(qwen_dec_state_position, next_position);
+            dec_state.write(qwen_dec_state_kv_len, next_position + 1u);
+            dec_state.write(qwen_dec_state_history_slot, slot + 1u);
+            params_u.write(qwen_sample_u_token, token);
+            $if (token >= vocab & status == qwen_sample_status_ok) {
+                params_u.write(qwen_sample_u_status, qwen_sample_status_zero_mass);
+            };
+            const auto draw_lo = params_u.read(qwen_sample_u_draw_lo) + 1u;
+            params_u.write(qwen_sample_u_draw_lo, draw_lo);
+            $if (draw_lo == 0u) {
+                params_u.write(qwen_sample_u_draw_hi, params_u.read(qwen_sample_u_draw_hi) + 1u);
+            };
+        };
+    };
+    return kernel;
+}
+
+// ---------------------------------------------------------------------------
+// Filtered chain: radix select on the sortable key (top_k by count, top_p by
+// weight), the tie resolution and the final-cut finalize kernel.
+// ---------------------------------------------------------------------------
+[[nodiscard]] QwenSampleRadixHistKernel make_qwen_sample_radix_hist_kernel() noexcept {
+    QwenSampleRadixHistKernel kernel = [](BufferFloat logits, BufferFloat params_f, BufferUInt params_u,
+                                          BufferUInt filter_u, BufferFloat filter_f,
+                                          BufferUInt radix_cnt, BufferFloat radix_w,
+                                          Var<uint> vocab, Var<uint> shift, Var<uint> mask,
+                                          Var<uint> mode) noexcept {
+        set_block_size(qwen_sample_radix_lanes, 1u, 1u);
+        set_warp_size(32u);
+        set_name("qwen_sample_radix_hist");
+        Shared<uint> warp_cnt{(qwen_sample_radix_lanes / 32u) * qwen_sample_radix_bins};
+        Shared<float> warp_w{(qwen_sample_radix_lanes / 32u) * qwen_sample_radix_bins};
+        Local<uint> cnt{qwen_sample_radix_bins};
+        Local<float> wsum{qwen_sample_radix_bins};
+        const auto tid = thread_x();
+        const auto block = qwen_linear_id() / qwen_sample_radix_lanes;
+        const auto start = qwen_linear_id();
+        for (uint32_t b = 0u; b < qwen_sample_radix_bins; b++) {
+            cnt[b] = 0u;
+            wsum[b] = 0.0f;
+        }
+        const auto ctx = qwen_sample_filter_ctx(params_f, params_u, filter_u, filter_f, vocab);
+        // The prefix the pass descends from: the mode's scratch, except on pass 0
+        // (shift 28) where the descent always starts from the empty prefix. Both are
+        // functions of the recorded scalar arguments, so the node stays per-token
+        // invariant.
+        Var<uint> prefix = 0u;
+        $if (shift == 28u) {
+            prefix = 0u;
+        }
+        $else {
+            $if (mode == qwen_sample_mode_top_k) {
+                prefix = ctx.k_prefix;
+            }
+            $else {
+                prefix = ctx.p_prefix;
+            };
+        };
+        $if (ctx.status == qwen_sample_status_ok) {
+            $for (i, start, vocab, uint32_t{qwen_sample_radix_threads}) {
+                const auto logit = logits.read(i);
+                const auto key = qwen_sample_sortable_u32(logit);
+                Var<uint> keep = qwen_sample_survives_basic(logit, ctx.mass.cutoff, ctx.mass.max_is_inf);
+                $if (mode == qwen_sample_mode_top_p) { keep = keep & ctx.k_set_keep(key, i); };
+                $if ((key & mask) != prefix) { keep = 0u; };
+                $if (keep != 0u) {
+                    const auto bin = (key >> shift) & 15u;
+                    const auto weight = qwen_sample_weight(logit, ctx.mass.max_logit,
+                                                          ctx.mass.inv_temperature, ctx.mass.cutoff,
+                                                          ctx.mass.max_is_inf);
+                    for (uint32_t b = 0u; b < qwen_sample_radix_bins; b++) {
+                        $if (bin == b) {
+                            cnt[b] = cnt[b] + 1u;
+                            wsum[b] = wsum[b] + weight;
+                        };
+                    }
+                };
+            };
+        };
+        // Zero-atomic block reduction of the 16 bins: 16 warp sums per warp, staged
+        // per warp, then the first 16 lanes add the 8 rows.
+        qwen_sample_emit_bins(warp_cnt, warp_w, cnt, wsum, radix_cnt, radix_w, block);
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenSampleRadixStepKernel make_qwen_sample_radix_step_kernel() noexcept {
+    QwenSampleRadixStepKernel kernel = [](BufferFloat logits, BufferFloat params_f, BufferUInt params_u,
+                                          BufferUInt filter_u, BufferFloat filter_f,
+                                          BufferUInt radix_cnt, BufferFloat radix_w,
+                                          Var<uint> vocab, Var<uint> shift,
+                                          Var<uint> mode) noexcept {
+        set_block_size(qwen_sample_radix_lanes, 1u, 1u);
+        set_name("qwen_sample_radix_step");
+        Shared<uint> counts{qwen_sample_radix_bins};
+        Shared<float> weights{qwen_sample_radix_bins};
+        const auto tid = thread_x();
+        const auto ctx = qwen_sample_filter_ctx(params_f, params_u, filter_u, filter_f, vocab);
+        const auto top_p = params_f.read(qwen_sample_f_top_p);
+        // (1) Total the 64 histogram blocks per bin (one lane per bin, 64 coalesced
+        // reads each -- the whole combine is 1024 words).
+        $if (tid < qwen_sample_radix_bins) {
+            Var<uint> c = 0u;
+            Var<float> w = 0.0f;
+            for (uint32_t b = 0u; b < qwen_sample_radix_blocks; b++) {
+                c += radix_cnt.read(b * qwen_sample_radix_bins + tid);
+                w += radix_w.read(b * qwen_sample_radix_bins + tid);
+            }
+            counts[tid] = c;
+            weights[tid] = w;
+        };
+        sync_block();
+        // (2) The descent. Every lane evaluates the same 16-step walk over the shared
+        // bin totals (a 1-block kernel, so redundancy is free and there is no
+        // data-dependent barrier), and lane 0 publishes the result.
+        Var<uint> prefix = 0u;
+        $if (shift != 28u) {
+            $if (mode == qwen_sample_mode_top_k) {
+                prefix = ctx.k_prefix;
+            }
+            $else {
+                prefix = ctx.p_prefix;
+            };
+        };
+        Var<uint> acc_cnt = 0u;
+        Var<float> acc_w = 0.0f;
+        Var<uint> found = 0u;
+        Var<uint> sel = 0u;
+        // The requested count / remaining weight of this pass (pass 0 restarts it from
+        // the parameters, later passes continue what the previous pass left).
+        Var<uint> cnt_key = ctx.k_rem;
+        Var<float> w_key = ctx.p_rem;
+        $if (shift == 28u) {
+            cnt_key = ctx.top_k;
+            w_key = top_p;
+        };
+        Var<uint> sac = ctx.strict_above_cnt;
+        $if (mode == qwen_sample_mode_top_p) {
+            $if (shift == 28u) {
+                // Pass 0: the surviving weight total IS the top_p denominator, and the
+                // remaining weight starts at the full target.
+                Var<float> total = 0.0f;
+                for (uint32_t b = 0u; b < qwen_sample_radix_bins; b++) { total = total + weights.read(b); };
+                const auto target = top_p * total;
+                filter_f.write(qwen_sample_sf_total_surviving_w, total);
+                filter_f.write(qwen_sample_sf_p_target, target);
+                w_key = target;
+                sac = 0u;
+            };
+        };
+        for (uint32_t step = 0u; step < qwen_sample_radix_bins; step++) {
+            const auto b = qwen_sample_radix_bins - 1u - step;
+            const auto c = counts.read(b);
+            const auto w = weights.read(b);
+            // Descend only into a NON-EMPTY bin whose keys are at or below the target,
+            // so a zero-weight or zero-count bin can never be "crossed" by rounding.
+            Var<uint> cross = 0u;
+            $if (mode == qwen_sample_mode_top_k) {
+                $if (c > 0u & cnt_key <= acc_cnt + c) { cross = 1u; };
+            }
+            $else {
+                $if (c > 0u & w_key <= acc_w + w) { cross = 1u; };
+            };
+            $if (found == 0u & cross != 0u) {
+                found = 1u;
+                sel = b;
+                prefix = prefix | (b << shift);
+                $if (mode == qwen_sample_mode_top_k) {
+                    cnt_key = cnt_key - acc_cnt;
+                }
+                $else {
+                    w_key = w_key - acc_w;
+                };
+                sac = sac + acc_cnt;
+            };
+            $if (found == 0u) {
+                acc_cnt = acc_cnt + c;
+                acc_w = acc_w + w;
+            };
+        }
+        // No crossing at all: the surviving set is smaller than the requested count /
+        // weight, so EVERY survivor passes. `qwen_sample_no_cut` is the sentinel that
+        // survives the remaining passes (a real residual is always <= the vocabulary).
+        Var<uint> no_cut = 0u;
+        $if (found == 0u) { no_cut = qwen_sample_no_cut; };
+        $if (no_cut != 0u) { prefix = 0u; };
+        $if (tid == 0u) {
+            $if (mode == qwen_sample_mode_top_k) {
+                filter_u.write(qwen_sample_s_k_prefix, prefix);
+                Var<uint> rem = cnt_key;
+                $if (no_cut != 0u) { rem = qwen_sample_no_cut; };
+                filter_u.write(qwen_sample_s_k_rem, rem);
+                $if (shift == 0u) {
+                    Var<uint> thresh = prefix;
+                    Var<uint> include = 1u;
+                    $if (no_cut != 0u) {
+                        thresh = 0u;
+                        include = 0u;
+                    };
+                    filter_u.write(qwen_sample_s_k_thresh_u, thresh);
+                    filter_u.write(qwen_sample_s_k_include_ties, include);
+                    filter_u.write(qwen_sample_s_k_tie_max_idx, 0u);
+                };
+            }
+            $else {
+                filter_u.write(qwen_sample_s_p_prefix, prefix);
+                filter_f.write(qwen_sample_sf_p_rem, w_key);
+                filter_u.write(qwen_sample_s_strict_above_cnt, sac);
+                $if (shift == 0u) {
+                    // The residual weight names a COUNT of entries that all carry the
+                    // SAME weight w_t (they share the threshold key), so the surviving
+                    // prefix inside the tie group is ceil(p_rem / w_t) -- clamped to at
+                    // least one entry unless the strictly-above prefix already carries
+                    // the whole target.
+                    const auto thresh_value = qwen_sample_sortable_to_float(prefix);
+                    const auto w_t = qwen_sample_weight(thresh_value, ctx.mass.max_logit,
+                                                       ctx.mass.inv_temperature, ctx.mass.cutoff,
+                                                       ctx.mass.max_is_inf);
+                    Var<uint> thresh = prefix;
+                    Var<uint> include = 1u;
+                    Var<uint> count = 1u;
+                    $if (no_cut != 0u) {
+                        thresh = 0u;
+                        include = 0u;
+                        count = 0u;
+                    }
+                    $else {
+                        $if (w_key <= 0.0f) {
+                            // FP32 rounding put the target exactly on the strictly-above
+                            // prefix: no tied entry is kept, unless nothing is above at
+                            // all (the host always keeps at least one token).
+                            $if (sac != 0u) {
+                                include = 0u;
+                                count = 0u;
+                            };
+                        }
+                        $else {
+                            $if (!(w_t > 0.0f)) {
+                                $if (sac != 0u) {
+                                    include = 0u;
+                                    count = 0u;
+                                };
+                            }
+                            $else {
+                                Var<uint> k = cast<uint>(ceil(w_key / w_t));
+                                // Exact repair against the FP32 product the summation
+                                // used: (k-1)*w_t < p_rem <= k*w_t.
+                                $if (k > 1u) {
+                                    $if (!(cast<float>(k - 1u) * w_t < w_key)) { k = k - 1u; };
+                                };
+                                $if (cast<float>(k) * w_t < w_key) { k = k + 1u; };
+                                $if (k < 1u) { k = 1u; };
+                                count = k;
+                            };
+                        };
+                    };
+                    filter_u.write(qwen_sample_s_p_thresh_u, thresh);
+                    filter_u.write(qwen_sample_s_p_include_ties, include);
+                    filter_u.write(qwen_sample_s_p_tie_count, count);
+                    filter_u.write(qwen_sample_s_p_tie_max_idx, 0u);
+                };
+            };
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenSampleTieCountKernel make_qwen_sample_tie_count_kernel() noexcept {
+    QwenSampleTieCountKernel kernel = [](BufferFloat logits, BufferFloat params_f, BufferUInt params_u,
+                                         BufferUInt filter_u, BufferFloat filter_f,
+                                         BufferUInt radix_cnt, Var<uint> vocab,
+                                         Var<uint> mode) noexcept {
+        set_block_size(qwen_sample_radix_lanes, 1u, 1u);
+        set_warp_size(32u);
+        set_name("qwen_sample_tie_count");
+        Shared<uint> warp_cnt{qwen_sample_radix_lanes / 32u};
+        const auto tid = thread_x();
+        const auto lane = warp_lane_id();
+        const auto wid = tid / 32u;
+        const auto block = qwen_linear_id() / qwen_sample_radix_lanes;
+        const auto chunk = (vocab + (qwen_sample_radix_blocks - 1u)) / qwen_sample_radix_blocks;
+        const auto begin = block * chunk;
+        const auto end = qwen_sample_min_u32(begin + chunk, vocab);
+        const auto ctx = qwen_sample_filter_ctx(params_f, params_u, filter_u, filter_f, vocab);
+        Var<uint> thresh = ctx.p_thresh_u;
+        $if (mode == qwen_sample_mode_top_k) { thresh = ctx.k_thresh_u; };
+        Var<uint> count = 0u;
+        $if (ctx.status == qwen_sample_status_ok & thresh != 0u) {
+            $for (i, begin + tid, end, uint32_t{qwen_sample_radix_lanes}) {
+                const auto logit = logits.read(i);
+                Var<uint> hit = qwen_sample_survives_basic(logit, ctx.mass.cutoff, ctx.mass.max_is_inf);
+                $if (mode == qwen_sample_mode_top_p) { hit = hit & ctx.k_set_keep(qwen_sample_sortable_u32(logit), i); };
+                $if (qwen_sample_sortable_u32(logit) != thresh) { hit = 0u; };
+                count = count + hit;
+            };
+        };
+        const auto total = warp_active_sum(count);
+        $if (lane == 0u) { warp_cnt[wid] = total; };
+        sync_block();
+        $if (tid == 0u) {
+            Var<uint> sum = 0u;
+            for (uint32_t w = 0u; w < qwen_sample_radix_lanes / 32u; w++) { sum += warp_cnt.read(w); };
+            radix_cnt.write(block, sum);
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenSampleTieLocateKernel make_qwen_sample_tie_locate_kernel() noexcept {
+    QwenSampleTieLocateKernel kernel = [](BufferFloat logits, BufferFloat params_f, BufferUInt params_u,
+                                          BufferUInt filter_u, BufferFloat filter_f,
+                                          BufferUInt radix_cnt, Var<uint> vocab,
+                                          Var<uint> mode) noexcept {
+        set_block_size(qwen_sample_radix_lanes, 1u, 1u);
+        set_name("qwen_sample_tie_locate");
+        Shared<uint> stage{qwen_sample_radix_lanes};
+        Shared<uint> small{4u};
+        const auto tid = thread_x();
+        const auto ctx = qwen_sample_filter_ctx(params_f, params_u, filter_u, filter_f, vocab);
+        Var<uint> thresh = ctx.p_thresh_u;
+        Var<uint> rank_in = ctx.p_tie_count;
+        $if (mode == qwen_sample_mode_top_k) {
+            thresh = ctx.k_thresh_u;
+            rank_in = ctx.k_rem;
+        };
+        const auto chunk = (vocab + (qwen_sample_radix_blocks - 1u)) / qwen_sample_radix_blocks;
+        // (1) Which contiguous chunk holds the rank-th match, and the rank inside it.
+        $if (tid < qwen_sample_radix_blocks) { stage[tid] = radix_cnt.read(tid); };
+        sync_block();
+        $if (tid == 0u) {
+            Var<uint> total = 0u;
+            for (uint32_t k = 0u; k < qwen_sample_radix_blocks; k++) { total += stage.read(k); };
+            small[0u] = qwen_sample_index_none;// selected chunk
+            small[1u] = 0u;                   // rank inside the chunk
+            small[2u] = qwen_sample_index_none;// result
+            $if (ctx.status != qwen_sample_status_ok | thresh == 0u | rank_in == 0u | rank_in > total) {
+                $if (ctx.status != qwen_sample_status_ok | thresh == 0u | rank_in == 0u) { total = 0u; };
+            };
+            $if (total != 0u) {
+                const auto rank = qwen_sample_min_u32(rank_in, total);
+                Var<uint> acc = 0u;
+                Var<uint> done = 0u;
+                for (uint32_t k = 0u; k < qwen_sample_radix_blocks; k++) {
+                    const auto c = stage.read(k);
+                    $if (done == 0u & c != 0u & rank <= acc + c) {
+                        small[0u] = k;
+                        small[1u] = rank - acc;
+                        done = 1u;
+                    };
+                    $if (done == 0u) { acc = acc + c; };
+                };
+            };
+        };
+        sync_block();
+        const auto selected = small.read(0u);
+        const auto rank = small.read(1u);
+        // (2) The rank-th match inside that chunk: 256 contiguous sub-chunks of at most
+        // 16 entries, counted in parallel, then a serial 256-way + 16-way walk.
+        Var<uint> base = 0u;
+        $if (selected != qwen_sample_index_none) { base = selected * chunk; };
+        const auto size = qwen_sample_min_u32(chunk, vocab - base);
+        const auto sub = (size + (qwen_sample_radix_lanes - 1u)) / qwen_sample_radix_lanes;
+        const auto sub_begin = base + tid * sub;
+        const auto sub_end = qwen_sample_min_u32(sub_begin + sub, base + size);
+        Var<uint> mine = 0u;
+        $if (selected != qwen_sample_index_none & ctx.status == qwen_sample_status_ok) {
+            $for (i, sub_begin, sub_end, 1u) {
+                const auto logit = logits.read(i);
+                Var<uint> hit = qwen_sample_survives_basic(logit, ctx.mass.cutoff, ctx.mass.max_is_inf);
+                $if (mode == qwen_sample_mode_top_p) { hit = hit & ctx.k_set_keep(qwen_sample_sortable_u32(logit), i); };
+                $if (qwen_sample_sortable_u32(logit) != thresh) { hit = 0u; };
+                mine = mine + hit;
+            };
+        };
+        sync_block();
+        stage[tid] = mine;
+        sync_block();
+        $if (tid == 0u) {
+            $if (selected != qwen_sample_index_none & ctx.status == qwen_sample_status_ok) {
+                Var<uint> acc = 0u;
+                Var<uint> done = 0u;
+                for (uint32_t t = 0u; t < qwen_sample_radix_lanes; t++) {
+                    const auto c = stage.read(t);
+                    $if (done == 0u & c != 0u & rank <= acc + c) { done = t + 1u; };
+                    $if (done == 0u) { acc = acc + c; };
+                }
+                // `done` is the selected sub-chunk index + 1 (0 = not found).
+                $if (done != 0u) {
+                    const auto from = base + (done - 1u) * sub;
+                    const auto to = qwen_sample_min_u32(from + sub, base + size);
+                    const auto want = rank - acc;
+                    Var<uint> seen = 0u;
+                    Var<uint> best = qwen_sample_index_none;
+                    $for (i, from, to, 1u) {
+                        $if (best == qwen_sample_index_none) {
+                            const auto logit = logits.read(i);
+                            Var<uint> hit = qwen_sample_survives_basic(logit, ctx.mass.cutoff, ctx.mass.max_is_inf);
+                            $if (mode == qwen_sample_mode_top_p) { hit = hit & ctx.k_set_keep(qwen_sample_sortable_u32(logit), i); };
+                            $if (qwen_sample_sortable_u32(logit) != thresh) { hit = 0u; };
+                            seen = seen + hit;
+                            $if (seen >= want) { best = i; };
+                        };
+                    };
+                    small[2u] = best;
+                };
+            };
+        };
+        sync_block();
+        $if (tid == 0u) {
+            const auto best = small.read(2u);
+            $if (mode == qwen_sample_mode_top_k) {
+                filter_u.write(qwen_sample_s_k_tie_max_idx, best);
+                $if (best == qwen_sample_index_none) { filter_u.write(qwen_sample_s_k_include_ties, 0u); };
+            }
+            $else {
+                filter_u.write(qwen_sample_s_p_tie_max_idx, best);
+                $if (best == qwen_sample_index_none) { filter_u.write(qwen_sample_s_p_include_ties, 0u); };
+            };
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenSampleFilterFinalizeKernel make_qwen_sample_filter_finalize_kernel() noexcept {
+    QwenSampleFilterFinalizeKernel kernel = [](BufferUInt filter_u) noexcept {
+        // A 32-lane block with ONE working lane: the device's minimum block size is a
+        // warp, and a single writer keeps the "no two threads touch an address"
+        // property that makes the chain deterministic.
+        set_block_size(32u, 1u, 1u);
+        set_name("qwen_sample_filter_finalize");
+        const auto tid = thread_x();
+        // A filter whose threshold is 0 AND that keeps no tie is the "every survivor
+        // passes" clamp of its descent, i.e. no cut at all; a filter whose chain never
+        // ran (top_k >= vocab / top_p == 1, or a fast-path session) leaves the same
+        // zeros behind, because the host uploads them once per session and only the
+        // active chain ever writes them.
+        $if (tid == 0u) {
+        const auto k_thresh = filter_u.read(qwen_sample_s_k_thresh_u);
+        const auto k_inc = filter_u.read(qwen_sample_s_k_include_ties);
+        const auto k_max = filter_u.read(qwen_sample_s_k_tie_max_idx);
+        const auto p_thresh = filter_u.read(qwen_sample_s_p_thresh_u);
+        const auto p_inc = filter_u.read(qwen_sample_s_p_include_ties);
+        const auto p_max = filter_u.read(qwen_sample_s_p_tie_max_idx);
+        Var<uint> k_on = 1u;
+        $if (k_thresh == 0u & k_inc == 0u) { k_on = 0u; };
+        Var<uint> p_on = 1u;
+        $if (p_thresh == 0u & p_inc == 0u) { p_on = 0u; };
+        Var<uint> active = 0u;
+        Var<uint> thresh = 0u;
+        Var<uint> include = 0u;
+        Var<uint> tie_max = 0u;
+        $if (k_on != 0u & p_on != 0u) {
+            active = 1u;
+            // The top_p prefix is a prefix of the SAME order the top_k cut defines, so
+            // the two cuts combine into the tighter one; equal thresholds intersect
+            // their tie groups.
+            $if (p_thresh > k_thresh) {
+                thresh = p_thresh;
+                include = p_inc;
+                tie_max = p_max;
+            }
+            $else {
+                $if (p_thresh < k_thresh) {
+                    thresh = k_thresh;
+                    include = k_inc;
+                    tie_max = k_max;
+                }
+                $else {
+                    thresh = k_thresh;
+                    $if (k_inc != 0u & p_inc != 0u) {
+                        include = 1u;
+                        tie_max = qwen_sample_min_u32(k_max, p_max);
+                    };
+                };
+            };
+        }
+        $else {
+            $if (k_on != 0u) {
+                active = 1u;
+                thresh = k_thresh;
+                include = k_inc;
+                tie_max = k_max;
+            }
+            $else {
+                $if (p_on != 0u) {
+                    active = 1u;
+                    thresh = p_thresh;
+                    include = p_inc;
+                    tie_max = p_max;
+                };
+            };
+        };
+        filter_u.write(qwen_sample_s_filter_active, active);
+        filter_u.write(qwen_sample_s_final_thresh_u, thresh);
+        filter_u.write(qwen_sample_s_final_include_ties, include);
+        filter_u.write(qwen_sample_s_final_tie_max_idx, tie_max);
+        };
+    };
+    return kernel;
+}
+
+[[nodiscard]] Result<QwenDeviceSamplePlan> plan_qwen_device_sample(
+    uint64_t vocab, const QwenDeviceSampleParams &params) {
+    using R = Result<QwenDeviceSamplePlan>;
+    if (auto status = validate_qwen_device_sample_params(params); !status.ok()) {
+        return R::failure(std::move(status));
+    }
+    if (vocab == 0u || vocab > uint64_t{qwen_sample_blocks_max} * qwen_sample_lanes) {
+        return R::failure(err_invalid("device sampler vocab must be in [1, 262144]"));
+    }
+    QwenDeviceSamplePlan plan;
+    plan.blocks = static_cast<uint32_t>((vocab + qwen_sample_lanes - 1u) / qwen_sample_lanes);
+    plan.top_k_active = params.top_k > 0u && uint64_t{params.top_k} < vocab;
+    plan.top_p_active = params.top_p < 1.0f;
+    plan.fast_path = !plan.top_k_active && !plan.top_p_active;
+    auto partial = plan_qwen_greedy_argmax_partial_dispatch(vocab);
+    if (!partial.ok()) { return R::failure(partial.status); }
+    plan.partial = *partial.value;
+    // The block-sum stage is ONE thread per contiguous 256-token block over the full
+    // qwen_sample_blocks_max envelope, so `block_sums` has a fixed shape and blocks
+    // past the vocabulary contribute exact zeros.
+    auto block_sum = plan_qwen_threads(uint64_t{plan.blocks} * qwen_sample_lanes, qwen_sample_lanes);
+    if (!block_sum.ok()) { return R::failure(block_sum.status); }
+    plan.block_sum = *block_sum.value;
+    plan.block_sum.work_items = plan.blocks;
+    auto draw = plan_qwen_threads(qwen_sample_lanes, qwen_sample_lanes);
+    if (!draw.ok()) { return R::failure(draw.status); }
+    plan.draw = *draw.value;
+    plan.draw.work_items = 1u;
+    // The filtered stages have FIXED shapes (independent of the vocabulary, the pass
+    // index and the mode), which is what lets one recorded body serve every token.
+    if (!plan.fast_path) {
+        auto hist = plan_qwen_threads(qwen_sample_radix_threads, qwen_sample_radix_lanes);
+        if (!hist.ok()) { return R::failure(hist.status); }
+        plan.radix_hist = *hist.value;
+        plan.radix_hist.work_items = qwen_sample_radix_blocks;
+        auto step = plan_qwen_threads(qwen_sample_radix_lanes, qwen_sample_radix_lanes);
+        if (!step.ok()) { return R::failure(step.status); }
+        plan.radix_step = *step.value;
+        plan.radix_step.work_items = 1u;
+        auto count = plan_qwen_threads(qwen_sample_radix_threads, qwen_sample_radix_lanes);
+        if (!count.ok()) { return R::failure(count.status); }
+        plan.tie_count = *count.value;
+        plan.tie_count.work_items = qwen_sample_radix_blocks;
+        auto locate = plan_qwen_threads(qwen_sample_radix_lanes, qwen_sample_radix_lanes);
+        if (!locate.ok()) { return R::failure(locate.status); }
+        plan.tie_locate = *locate.value;
+        plan.tie_locate.work_items = 1u;
+        auto fin = plan_qwen_threads(1u, 32u);
+        if (!fin.ok()) { return R::failure(fin.status); }
+        plan.finalize = *fin.value;
+        plan.finalize.work_items = 1u;
+    }
+    return R::success(plan);
+}
+
+// ---------------------------------------------------------------------------
 // 7. Full attention
 // ---------------------------------------------------------------------------
 namespace {
@@ -3295,17 +5636,49 @@ void qwen_attn_prepare_body(const BufferFloat &q_proj, const BufferFloat &k_proj
 // ---------------------------------------------------------------------------
 // Model-specialized decode attention prepare (opt_plan/09 N3.2). See dsl_ops.h.
 // ---------------------------------------------------------------------------
+// Store ONE lane-owned channel of a K/V row into the cache (plan.md P2-1).
+// FP32 (legacy / position-major): the value itself at that code index, and the
+// partner thunk is never called (so the FP32 path pays neither the read nor the
+// arithmetic).
+// BF16 word cache: adjacent channels share a 32-bit word and the two codes belong to
+// two DIFFERENT lanes, so a per-code store would be a read-modify-write race. The
+// EVEN lane of each code pair therefore packs both codes and writes the whole word --
+// the very packing qwen_kv_pack_word performs in the standalone append kernel, so the
+// stored words are bit-identical to it.
+// The odd channel's value is RE-COMPUTED by the packing lane from the same inputs
+// with the same expression (`partner_of`), NOT exchanged with a warp shuffle: the
+// two values of a word are the exact same FP32 expressions either way, while the
+// value stays inside one lane. That keeps the kernel free of cross-lane
+// communication, which the Vulkan XIR->SPIR-V path cannot host inside this kernel's
+// nested per-warp control flow (a subgroup shuffle there faults the device), and it
+// costs only the partner channel's own read on the packing lanes.
+[[nodiscard]] inline void qwen_kv_store_lane(const BufferFloat &cache, Var<uint> slot,
+                                             Var<float> v, const auto & /*partner_of*/) noexcept {
+    cache.write(slot, v);
+}
+[[nodiscard]] inline void qwen_kv_store_lane(const BufferUInt &cache, Var<uint> slot,
+                                             Var<float> v, const auto &partner_of) noexcept {
+    const auto lane = warp_lane_id();
+    $if ((lane & 1u) == 0u) {
+        cache.write(slot >> 1u, qwen_kv_pack_word(v, partner_of(), true));
+    };
+}
+
 namespace {
 // Shared body of the model-specialized prepare. `base` is the absolute position of
 // token 0: a host kernel argument in the reference realization,
 // state[qwen_dec_state_position] in the device-state one. Compile-time geometry:
 // head_dim 256, rope_dim 64, 16 q heads, 4 kv heads.
+// The K/V cache argument is a template parameter so the SAME body serves the FP32
+// element view (append outside the kernel) and the BF16 WORD view (inline packed
+// append, plan.md P2-1); qwen_kv_store_lane decides what a store means.
+template <typename CacheBuffer>
 void qwen35_attn_prepare_model_body(
     const BufferFloat &q_proj, const BufferFloat &k_proj, const BufferFloat &v_proj,
     const BufferFloat &q_norm_w, const BufferFloat &k_norm_w,
     const BufferFloat &q_out, const BufferFloat &gate_out,
     const BufferFloat &k_out, const BufferFloat &v_out,
-    const BufferFloat &k_cache, const BufferFloat &v_cache,
+    const CacheBuffer &k_cache, const CacheBuffer &v_cache,
     Var<uint> base, Var<uint> tokens, Var<float> theta, Var<float> eps,
       Var<uint> cache_capacity, bool append_kv, QwenKvStorage kv) noexcept {
     constexpr uint32_t kHD = qwen35_attn_model_head_dim;
@@ -3387,14 +5760,35 @@ void qwen35_attn_prepare_model_body(
               // block (see qwen_kv_code_index).
               const auto slot0 = qwen_kv_code_index(base + t, h, 0u, kKVH, kHD, cache_capacity,
                                                     kv.blocked());
+              // Value of an arbitrary channel of THIS K row, computed with exactly the
+              // expression the lane that owns it uses. Only the packing lane of a
+              // two-code word calls it (for the odd channel of its word), so the packed
+              // word needs no cross-lane exchange.
+              const auto channel_value = [&](Var<uint> ch) {
+                  Var<float> out_v = def(0.0f);
+                  $if (ch < kRope) {
+                      // NeoX rotate-half: channel `ch` is the low half of pair `ch`
+                      // (ch < 32) or the high half of pair `ch - 32`.
+                      const auto p = ch & 31u;
+                      const auto lo = k_proj.read(src + p) * inv * k_norm_w.read(p);
+                      const auto hi = k_proj.read(src + p + 32u) * inv * k_norm_w.read(p + 32u);
+                      const auto pr = qwen_rope_pair(lo, hi, pos, p, kRope, theta);
+                      out_v = ite(ch < 32u, pr.get<0>(), pr.get<1>());
+                  } $else {
+                      out_v = k_proj.read(src + ch) * inv * k_norm_w.read(ch);
+                  };
+                  return out_v;
+              };
               Var<float> v0 = rr.get<0>();
               Var<float> v1 = rr.get<1>();
               k_out.write(dst + lane, v0);
               k_out.write(dst + lane + 32u, v1);
               if (append_kv) {
                   $if (base + t < cache_capacity) {
-                      k_cache.write(slot0 + lane, v0);
-                      k_cache.write(slot0 + lane + 32u, v1);
+                      qwen_kv_store_lane(k_cache, slot0 + lane, v0,
+                                         [&] { return channel_value(lane + 1u); });
+                      qwen_kv_store_lane(k_cache, slot0 + lane + 32u, v1,
+                                         [&] { return channel_value(lane + 33u); });
                   };
               }
               for (uint32_t j = 2u; j < kLanes; j++) {
@@ -3402,7 +5796,8 @@ void qwen35_attn_prepare_model_body(
                   k_out.write(dst + lane + 32u * j, v);
                   if (append_kv) {
                       $if (base + t < cache_capacity) {
-                          k_cache.write(slot0 + lane + 32u * j, v);
+                          qwen_kv_store_lane(k_cache, slot0 + lane + 32u * j, v,
+                                             [&] { return channel_value(lane + 32u * j + 1u); });
                       };
                   }
               }
@@ -3415,7 +5810,10 @@ void qwen35_attn_prepare_model_body(
                   v_out.write(dst + lane + 32u * j, v);
                   if (append_kv) {
                       $if (base + t < cache_capacity) {
-                          v_cache.write(slot0 + lane + 32u * j, v);
+                          // V is a raw copy, so the odd channel of a two-code word is
+                          // simply the next channel of the same source row.
+                          qwen_kv_store_lane(v_cache, slot0 + lane + 32u * j, v,
+                                             [&] { return v_proj.read(src + lane + 32u * j + 1u); });
                       };
                   }
               }
@@ -3462,6 +5860,57 @@ void qwen35_attn_prepare_model_body(
                                        q_out, gate_out, k_out, v_out, k_cache, v_cache,
                                  state.read(qwen_dec_state_position),
                                  tokens, theta, eps, cache_capacity, append_kv, kv);
+    };
+    return kernel;
+}
+
+// ---------------------------------------------------------------------------
+// INLINE PACKED BF16 KV APPEND (plan.md P2-1). Same body as the pair above with
+// the caches bound as WORD views, so the append happens inside the prepare launch
+// and the separate packed-append kernel disappears (one launch per layer per token).
+// ---------------------------------------------------------------------------
+[[nodiscard]] QwenAttnPrepareModelBf16Kernel make_qwen35_attn_prepare_model_bf16_kernel(
+    bool append_kv, QwenKvStorage kv) noexcept {
+    LUISA_ASSERT(!append_kv || kv.dtype == QwenKvDType::bf16,
+                 "the inline packed prepare appends a two-code-per-word BF16 cache only");
+    LUISA_ASSERT(!append_kv || (qwen35_attn_model_head_dim % kv.elements_per_word()) == 0u,
+                 "the inline packed prepare needs head_dim to be a whole number of words");
+    QwenAttnPrepareModelBf16Kernel kernel = [append_kv, kv](
+                                                BufferFloat q_proj, BufferFloat k_proj, BufferFloat v_proj,
+                                                BufferFloat q_norm_w, BufferFloat k_norm_w,
+                                                BufferFloat q_out, BufferFloat gate_out,
+                                                BufferFloat k_out, BufferFloat v_out,
+                                                BufferUInt k_cache, BufferUInt v_cache,
+                                                Var<uint> tokens, Var<float> theta, Var<float> eps,
+                                                Var<uint> pos0, Var<uint> cache_capacity) noexcept {
+        set_name("qwen35_attn_prepare_model_bf16");
+        qwen35_attn_prepare_model_body(q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+                                       q_out, gate_out, k_out, v_out, k_cache, v_cache,
+                                       pos0, tokens, theta, eps, cache_capacity, append_kv, kv);
+    };
+    return kernel;
+}
+
+[[nodiscard]] QwenAttnPrepareModelBf16DevKernel make_qwen35_attn_prepare_model_bf16_dev_kernel(
+    bool append_kv, QwenKvStorage kv) noexcept {
+    LUISA_ASSERT(!append_kv || kv.dtype == QwenKvDType::bf16,
+                 "the inline packed prepare appends a two-code-per-word BF16 cache only");
+    LUISA_ASSERT(!append_kv || (qwen35_attn_model_head_dim % kv.elements_per_word()) == 0u,
+                 "the inline packed prepare needs head_dim to be a whole number of words");
+    QwenAttnPrepareModelBf16DevKernel kernel = [append_kv, kv](
+                                                   BufferFloat q_proj, BufferFloat k_proj, BufferFloat v_proj,
+                                                   BufferFloat q_norm_w, BufferFloat k_norm_w,
+                                                   BufferFloat q_out, BufferFloat gate_out,
+                                                   BufferFloat k_out, BufferFloat v_out,
+                                                   BufferUInt k_cache, BufferUInt v_cache,
+                                                   BufferUInt state,
+                                                   Var<uint> tokens, Var<float> theta, Var<float> eps,
+                                                   Var<uint> cache_capacity) noexcept {
+        set_name("qwen35_attn_prepare_model_bf16_dev");
+        qwen35_attn_prepare_model_body(q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+                                       q_out, gate_out, k_out, v_out, k_cache, v_cache,
+                                       state.read(qwen_dec_state_position),
+                                       tokens, theta, eps, cache_capacity, append_kv, kv);
     };
     return kernel;
 }
@@ -4635,6 +7084,101 @@ namespace {
   // splits by their l <= 0 instead of by their m.
   constexpr float qwen_split_score_floor = -1.0e30f;
 
+  // The tiled, GQA-deduped online-softmax sweep over [key_begin, key_end) of one
+  // (kv_head, q_head) warp. Shared by the split-KV partial kernel (one split range
+  // per block) and the unified kernel's short-context arm (the whole [0, n_keys)
+  // range, one block per kv_head), so both realizations stage and consume the K/V
+  // tiles with the SAME code -- no second copy of the softmax can drift.
+  //  * `acc`   : FP32 output accumulator, dims = head_dim/32 registers per lane;
+  //  * `run_m` : running maximum (init to the finite floor);
+  //  * `run_l` : running softmax denominator.
+  // The staging barriers are reached by the whole block (the caller's guards are
+  // block-uniform), and every warp collective below runs with all 32 lanes active.
+  void qwen_attn_decode_tile_sweep(const BufferFloat &q, const BufferFloat &k_cache,
+                                   const BufferFloat &v_cache, const BufferFloat &k_scale,
+                                   const BufferFloat &v_scale, Var<uint> kv_head, Var<uint> q_head,
+                                   Var<uint> key_begin, Var<uint> key_end, Var<float> attn_scale,
+                                   Var<uint> capacity,
+                                   const QwenAttnDecodeSplitConfig &cfg,
+                                   Shared<float> &k_tiles, Shared<float> &v_tiles,
+                                   Local<float> &acc, Var<float> &run_m, Var<float> &run_l,
+                                   QwenKvStorage kv) noexcept {
+      const uint32_t hd = cfg.head_dim;
+      const uint32_t kvh = cfg.kv_heads;
+      const uint32_t k_tile = cfg.k_tile;
+      const uint32_t dims = hd / 32u;
+      const bool kv_blocked = kv.blocked();
+      const uint32_t load_iters = (k_tile * hd) / 128u;
+      const auto lane = warp_lane_id();
+      Local<float> qreg{dims};
+      Local<float> kreg{dims};
+      Local<float> vreg{dims};
+      $if (key_begin < key_end) {
+          const auto q_base = q_head * hd + lane;
+          for (uint32_t c = 0u; c < dims; c++) { qreg[c] = q.read(q_base + 32u * c); }
+          $for (k0, key_begin, key_end, k_tile) {
+              // Cooperative coalesced staging of one K tile and one V tile.
+              // Keys outside this range are zero-filled so no lane ever consumes
+              // stale shared memory (the mask below drops them).
+              for (uint32_t i = 0u; i < load_iters; i++) {
+                  const auto lin = thread_x() + i * 128u;
+                  const auto key = k0 + lin / hd;
+
+                    const auto src = qwen_kv_code_index(key, kv_head, lin % hd, kvh, hd,
+                                                        capacity, kv_blocked);
+                    $if (key < key_end) {
+                        // Stage the raw CODE: the block scale of a row is applied in the
+                        // consumer loops below, where it is loaded once per key per lane
+                        // instead of once per staged element.
+                        k_tiles.write(lin, qwen_kv_code_value(k_cache, src, kv));
+                        v_tiles.write(lin, qwen_kv_code_value(v_cache, src, kv));
+                    } $else {
+                        k_tiles.write(lin, 0.0f);
+                        v_tiles.write(lin, 0.0f);
+                    };
+              }
+              sync_block();
+              // Per-warp online softmax. Each of the 4 warps of the block reads
+              // the SAME staged K/V tile for a different q head: that is the
+              // 4x GQA dedup (one global fetch per cache row per token).
+              for (uint32_t j = 0u; j < k_tile; j++) {
+                  const auto visible = k0 + j < key_end;
+                  // One uniform scale load per key for the whole channel sweep
+                  // (the compile-time 1 for an unscaled dtype folds away).
+                  const auto kscale_j = qwen_kv_scale_at(k_scale, kv_head, k0 + j, capacity, kv);
+                  for (uint32_t c = 0u; c < dims; c++) {
+                      kreg[c] = k_tiles.read(j * hd + lane + 32u * c) * kscale_j;
+                  }
+                  Var<float> dot = def(0.0f);
+                  for (uint32_t c = 0u; c < dims; c++) {
+                      dot = fma(qreg[c], kreg[c], dot);
+                  }
+                  const auto score = qwen_warp_butterfly_sum(dot) * attn_scale;
+                  const auto new_m = max(run_m, ite(visible, score, qwen_split_score_floor));
+                  const auto corr = qwen_tiled_exp(run_m - new_m);
+                  run_l = run_l * corr;
+                  for (uint32_t c = 0u; c < dims; c++) { acc[c] = acc[c] * corr; }
+                  // A key outside the range contributes exactly zero
+                  // weight (and zero output): a fully masked tile leaves the
+                  // running statistics untouched.
+                  const auto p = ite(visible, qwen_tiled_exp(score - new_m), 0.0f);
+                  run_l = run_l + p;
+                  // One uniform scale load per key for the whole channel sweep
+                  // (the compile-time 1 for an unscaled dtype folds away).
+                  const auto vscale_j = qwen_kv_scale_at(v_scale, kv_head, k0 + j, capacity, kv);
+                  for (uint32_t c = 0u; c < dims; c++) {
+                      vreg[c] = v_tiles.read(j * hd + lane + 32u * c) * vscale_j;
+                  }
+                  for (uint32_t c = 0u; c < dims; c++) {
+                      acc[c] = fma(p, vreg[c], acc[c]);
+                  }
+                  run_m = new_m;
+              }
+              sync_block();
+          };
+      };
+  }
+
   // Shared body of the split-KV decode attention. `kv_len` is a host scalar in
   // the reference realization and state[qwen_dec_state_kv_len] in the
   // device-state one. The shared K/V tiles are declared by the caller (kernel
@@ -4651,10 +7195,7 @@ namespace {
       const uint32_t qh = cfg.q_heads;
       const uint32_t kvh = cfg.kv_heads;
       const uint32_t gqa = qh / kvh;
-      const uint32_t k_tile = cfg.k_tile;
       const uint32_t dims = hd / 32u;
-      const bool kv_blocked = kv.blocked();
-      const uint32_t load_iters = (k_tile * hd) / 128u;
       const uint32_t max_splits = cfg.max_splits;
       const uint32_t split_chunk = cfg.split_chunk;
       const uint32_t threshold = cfg.threshold;
@@ -4683,76 +7224,12 @@ namespace {
           // Every accumulator is a compile-time-sized Local (dims = head_dim/32),
           // so nothing is indexed by a runtime head_dim.
           Local<float> acc{dims};
-          Local<float> qreg{dims};
-          Local<float> kreg{dims};
-          Local<float> vreg{dims};
           for (uint32_t c = 0u; c < dims; c++) { acc[c] = 0.0f; }
           Var<float> run_m = def(qwen_split_score_floor);
           Var<float> run_l = def(0.0f);
-          $if (key_begin < key_end) {
-              const auto q_base = q_head * hd + lane;
-              for (uint32_t c = 0u; c < dims; c++) { qreg[c] = q.read(q_base + 32u * c); }
-              $for (k0, key_begin, key_end, k_tile) {
-                  // Cooperative coalesced staging of one K tile and one V tile.
-                  // Keys outside this split's range are zero-filled so no lane
-                  // ever consumes stale shared memory (the mask below drops them).
-                  for (uint32_t i = 0u; i < load_iters; i++) {
-                      const auto lin = thread_x() + i * 128u;
-                      const auto key = k0 + lin / hd;
-
-                        const auto src = qwen_kv_code_index(key, kv_head, lin % hd, kvh, hd,
-                                                            capacity, kv_blocked);
-                        $if (key < key_end) {
-                            // Stage the raw CODE: the block scale of a row is applied in the
-                            // consumer loops below, where it is loaded once per key per lane
-                            // instead of once per staged element.
-                            k_tiles.write(lin, qwen_kv_code_value(k_cache, src, kv));
-                            v_tiles.write(lin, qwen_kv_code_value(v_cache, src, kv));
-                        } $else {
-                            k_tiles.write(lin, 0.0f);
-                            v_tiles.write(lin, 0.0f);
-                        };
-                  }
-                  sync_block();
-                  // Per-warp online softmax. Each of the 4 warps of the block reads
-                  // the SAME staged K/V tile for a different q head: that is the
-                  // 4x GQA dedup (one global fetch per cache row per token).
-                  for (uint32_t j = 0u; j < k_tile; j++) {
-                      const auto visible = k0 + j < key_end;
-                      // One uniform scale load per key for the whole channel sweep
-                      // (the compile-time 1 for an unscaled dtype folds away).
-                      const auto kscale_j = qwen_kv_scale_at(k_scale, kv_head, k0 + j, capacity, kv);
-                      for (uint32_t c = 0u; c < dims; c++) {
-                          kreg[c] = k_tiles.read(j * hd + lane + 32u * c) * kscale_j;
-                      }
-                      Var<float> dot = def(0.0f);
-                      for (uint32_t c = 0u; c < dims; c++) {
-                          dot = fma(qreg[c], kreg[c], dot);
-                      }
-                      const auto score = qwen_warp_butterfly_sum(dot) * scale;
-                      const auto new_m = max(run_m, ite(visible, score, qwen_split_score_floor));
-                      const auto corr = qwen_tiled_exp(run_m - new_m);
-                      run_l = run_l * corr;
-                      for (uint32_t c = 0u; c < dims; c++) { acc[c] = acc[c] * corr; }
-                      // A key outside the split range contributes exactly zero
-                      // weight (and zero output): a fully masked tile leaves the
-                      // running statistics untouched.
-                      const auto p = ite(visible, qwen_tiled_exp(score - new_m), 0.0f);
-                      run_l = run_l + p;
-                      // One uniform scale load per key for the whole channel sweep
-                      // (the compile-time 1 for an unscaled dtype folds away).
-                      const auto vscale_j = qwen_kv_scale_at(v_scale, kv_head, k0 + j, capacity, kv);
-                      for (uint32_t c = 0u; c < dims; c++) {
-                          vreg[c] = v_tiles.read(j * hd + lane + 32u * c) * vscale_j;
-                      }
-                      for (uint32_t c = 0u; c < dims; c++) {
-                          acc[c] = fma(p, vreg[c], acc[c]);
-                      }
-                      run_m = new_m;
-                  }
-                  sync_block();
-              };
-          };
+          qwen_attn_decode_tile_sweep(q, k_cache, v_cache, k_scale, v_scale, kv_head, q_head,
+                                      key_begin, key_end, scale, capacity, cfg, k_tiles, v_tiles,
+                                      acc, run_m, run_l, kv);
           // Publish this (kv_head, split, q_head) partial. EMPTY splits write
           // (floor, 0, 0), which the combine kernel skips by l <= 0, so a partial
           // of an earlier longer step is never read back.
@@ -4763,6 +7240,85 @@ namespace {
               const auto ml = (split * qh + q_head) * 2u;
               partial_ml.write(ml, run_m);
               partial_ml.write(ml + 1u, run_l);
+          };
+      };
+  }
+
+  // Shared body of the UNIFIED short+long decode attention (plan.md P2-1): the
+  // split-KV partial arm above and the legacy per-q_head arm in ONE static grid.
+  //  * n_keys >= threshold: exactly the split realization (partials + combine).
+  //  * n_keys <  threshold: only the split == 0 blocks of each kv_head run, i.e.
+  //    one block per kv_head whose 4 warps are that kv head's 4 q heads; they sweep
+  //    the whole [0, n_keys) range with the SAME tile loop, normalize by the running
+  //    denominator and apply the sigmoid gate, writing `out` directly. Every other
+  //    block exits, and the combine kernel's own threshold guard makes it a no-op,
+  //    so the partials of an earlier longer step are never read.
+  void qwen_attn_decode_unified_body(const BufferFloat &q, const BufferFloat &k_cache,
+                                     const BufferFloat &v_cache, const BufferFloat &k_scale,
+                                     const BufferFloat &v_scale, const BufferFloat &partial_acc,
+                                     const BufferFloat &partial_ml, const BufferFloat &gate,
+                                     const BufferFloat &out, Var<uint> kv_len, Var<float> scale,
+                                     Var<uint> capacity, const QwenAttnDecodeSplitConfig &cfg,
+                                     Shared<float> &k_tiles, Shared<float> &v_tiles,
+                                     QwenKvStorage kv) noexcept {
+      const uint32_t hd = cfg.head_dim;
+      const uint32_t qh = cfg.q_heads;
+      const uint32_t kvh = cfg.kv_heads;
+      const uint32_t gqa = qh / kvh;
+      const uint32_t dims = hd / 32u;
+      const uint32_t max_splits = cfg.max_splits;
+      const uint32_t split_chunk = cfg.split_chunk;
+      const uint32_t threshold = cfg.threshold;
+      set_block_size(128u, 1u, 1u);
+      set_warp_size(32u);
+      const auto block = qwen_linear_id() / 128u;
+      const auto kv_head = block / max_splits;
+      const auto split = block % max_splits;
+      const auto lane = warp_lane_id();
+      const auto warp = thread_x() / 32u;
+      const auto q_head = kv_head * gqa + warp;
+      const auto n_keys = min(kv_len, capacity);// defensive clamp of the cache bound
+      // Both arms are block-uniform (`n_keys` and `split` are uniforms), so every
+      // staging barrier below is reached by the whole block or by none of it.
+      $if (n_keys >= threshold) {
+          const auto splits = min(max((n_keys + split_chunk - 1u) / split_chunk, 1u), max_splits);
+          const auto per = (n_keys + splits - 1u) / splits;
+          const auto key_begin = split * per;
+          const auto key_end = min(n_keys, key_begin + per);
+          const auto acc_base = (split * qh + q_head) * hd;
+          Local<float> acc{dims};
+          for (uint32_t c = 0u; c < dims; c++) { acc[c] = 0.0f; }
+          Var<float> run_m = def(qwen_split_score_floor);
+          Var<float> run_l = def(0.0f);
+          qwen_attn_decode_tile_sweep(q, k_cache, v_cache, k_scale, v_scale, kv_head, q_head,
+                                      key_begin, key_end, scale, capacity, cfg, k_tiles, v_tiles,
+                                      acc, run_m, run_l, kv);
+          for (uint32_t c = 0u; c < dims; c++) {
+              partial_acc.write(acc_base + lane + 32u * c, acc[c]);
+          }
+          $if (lane == 0u) {
+              const auto ml = (split * qh + q_head) * 2u;
+              partial_ml.write(ml, run_m);
+              partial_ml.write(ml + 1u, run_l);
+          };
+      } $else {
+          // Short context: one block per kv_head covers all of its q heads, so the
+          // K/V cache is read once per token exactly like the split arm above.
+          $if (split == 0u) {
+              Local<float> acc{dims};
+              for (uint32_t c = 0u; c < dims; c++) { acc[c] = 0.0f; }
+              Var<float> run_m = def(qwen_split_score_floor);
+              Var<float> run_l = def(0.0f);
+              qwen_attn_decode_tile_sweep(q, k_cache, v_cache, k_scale, v_scale, kv_head, q_head,
+                                          0u, n_keys, scale, capacity, cfg, k_tiles, v_tiles,
+                                          acc, run_m, run_l, kv);
+              // Same degenerate-case policy as the combine kernel: an all-empty
+              // softmax writes a finite 0 instead of 0/0.
+              const auto inv_l = ite(run_l > 0.0f, 1.0f / run_l, 0.0f);
+              for (uint32_t c = 0u; c < dims; c++) {
+                  const auto d = q_head * hd + lane + 32u * c;
+                  out.write(d, acc[c] * inv_l * qwen_sigmoid(gate.read(d)));
+              }
           };
       };
   }
@@ -4868,6 +7424,50 @@ namespace {
       return kernel;
   }
 
+  // UNIFIED short+long decode attention (plan.md P2-1): same static grid and same
+  // partial workspace as the split kernel, plus the sigmoid gate and the attention
+  // output the short-context arm writes directly.
+  [[nodiscard]] QwenAttnDecodeUnifiedKernel make_qwen_attn_decode_unified_kernel(
+      const QwenAttnDecodeSplitConfig &cfg, QwenKvStorage kv) noexcept {
+      const uint32_t tile_floats = cfg.k_tile * cfg.head_dim;
+      QwenAttnDecodeUnifiedKernel kernel = [cfg, tile_floats, kv](
+                                               BufferFloat q, BufferFloat k_cache, BufferFloat v_cache,
+                                               BufferFloat k_scale, BufferFloat v_scale,
+                                               BufferFloat partial_acc, BufferFloat partial_ml,
+                                               BufferFloat gate, BufferFloat out,
+                                               Var<uint> kv_len, Var<float> scale,
+                                               Var<uint> capacity) noexcept {
+          set_name("qwen_attn_decode_unified");
+          Shared<float> k_tiles{tile_floats};
+          Shared<float> v_tiles{tile_floats};
+          qwen_attn_decode_unified_body(q, k_cache, v_cache, k_scale, v_scale, partial_acc,
+                                        partial_ml, gate, out, kv_len, scale, capacity, cfg,
+                                        k_tiles, v_tiles, kv);
+      };
+      return kernel;
+  }
+
+  [[nodiscard]] QwenAttnDecodeUnifiedDevKernel make_qwen_attn_decode_unified_dev_kernel(
+      const QwenAttnDecodeSplitConfig &cfg, QwenKvStorage kv) noexcept {
+      const uint32_t tile_floats = cfg.k_tile * cfg.head_dim;
+      QwenAttnDecodeUnifiedDevKernel kernel = [cfg, tile_floats, kv](
+                                                  BufferFloat q, BufferFloat k_cache, BufferFloat v_cache,
+                                                  BufferFloat k_scale, BufferFloat v_scale,
+                                                  BufferFloat partial_acc, BufferFloat partial_ml,
+                                                  BufferFloat gate, BufferFloat out,
+                                                  BufferUInt state, Var<float> scale,
+                                                  Var<uint> capacity) noexcept {
+          set_name("qwen_attn_decode_unified_dev");
+          Shared<float> k_tiles{tile_floats};
+          Shared<float> v_tiles{tile_floats};
+          qwen_attn_decode_unified_body(q, k_cache, v_cache, k_scale, v_scale, partial_acc,
+                                        partial_ml, gate, out,
+                                        state.read(qwen_dec_state_kv_len), scale, capacity, cfg,
+                                        k_tiles, v_tiles, kv);
+      };
+      return kernel;
+  }
+
   [[nodiscard]] QwenAttnDecodeCombineKernel make_qwen_attn_decode_combine_kernel(
       const QwenAttnDecodeSplitConfig &cfg) noexcept {
       QwenAttnDecodeCombineKernel kernel = [cfg](BufferFloat partial_acc, BufferFloat partial_ml,
@@ -4921,6 +7521,14 @@ namespace {
       plan.value->work_items = cfg.q_heads;
       plan.value->warp_size = 32u;
       return plan;
+  }
+
+  [[nodiscard]] Result<QwenLaunch1D> plan_qwen_attn_decode_unified_dispatch(
+      const QwenAttnDecodeSplitConfig &cfg) {
+      // Same STATIC grid as the split kernel: the short-context arm keeps only the
+      // split == 0 block of each kv_head and the rest exit immediately, so the
+      // launch geometry (and therefore a captured graph) never depends on kv_len.
+      return plan_qwen_attn_decode_split_dispatch(cfg);
   }
 
   [[nodiscard]] Status validate_qwen_attn_decode_split_inputs(uint64_t kv_len, uint64_t capacity,
@@ -7344,23 +9952,23 @@ struct TestCtx {
       {
           QwenGemmMtConfig cfg{};
           const QwenDslConfig model{};
-          // Model shape: N=9216, K=2560, M=65 -> 2304 column blocks x 5 stripes.
+          // Model shape: N=9216, K=2560, M=65 -> 576 column blocks (16 cols/block) x 5 stripes.
           auto plan = plan_qwen35_gemm_mt_dispatch(65u, 9216u, 2560u, QwenWeightFormat::bf16, 64u, cfg);
           bool ok = plan.ok();
           if (ok) {
               const auto &p = *plan.value;
-              ok = p.mt == 16u && p.columns_per_block == 4u && p.column_blocks == 2304u &&
-                   p.stripes == 5u && p.blocks == 11520u && p.total_x == 2304u * 128u &&
+              ok = p.mt == 16u && p.columns_per_block == 16u && p.column_blocks == 576u &&
+                   p.stripes == 5u && p.blocks == 2880u && p.total_x == 576u * 128u &&
                    p.total_y == 5u;
           }
-          ctx.check(ok, "mt gemm plan: one 128-thread block per (4 columns, mt rows)");
-          // Ragged shapes: M=1 is one stripe, N=32 is 8 column blocks, N=37 is 10.
+          ctx.check(ok, "mt gemm plan: one 128-thread block per (16 columns, mt rows)");
+          // Ragged shapes: M=1 is one stripe, N=32 is 2 column blocks, N=37 is 3.
           auto m1 = plan_qwen35_gemm_mt_dispatch(1u, 32u, 2560u, QwenWeightFormat::bf16, 64u, cfg);
-          ok = m1.ok() && m1.value->stripes == 1u && m1.value->column_blocks == 8u &&
-               m1.value->blocks == 8u;
+          ok = m1.ok() && m1.value->stripes == 1u && m1.value->column_blocks == 2u &&
+               m1.value->blocks == 2u;
           auto m17 = plan_qwen35_gemm_mt_dispatch(17u, 37u, 2560u, QwenWeightFormat::fp8_e4m3, 64u, cfg);
-          ok = ok && m17.ok() && m17.value->stripes == 2u && m17.value->column_blocks == 10u &&
-               m17.value->blocks == 20u;
+          ok = ok && m17.ok() && m17.value->stripes == 2u && m17.value->column_blocks == 3u &&
+               m17.value->blocks == 6u;
           // Empty work yields an empty plan (the executor skips the dispatch).
           auto empty = plan_qwen35_gemm_mt_dispatch(0u, 37u, 2560u, QwenWeightFormat::bf16, 64u, cfg);
           ok = ok && empty.ok() && empty.value->empty();
@@ -7375,10 +9983,11 @@ struct TestCtx {
           ok = ok && plan_qwen35_gemm_mt_dispatch(8u, 32u, 2560u, QwenWeightFormat::fp8_e4m3, 64u, cfg).ok();
           ok = ok && plan_qwen35_gemm_mt_dispatch(8u, 32u, 2560u, QwenWeightFormat::bf16, 64u, cfg).ok();
           ctx.check(ok, "mt gemm plan: packed-word/group contract fails closed");
-          // Portable grid envelope: N wider than 65535 column blocks (i.e.
-          // N > 262140) fails closed instead of launching a rejected grid.
-          ok = plan_qwen35_gemm_mt_dispatch(64u, 262140u, 2560u, QwenWeightFormat::bf16, 64u, cfg).ok();
-          ok = ok && !plan_qwen35_gemm_mt_dispatch(64u, 262144u, 2560u, QwenWeightFormat::bf16, 64u, cfg).ok();
+          // Portable grid envelope: N wider than 65535 column blocks fails closed.
+          QwenGemmMtConfig single_col{};
+          single_col.cols_per_warp = 1u;
+          ok = plan_qwen35_gemm_mt_dispatch(64u, 262140u, 2560u, QwenWeightFormat::bf16, 64u, single_col).ok();
+          ok = ok && !plan_qwen35_gemm_mt_dispatch(64u, 262144u, 2560u, QwenWeightFormat::bf16, 64u, single_col).ok();
           ctx.check(ok, "mt gemm plan: 65535-groups-per-dimension envelope");
           (void)model;
       }
@@ -7469,7 +10078,8 @@ struct TestCtx {
           ok = ok && p1024.chunk == 256u && p1024.chunks == 4u;
           const auto p4096 = qwen_plan_prefill_chunks(4096u, 1024u, 1024u);
           ok = ok && p4096.chunk == 1024u && p4096.chunks == 4u;
-          ctx.check(ok, "adaptive chunk: clamp(next_pow2(S/4),64,max) for S=1..4096");
+          ok = ok && !p1024.prefer_large_chunk && !p4096.prefer_large_chunk;
+          ctx.check(ok, "adaptive chunk (small rule): clamp(next_pow2(S/4),64,max) for S=1..4096");
           // Ragged last chunk: 1000 rows in chunks of 256 -> 4 chunks (last 232).
           const auto ragged = qwen_plan_prefill_chunks(1000u, 1024u, 1024u);
           bool ok2 = ragged.chunk == 256u && ragged.chunks == 4u &&
@@ -7490,6 +10100,40 @@ struct TestCtx {
           const auto zero_rows = qwen_plan_prefill_chunks(0u, 1024u, 1024u);
           ok2 = ok2 && zero_rows.chunk >= 1u && zero_rows.chunks == 0u;
           ctx.check(ok2, "adaptive chunk: ragged splits, max clamp, backend cap");
+
+          // --- the TENSOR-CORE rule (plan P0-3, prefer_large_chunk).
+          // P = 128/512/1024 are ONE chunk of exactly the prompt length; P = 4096
+          // splits into four 1024-row chunks (the ceiling is never exceeded); the
+          // configured max and the backend limit still bound it, and a zero-row
+          // prompt keeps the 1-row floor with zero chunks.
+          const auto l128 = qwen_plan_prefill_chunks(128u, 1024u, 1024u, true);
+          const auto l512 = qwen_plan_prefill_chunks(512u, 1024u, 1024u, true);
+          const auto l1024 = qwen_plan_prefill_chunks(1024u, 1024u, 1024u, true);
+          const auto l4096 = qwen_plan_prefill_chunks(4096u, 1024u, 1024u, true);
+          bool ok3 = l128.chunk == 128u && l128.chunks == 1u &&
+                     l512.chunk == 512u && l512.chunks == 1u &&
+                     l1024.chunk == 1024u && l1024.chunks == 1u &&
+                     l4096.chunk == 1024u && l4096.chunks == 4u &&
+                     l1024.prefer_large_chunk && l4096.chunk == l4096.max_chunk;
+          // The configured max still wins, and so does the per-backend cap.
+          const auto l_max256 = qwen_plan_prefill_chunks(1024u, 256u, 1024u, true);
+          ok3 = ok3 && l_max256.chunk == 256u && l_max256.chunks == 4u;
+          const auto l_capped = qwen_plan_prefill_chunks(4096u, 1024u, 512u, true);
+          ok3 = ok3 && l_capped.chunk == 512u && l_capped.chunks == 8u &&
+                 l_capped.limited_by_backend;
+          const auto l_tiny = qwen_plan_prefill_chunks(1024u, 1024u, 1u, true);
+          ok3 = ok3 && l_tiny.chunk == 1u && l_tiny.chunks == 1024u;
+          // The two rules only differ once the prompt is longer than the old
+          // next_pow2(rows/4) split; a 1-token and a 64-token prompt agree.
+          const auto l1 = qwen_plan_prefill_chunks(1u, 1024u, 1024u, true);
+          const auto l64 = qwen_plan_prefill_chunks(64u, 1024u, 1024u, true);
+          ok3 = ok3 && l1.chunk == 1u && l1.chunks == 1u && l64.chunk == 64u && l64.chunks == 1u;
+          const auto l_zero = qwen_plan_prefill_chunks(0u, 1024u, 1024u, true);
+          ok3 = ok3 && l_zero.chunk == 1u && l_zero.chunks == 0u;
+          // ragged tail of the large rule: 1000 rows -> ONE chunk (1000 <= 1024).
+          const auto l_ragged = qwen_plan_prefill_chunks(1000u, 1024u, 1024u, true);
+          ok3 = ok3 && l_ragged.chunk == 1000u && l_ragged.chunks == 1u;
+          ctx.check(ok3, "adaptive chunk (tensor-core rule): one chunk up to the ceiling");
       }
 
       if (ctx.failures != 0u) {
