@@ -255,6 +255,39 @@ foreach (_gallery_qwen_test IN ITEMS
             LABELS "unit;unit_qwen")
 endforeach ()
 
+# M0 training core: host-only tests, isolated behind the training build option.
+if (GALLERY_ENABLE_QWEN_TRAIN)
+    set(_gallery_qwen_train_defines "")
+    if (GALLERY_ENABLE_QWEN_TRAIN_PROFILE)
+        list(APPEND _gallery_qwen_train_defines QWEN_TRAIN_ENABLE_PROFILE=1)
+    endif ()
+    foreach (_gallery_qwen_train_test IN ITEMS
+            test_qwen_train_config
+            test_qwen_train_dataset
+            test_qwen_train_scheduler
+            test_qwen_train_registry
+            test_qwen_train_ref_bwd)
+        gallery_test(${_gallery_qwen_train_test}
+                SOURCES "unit/qwen/${_gallery_qwen_train_test}.cpp"
+                DEPS lc-example-qwen-train lc-example-qwen
+                INCLUDES "$SRC/qwen" "$SRC/ocr" "$LC/src/ext/yyjson/src"
+                DEFINES ${_gallery_qwen_train_defines}
+                CXX_STANDARD cxx23
+                LABELS "unit;unit_qwen_train")
+    endforeach ()
+    foreach (_gallery_qwen_train_device_test IN ITEMS
+    test_qwen_train_ops
+    test_qwen_train_blocks
+    test_qwen_train_e2e)
+        gallery_test(${_gallery_qwen_train_device_test} NO_CTEST
+            SOURCES "integration/qwen/${_gallery_qwen_train_device_test}.cpp"
+            DEPS lc-example-qwen-train lc-example-qwen
+            INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+            DEFINES ${_gallery_qwen_train_defines}
+            CXX_STANDARD cxx23)
+    endforeach ()
+endif ()
+
 # Qwen device regression tests (tests/integration/qwen): synthetic data only
 # (no checkpoint), explicit backend argument. The sparse allocator is verified
 # on cuda/dx/vk. Built always; CTest
@@ -322,3 +355,11 @@ gallery_test(benchmark_qwen_decode NO_CTEST
         SOURCES "benchmark/benchmark_qwen_decode.cpp"
         DEPS lc-example-qwen
         INCLUDES "$SRC/qwen" "$SRC/ocr")
+
+if (GALLERY_ENABLE_QWEN_TRAIN)
+    gallery_test(benchmark_qwen_train NO_CTEST
+            SOURCES "benchmark/benchmark_qwen_train.cpp"
+            DEPS lc-example-qwen-train lc-example-qwen
+            INCLUDES "$SRC/qwen" "$SRC/ocr"
+            CXX_STANDARD cxx23)
+endif ()

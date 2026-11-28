@@ -251,6 +251,39 @@ for _, name in ipairs(qwen_host_tests) do
     })
 end
 
+-- M0 training core: host-only tests, isolated behind the training build option.
+if has_config("gallery_enable_qwen_train") then
+    local qwen_train_host_tests = {
+        "test_qwen_train_config",
+        "test_qwen_train_dataset",
+        "test_qwen_train_scheduler",
+        "test_qwen_train_registry",
+        "test_qwen_train_ref_bwd",
+    }
+    local defines = {}
+    if has_config("gallery_enable_qwen_train_profile") then
+        table.insert(defines, "QWEN_TRAIN_ENABLE_PROFILE=1")
+    end
+    for _, name in ipairs(qwen_train_host_tests) do
+        gallery_test(name, {
+            sources = {"unit/qwen/" .. name .. ".cpp"},
+            deps = {"lc-example-qwen-train", "lc-example-qwen"},
+            includes = {"$SRC/qwen", "$SRC/ocr", "$LC/src/ext/yyjson/src"},
+            defines = defines,
+            cxx_standard = "cxx23",
+        })
+    end
+    for _, name in ipairs({"test_qwen_train_ops", "test_qwen_train_blocks", "test_qwen_train_e2e"}) do
+        gallery_test(name, {
+            sources = {"integration/qwen/" .. name .. ".cpp"},
+            deps = {"lc-example-qwen-train", "lc-example-qwen"},
+            includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+            defines = defines,
+            cxx_standard = "cxx23",
+        })
+    end
+end
+
 -- Qwen device regression tests: synthetic data only (no weights), explicit
 -- backend argv[1]. Sparse allocator verified on cuda/dx/vk; DSL on cuda, Tile on dx.
 --   xmake run test_qwen_ops_dsl cuda
@@ -321,3 +354,12 @@ gallery_test("benchmark_qwen_decode", {
     deps = {"lc-example-qwen"},
     includes = {"$SRC/qwen", "$SRC/ocr"},
 })
+
+if has_config("gallery_enable_qwen_train") then
+    gallery_test("benchmark_qwen_train", {
+        sources = {"benchmark/benchmark_qwen_train.cpp"},
+        deps = {"lc-example-qwen-train", "lc-example-qwen"},
+        includes = {"$SRC/qwen", "$SRC/ocr"},
+        cxx_standard = "cxx23",
+    })
+end

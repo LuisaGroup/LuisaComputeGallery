@@ -33,6 +33,8 @@ set(_GALLERY_CONDITION_cuda_ext_lcub "LUISA_COMPUTE_ENABLE_CUDA_EXT_LCUB")
 set(_GALLERY_CONDITION_dx_cuda_interop "LUISA_COMPUTE_ENABLE_DX_CUDA_INTEROP")
 set(_GALLERY_CONDITION_vk_cuda_interop "LUISA_COMPUTE_ENABLE_VK_CUDA_INTEROP")
 set(_GALLERY_CONDITION_yyjson_xrepo "LUISA_COMPUTE_USE_SYSTEM_YYJSON")
+set(_GALLERY_CONDITION_qwen_train "GALLERY_ENABLE_QWEN_TRAIN")
+set(_GALLERY_CONDITION_qwen_train_profile "GALLERY_ENABLE_QWEN_TRAIN_PROFILE")
 set(_GALLERY_CONDITION_qt "GALLERY_ENABLE_QT_INTEROP")
 set(_GALLERY_CONDITION_wx "GALLERY_ENABLE_WX_INTEROP")
 
@@ -69,6 +71,7 @@ endfunction()
 # gallery_target(<name> [options])
 #
 #   KIND <binary|static|shared>       (default binary)
+#   CXX_STANDARD <cxxNN>              optional per-target C++ standard
 #   SOURCES <files...>                (globs allowed, resolved with CONFIGURE_DEPENDS)
 #   HEADERS <files...>
 #   DEPS <xmake-target-names...>      mapped to CMake targets
@@ -93,7 +96,7 @@ endfunction()
 function(gallery_target name)
     cmake_parse_arguments(GT
             "GUI_DEP;MIRROR_AS_TEST;NO_HEADLESS_TEST;HEADLESS"
-            "KIND"
+            "KIND;CXX_STANDARD"
             "SOURCES;HEADERS;DEPS;INCLUDES;DEFINES;COND_DEFINES;LIBS;REQUIRES;REQUIRES_ANY;REQUIRES_TARGET;EMBED_DAT;EMBED_DAT_BASE;HEADLESS_ARGS;SKIP_BACKENDS"
             ${ARGN})
 
@@ -197,6 +200,10 @@ function(gallery_target name)
             add_library(${_variant} ${_kind} ${_sources})
         endif ()
         target_link_libraries(${_variant} PRIVATE luisa::compute)
+        if (GT_CXX_STANDARD)
+            string(REGEX REPLACE "^cxx" "" _cxx_standard "${GT_CXX_STANDARD}")
+            set_target_properties(${_variant} PROPERTIES CXX_STANDARD "${_cxx_standard}" CXX_STANDARD_REQUIRED ON)
+        endif ()
         target_include_directories(${_variant} PRIVATE
                 "${GALLERY_SOURCE_DIR}/src"
                 "${CMAKE_CURRENT_SOURCE_DIR}"

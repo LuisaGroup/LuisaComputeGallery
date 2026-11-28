@@ -17,3 +17,23 @@ gallery_target(example_qwen
     HEADLESS
     HEADLESS_ARGS --list-versions
 )
+gallery_target(lc-example-qwen-train
+    KIND static
+    CXX_STANDARD cxx23
+    SOURCES "train/*.cpp" "train/kernels/*.cpp" "train/reference/*.cpp"
+    DEPS lc-example-qwen lc-yyjson
+    INCLUDES "$GROUP" "$SRC" "$SRC/ocr" "$LC/src/ext/yyjson/src"
+    COND_DEFINES "qwen_train_profile:QWEN_TRAIN_ENABLE_PROFILE=1"
+    REQUIRES qwen_train
+    NO_HEADLESS_TEST
+)
+gallery_target(example_qwen_train
+    CXX_STANDARD cxx23
+    SOURCES "example_qwen_train.cpp"
+    DEPS lc-example-qwen-train lc-example-qwen lc-yyjson
+    INCLUDES "$GROUP" "$SRC" "$SRC/ocr" "$LC/src/ext/yyjson/src"
+    COND_DEFINES "qwen_train_profile:QWEN_TRAIN_ENABLE_PROFILE=1"
+    REQUIRES qwen_train
+    HEADLESS
+    HEADLESS_ARGS --help
+)

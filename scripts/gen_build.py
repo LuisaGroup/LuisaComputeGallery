@@ -125,6 +125,8 @@ def emit_cmake_target(target: dict) -> str:
     lines.append(f'gallery_target({target["name"]}')
     if target.get("kind", "binary") != "binary":
         lines.append(f"    KIND {target['kind']}")
+    if target.get("cxx_standard"):
+        lines.append(f"    CXX_STANDARD {target['cxx_standard']}")
     lines.append("    SOURCES " + " ".join(f'"{s}"' for s in sources))
     if headers:
         lines.append("    HEADERS " + " ".join(f'"{h}"' for h in headers))

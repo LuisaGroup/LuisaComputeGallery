@@ -43,6 +43,8 @@ local gallery_condition_config = {
     dx_cuda_interop = "lc_dx_cuda_interop",
     vk_cuda_interop = "lc_vk_cuda_interop",
     yyjson_xrepo = "lc_yyjson_use_xrepo",
+    qwen_train = "gallery_enable_qwen_train",
+    qwen_train_profile = "gallery_enable_qwen_train_profile",
 }
 
 function gallery_condition_holds(key)
@@ -203,6 +205,17 @@ function gallery_target(name, options)
         add_rules("utils.bin2obj", {extensions = {obj.ext or ".dat"}})
         add_files(gallery_path(obj.file, group_dir))
         if obj.define then add_defines(obj.define) end
+    end
+
+    -- Dependency targets publish LuisaCompute's default C++20 language flag.
+    -- Re-append an explicitly requested newer standard after those dependencies
+    -- so MSVC does not silently compile a cxx23 gallery target as C++20.
+    if options.cxx_standard == "cxx23" then
+        if is_plat("windows") then
+            add_cxflags("-std:c++23preview", {tools = {"cl", "clang_cl"}})
+        else
+            add_cxflags("-std=c++23", {tools = {"clang", "gcc"}})
+        end
     end
 
     target_end()

@@ -46,6 +46,8 @@ endif ()
 option(GALLERY_BUILD_EXAMPLES "Build the gallery examples (src/)" ON)
 option(GALLERY_BUILD_TESTS "Build the gallery tests (tests/)" ON)
 option(GALLERY_BUILD_APP "Build the gallery viewer application (app/)" ON)
+option(GALLERY_ENABLE_QWEN_TRAIN "Build Qwen3.5 training library, CLI, tests, and benchmarks" OFF)
+option(GALLERY_ENABLE_QWEN_TRAIN_PROFILE "Enable compile-time static-macro profiler in Qwen3.5 training" OFF)
 
 # ---------------------------------------------------------------------------
 # LuisaCompute

@@ -1808,6 +1808,72 @@
             "--list-versions"
           ],
           "backend_style": "flag"
+        },
+        {
+          "name": "lc-example-qwen-train",
+          "kind": "static",
+          "cxx_standard": "cxx23",
+      "sources": [
+        "train/*.cpp",
+        "train/kernels/*.cpp",
+        "train/reference/*.cpp"
+      ],
+          "deps": [
+            "lc-example-qwen",
+            "lc-yyjson"
+          ],
+          "includes": [
+            "$GROUP",
+            "$SRC",
+            "$SRC/ocr",
+            "$LC/src/ext/yyjson/src"
+          ],
+          "defines": [
+            {
+              "value": "QWEN_TRAIN_ENABLE_PROFILE=1",
+              "when": "qwen_train_profile"
+            }
+          ],
+          "requires": [
+            "qwen_train"
+          ],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (M0 host tests live in tests/unit/qwen)"
+        },
+        {
+          "name": "example_qwen_train",
+          "kind": "binary",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "example_qwen_train.cpp"
+          ],
+          "deps": [
+            "lc-example-qwen-train",
+            "lc-example-qwen",
+            "lc-yyjson"
+          ],
+          "includes": [
+            "$GROUP",
+            "$SRC",
+            "$SRC/ocr",
+            "$LC/src/ext/yyjson/src"
+          ],
+          "requires": [
+            "qwen_train"
+          ],
+          "defines": [
+            {
+              "value": "QWEN_TRAIN_ENABLE_PROFILE=1",
+              "when": "qwen_train_profile"
+            }
+          ],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless": [
+            "--help"
+          ],
+          "backend_style": "flag"
         }
       ]
     },
