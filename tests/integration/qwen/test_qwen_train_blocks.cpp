@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <type_traits>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -119,7 +121,8 @@ bool dense_f32_role(QwenTensorRole role) {
 }
 
 bool make_fixture(Device &device, Stream &stream, const Qwen35Geometry &geometry,
-                  const TrainingConfig &cfg, Rng &rng, Fixture &fixture) {
+                  const TrainingConfig &cfg, Rng &rng, Fixture &fixture,
+                  bool q8_0 = false, bool fp8 = false) {
     auto inventory = build_parameter_inventory(geometry);
     if (!status_check(inventory.status, "build mini-Qwen inventory") || !inventory.ok()) {
         return false;
@@ -148,8 +151,42 @@ bool make_fixture(Device &device, Stream &stream, const Qwen35Geometry &geometry
         tensor.name = entry.name;
         tensor.dims = entry.dims;
         tensor.element_count = entry.element_count;
-        const bool bf16 = cfg.precision.compute == ComputePrecision::bf16 && !dense_f32_role(entry.role);
-        if (bf16) {
+        const bool matrix = entry.apply_weight_decay;
+        const bool bf16 = !q8_0 && !fp8 && cfg.precision.compute == ComputePrecision::bf16 && !dense_f32_role(entry.role);
+        if (q8_0 && matrix) {
+            tensor.storage = WeightStorage::q8_0_packed;
+            tensor.group = 32u;
+            tensor.groups_per_row = entry.dims[0] / 32u;
+            luisa::vector<uint8_t> codes(static_cast<size_t>(entry.element_count));
+            luisa::vector<uint16_t> scale_bits(static_cast<size_t>(entry.element_count / 32u));
+            for (auto &code : codes) { code = static_cast<uint8_t>(rng.next() & 0xffu); }
+            for (auto &bits : scale_bits) {
+                bits = luisa::qwen::f32_to_fp16(static_cast<float>(1u + (rng.next() & 0xffu)) / 4096.0f);
+            }
+            luisa::vector<uint32_t> words;
+            luisa::vector<float> scales;
+            if (!status_check(luisa::qwen::dsl::host_pack_q8_0_codes(
+                                  codes, scale_bits, entry.dims[0], entry.dims[1], words, scales),
+                              "pack mini-Qwen Q8_0 tensor")) {
+                return false;
+            }
+            tensor.packed = upload(device, stream, words);
+            tensor.scales = upload(device, stream, scales);
+        } else if (fp8 && matrix) {
+            tensor.storage = WeightStorage::fp8_packed;
+            tensor.group = 64u;
+            tensor.groups_per_row = (entry.dims[0] + 63u) / 64u;
+            luisa::vector<uint32_t> words;
+            luisa::vector<float> scales;
+            if (!status_check(luisa::qwen::dsl::host_pack_matrix(
+                                  luisa::qwen::dsl::QwenWeightFormat::fp8_e4m3, values,
+                                  entry.dims[0], entry.dims[1], 64u, words, scales),
+                              "pack mini-Qwen FP8 tensor")) {
+                return false;
+            }
+            tensor.packed = upload(device, stream, words);
+            tensor.scales = upload(device, stream, scales);
+        } else if (bf16) {
             tensor.storage = WeightStorage::bf16_packed;
             luisa::vector<uint32_t> words;
             luisa::vector<float> scales;
@@ -650,6 +687,306 @@ bool test_bf16(Device &device, Stream &stream, Rng &rng) {
     return true;
 }
 
+using BitSnapshot = luisa::vector<uint32_t>;
+
+template<typename T>
+void append_bits(Stream &stream, BufferView<T> view, BitSnapshot &out) {
+    if (!view || view.size() == 0u) { return; }
+    auto host = download_view(stream, view);
+    if constexpr (std::is_same_v<T, uint32_t>) {
+        out.insert(out.end(), host.begin(), host.end());
+    } else {
+        static_assert(std::is_same_v<T, float>);
+        for (float value : host) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &value, sizeof(bits));
+            out.push_back(bits);
+        }
+    }
+}
+
+void initialize_adapters(Stream &stream, ParameterRegistry &registry, Rng &rng) {
+    for (auto &entry : registry.entries()) {
+        if (!entry.is_lora_param) { continue; }
+        luisa::vector<float> values(static_cast<size_t>(entry.element_count));
+        rng.fill(values, -0.08f, 0.08f);
+        stream << entry.master_f32.copy_from(luisa::span<const float>{values});
+    }
+    stream << synchronize();
+}
+
+BitSnapshot frozen_base_bits(Stream &stream, ParameterRegistry &registry) {
+    BitSnapshot out;
+    for (auto &entry : registry.entries()) {
+        if (entry.is_lora_param) { continue; }
+        append_bits(stream, entry.master_f32, out);
+        if (entry.role == QwenTensorRole::token_embd) {
+            for (auto &shard : entry.shards) { append_bits(stream, shard.master_f32, out); }
+        }
+        if (entry.compute_w.storage == WeightStorage::f32_dense) {
+            append_bits(stream, entry.compute_w.f32, out);
+        } else {
+            append_bits(stream, entry.compute_w.packed, out);
+            append_bits(stream, entry.compute_w.scales, out);
+        }
+    }
+    return out;
+}
+
+bool test_lora_finite_difference(Device &device, Stream &stream, Rng &rng) {
+    const auto geometry = hybrid_geometry();
+    auto cfg = test_config(16u);
+    cfg.lora.enabled = true;
+    cfg.lora.rank = 4u;
+    cfg.lora.alpha = 8.0f;
+    Fixture fixture;
+    if (!make_fixture(device, stream, geometry, cfg, rng, fixture)) { return false; }
+    auto created = Trainer::create(device, stream, geometry, fixture.weights, cfg);
+    if (!status_check(created.status, "LoRA finite-difference create") || !created.ok()) { return false; }
+    auto &trainer = **created.value;
+    initialize_adapters(stream, trainer.parameters(), rng);
+    auto batch = make_batch(1u, 16u, static_cast<uint32_t>(geometry.vocab), rng);
+    float loss = 0.0f;
+    if (!status_check(trainer.zero_grad(), "LoRA finite-difference zero_grad") ||
+        !status_check(trainer.forward_backward(batch, 1.0f, true, &loss),
+                      "LoRA finite-difference forward_backward")) {
+        return false;
+    }
+    bool all_ok = std::isfinite(loss);
+    size_t checked_entries = 0u;
+    constexpr float h = 6e-3f;
+    for (auto &entry : trainer.parameters().entries()) {
+        if (!entry.is_lora_param) { continue; }
+        ++checked_entries;
+        const auto analytical = download_view(stream, entry.grad);
+        const auto master = download_view(stream, entry.master_f32);
+        double dot = 0.0, asq = 0.0, fsq = 0.0, worst = 0.0;
+        bool tensor_ok = analytical.size() == master.size() && !analytical.empty();
+        const size_t probes[] = {0u, master.size() / 2u, master.size() - 1u};
+        for (const auto index : probes) {
+            const float original = master[index];
+            auto perturb = [&](float value) {
+                stream << entry.master_f32.subview(index, 1u).copy_from(luisa::span<const float>{&value, 1u})
+                       << synchronize();
+            };
+            perturb(original + h);
+            float plus = 0.0f;
+            const auto plus_status = trainer.forward_only(batch, &plus);
+            perturb(original - h);
+            float minus = 0.0f;
+            const auto minus_status = trainer.forward_only(batch, &minus);
+            perturb(original);
+            if (!status_check(plus_status, "LoRA finite-difference L(A+h)") ||
+                !status_check(minus_status, "LoRA finite-difference L(A-h)")) {
+                return false;
+            }
+            const double a = analytical[index];
+            const double f = (static_cast<double>(plus) - minus) / (2.0 * h);
+            const double error = std::abs(a - f);
+            const double tolerance = std::max(2e-3, 6e-2 * std::max(std::abs(a), std::abs(f)));
+            tensor_ok &= std::isfinite(f) && error <= tolerance;
+            worst = std::max(worst, error);
+            dot += a * f;
+            asq += a * a;
+            fsq += f * f;
+        }
+        const double cosine = asq > 0.0 && fsq > 0.0 ? dot / std::sqrt(asq * fsq) : 1.0;
+        tensor_ok &= cosine >= 0.995;
+        check(tensor_ok, entry.name.c_str(),
+              luisa::format("LoRA finite-difference dA/dB cos={} worst_abs={}", cosine, worst));
+        all_ok &= tensor_ok;
+    }
+    check(checked_entries == 30u, "LoRA finite-difference covers every hybrid projection A/B",
+          luisa::format("entries={}", checked_entries));
+    created.value->reset();
+    return all_ok && checked_entries == 30u;
+}
+
+bool test_selective_checkpoint_parity(Device &device, Stream &stream, Rng &rng) {
+    const auto geometry = hybrid_geometry();
+    auto cfg = test_config(16u);
+    Fixture fixture;
+    if (!make_fixture(device, stream, geometry, cfg, rng, fixture)) { return false; }
+    auto batch = make_batch(1u, 16u, static_cast<uint32_t>(geometry.vocab), rng);
+    Snapshot reference_grads;
+    float reference_loss = 0.0f;
+    for (uint32_t mode = 0u; mode < 3u; ++mode) {
+        cfg.grad_checkpointing = mode != 0u;
+        cfg.selective_checkpointing = mode == 2u;
+        auto created = Trainer::create(device, stream, geometry, fixture.weights, cfg);
+        if (!status_check(created.status, "selective checkpoint parity create") || !created.ok()) { return false; }
+        auto &trainer = **created.value;
+        float loss = 0.0f;
+        if (!status_check(trainer.zero_grad(), "selective checkpoint parity zero_grad") ||
+            !status_check(trainer.forward_backward(batch, 1.0f, true, &loss),
+                          "selective checkpoint parity forward_backward")) {
+            return false;
+        }
+        auto grads = snapshot_grads(stream, trainer.parameters());
+        if (mode == 0u) {
+            reference_loss = loss;
+            reference_grads = std::move(grads);
+        } else {
+            check(std::abs(loss - reference_loss) <= 1e-6f,
+                  mode == 1u ? "full checkpoint loss parity" : "selective checkpoint loss parity");
+            compare_snapshots(reference_grads, grads, 1e-6f,
+                              mode == 1u ? "full checkpoint gradients" : "selective checkpoint gradients");
+        }
+        created.value->reset();
+    }
+    return true;
+}
+
+bool test_qlora_step_and_checkpoint(Device &device, Stream &stream, Rng &rng) {
+    const auto geometry = hybrid_geometry();
+    auto cfg = test_config(16u, ComputePrecision::bf16);
+    cfg.lora.enabled = true;
+    cfg.lora.rank = 4u;
+    cfg.lora.alpha = 8.0f;
+    Fixture fixture;
+    if (!make_fixture(device, stream, geometry, cfg, rng, fixture, true)) { return false; }
+    auto created = Trainer::create(device, stream, geometry, fixture.weights, cfg);
+    if (!status_check(created.status, "QLoRA create") || !created.ok()) { return false; }
+    auto &trainer = **created.value;
+    initialize_adapters(stream, trainer.parameters(), rng);
+    const auto base_before = frozen_base_bits(stream, trainer.parameters());
+    auto batch = make_batch(1u, 16u, static_cast<uint32_t>(geometry.vocab), rng);
+    bool finite = true;
+    for (uint32_t step = 0u; step < 2u; ++step) {
+        TrainProgress progress;
+        if (!status_check(trainer.train_step(batch, &progress), "QLoRA train_step")) { return false; }
+        finite &= std::isfinite(progress.loss) && std::isfinite(progress.grad_norm);
+    }
+    check(finite, "QLoRA Q8_0 two-step finite loss/grad_norm");
+    const auto base_after = frozen_base_bits(stream, trainer.parameters());
+    check(base_before == base_after, "QLoRA frozen base remains 0-ULP unchanged");
+    auto saved_adapters = snapshot_master(stream, trainer.parameters());
+    bool adapter_changed = false;
+    for (const auto &entry : trainer.parameters().entries()) {
+        if (!entry.is_lora_param) { continue; }
+        const auto values = download_view(stream, entry.master_f32);
+        for (const auto value : values) { adapter_changed |= value != 0.0f; }
+    }
+    check(adapter_changed, "QLoRA adapter masters are populated and trainable");
+
+    const auto directory = luisa::filesystem::temp_directory_path() / "qwen_train_p6_qlora_checkpoint";
+    std::error_code ec;
+    luisa::filesystem::remove_all(directory, ec);
+    if (!status_check(trainer.save_checkpoint(directory), "QLoRA adapter checkpoint save")) { return false; }
+    TrainProgress extra;
+    if (!status_check(trainer.train_step(batch, &extra), "QLoRA post-checkpoint train_step") ||
+        !status_check(trainer.load_checkpoint(directory), "QLoRA adapter checkpoint load")) {
+        return false;
+    }
+    auto restored_adapters = snapshot_master(stream, trainer.parameters());
+    compare_snapshots(saved_adapters, restored_adapters, 0.0f,
+                      "QLoRA checkpoint adapter round-trip", true);
+    check(trainer.global_step() == 2u, "QLoRA checkpoint restores global step");
+    check(frozen_base_bits(stream, trainer.parameters()) == base_after,
+          "QLoRA checkpoint leaves borrowed frozen base untouched");
+    luisa::filesystem::remove_all(directory, ec);
+    created.value->reset();
+    return true;
+}
+
+bool test_fp8_qlora_step(Device &device, Stream &stream, Rng &rng) {
+    const auto geometry = hybrid_geometry();
+    auto cfg = test_config(16u, ComputePrecision::bf16);
+    cfg.lora.enabled = true;
+    cfg.lora.rank = 4u;
+    cfg.lora.alpha = 8.0f;
+    Fixture fixture;
+    if (!make_fixture(device, stream, geometry, cfg, rng, fixture, false, true)) { return false; }
+    auto created = Trainer::create(device, stream, geometry, fixture.weights, cfg);
+    if (!status_check(created.status, "FP8 QLoRA create") || !created.ok()) { return false; }
+    auto &trainer = **created.value;
+    initialize_adapters(stream, trainer.parameters(), rng);
+    const auto base_before = frozen_base_bits(stream, trainer.parameters());
+    auto batch = make_batch(1u, 16u, static_cast<uint32_t>(geometry.vocab), rng);
+    TrainProgress progress;
+    if (!status_check(trainer.train_step(batch, &progress), "FP8 QLoRA train_step")) { return false; }
+    check(std::isfinite(progress.loss) && std::isfinite(progress.grad_norm),
+          "FP8 QLoRA finite loss/grad_norm");
+    check(frozen_base_bits(stream, trainer.parameters()) == base_before,
+          "FP8 QLoRA frozen base remains 0-ULP unchanged");
+    created.value->reset();
+    return true;
+}
+
+BitSnapshot run_three_step_snapshot(Device &device, Stream &stream, Rng seed,
+                                    ComputePrecision precision, bool graph) {
+    _putenv_s("QWEN_TRAIN_GRAPH", graph ? "1" : "0");
+    const auto geometry = hybrid_geometry();
+    auto cfg = test_config(16u, precision);
+    cfg.grad_clip = 1.0f;
+    Fixture fixture;
+    if (!make_fixture(device, stream, geometry, cfg, seed, fixture)) { return {}; }
+    auto created = Trainer::create(device, stream, geometry, fixture.weights, cfg);
+    status_check(created.status, graph ? "graph parity create graph" : "graph parity create reference");
+    if (!created.ok()) { return {}; }
+    Rng batch_rng = seed;
+    auto batch = make_batch(1u, 16u, static_cast<uint32_t>(geometry.vocab), batch_rng);
+    BitSnapshot out;
+    for (uint32_t step = 0u; step < 3u; ++step) {
+        TrainProgress progress;
+        if (!status_check((**created.value).train_step(batch, &progress),
+                          graph ? "graph parity graph train_step" : "graph parity reference train_step")) { return {}; }
+        for (float value : {progress.loss, progress.lr, progress.grad_norm}) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &value, sizeof(bits));
+            out.push_back(bits);
+        }
+    }
+    auto &registry = (**created.value).parameters();
+    for (auto &entry : registry.entries()) {
+        if (entry.role == QwenTensorRole::token_embd) {
+            for (auto &shard : entry.shards) {
+                append_bits(stream, shard.master_f32, out);
+                append_bits(stream, shard.grad, out);
+                append_bits(stream, shard.opt_m1, out);
+                append_bits(stream, shard.opt_m2, out);
+                append_bits(stream, shard.opt_m1_u8, out);
+                append_bits(stream, shard.opt_m2_u8, out);
+                append_bits(stream, shard.opt_m1_scales, out);
+                append_bits(stream, shard.opt_m2_scales, out);
+            }
+        } else {
+            append_bits(stream, entry.master_f32, out);
+            append_bits(stream, entry.grad, out);
+            append_bits(stream, entry.opt_m1, out);
+            append_bits(stream, entry.opt_m2, out);
+            append_bits(stream, entry.opt_m1_u8, out);
+            append_bits(stream, entry.opt_m2_u8, out);
+            append_bits(stream, entry.opt_m1_scales, out);
+            append_bits(stream, entry.opt_m2_scales, out);
+        }
+        if (entry.compute_w.storage == WeightStorage::f32_dense) { append_bits(stream, entry.compute_w.f32, out); }
+        else { append_bits(stream, entry.compute_w.packed, out); }
+    }
+    created.value->reset();
+    return out;
+}
+
+void test_graph_bit_exact(Device &device, Stream &stream, Rng &rng) {
+    const auto *old = std::getenv("QWEN_TRAIN_GRAPH");
+    const luisa::string old_value = old == nullptr ? "" : old;
+    for (auto precision : {ComputePrecision::fp32, ComputePrecision::bf16}) {
+        auto reference = run_three_step_snapshot(device, stream, rng, precision, false);
+        auto actual = run_three_step_snapshot(device, stream, rng, precision, true);
+        size_t differing_bytes = reference.size() != actual.size() ? std::max(reference.size(), actual.size()) * 4u : 0u;
+        if (reference.size() == actual.size()) {
+            for (size_t i = 0u; i < reference.size(); ++i) {
+                if (reference[i] != actual[i]) { differing_bytes += 4u; }
+            }
+        }
+        check(differing_bytes == 0u,
+              precision == ComputePrecision::fp32 ? "P5 FP32 graph vs non-graph 0 differing bytes" :
+                                                   "P5 BF16 graph vs non-graph 0 differing bytes",
+              luisa::format("differing_bytes={} words={}", differing_bytes, actual.size()));
+    }
+    _putenv_s("QWEN_TRAIN_GRAPH", old == nullptr ? "" : old_value.c_str());
+}
+
 }// namespace
 
 int main(int argc, char **argv) {
@@ -671,7 +1008,12 @@ int main(int argc, char **argv) {
     finite_difference_geometry(device, stream, attention_geometry(), 12u, rng, "one-layer full-attention");
     finite_difference_geometry(device, stream, hybrid_geometry(), 16u, rng, "two-layer hybrid");
     test_checkpoint_accum_and_packed(device, stream, rng);
+    test_lora_finite_difference(device, stream, rng);
+    test_selective_checkpoint_parity(device, stream, rng);
+    test_qlora_step_and_checkpoint(device, stream, rng);
+    test_fp8_qlora_step(device, stream, rng);
     test_bf16(device, stream, rng);
+    test_graph_bit_exact(device, stream, rng);
     test_freeze_and_disable(device, stream, rng);
     return summarize("test_qwen_train_blocks", argv[1]);
 }

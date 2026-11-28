@@ -102,6 +102,37 @@ def inventory(g: dict[str, int | float]) -> list[tuple[str, tuple[int, ...], tup
     return result
 
 
+def lora_inventory(g: dict[str, int | float], lora: dict) -> list[tuple[str, tuple[int, ...], tuple[int, ...], bool]]:
+    """PEFT-compatible A/B inventory, appended after the frozen base tensors."""
+    rank = int(lora.get("rank", 16))
+    target_mask = int(lora.get("target_mask", 7))
+    result = []
+    for name, shape, ne_dims, apply_wd in inventory(g):
+        if not apply_wd or len(shape) != 2 or name == "model.embed_tokens.weight":
+            continue
+        if ".self_attn." in name:
+            bit = 1
+        elif ".linear_attn." in name and "conv1d" not in name:
+            bit = 2
+        elif ".mlp." in name:
+            bit = 4
+        else:
+            continue
+        if not (target_mask & bit):
+            continue
+        n, k = shape
+        prefix = name[:-len(".weight")]
+        result.append((prefix + ".lora_A.weight", (rank, k), (k, rank), True))
+        result.append((prefix + ".lora_B.weight", (n, rank), (rank, n), True))
+    return result
+
+
+def fixture_inventory(g: dict[str, int | float], cfg: dict) -> list[tuple[str, tuple[int, ...], tuple[int, ...], bool]]:
+    base = inventory(g)
+    lora = cfg.get("lora")
+    return base if not lora or not lora.get("enabled", False) else base + lora_inventory(g, lora)
+
+
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * weight
 
@@ -131,36 +162,59 @@ class Qwen35PyTorchRef(nn.Module):
     all-BF16-activation model.  Autograd therefore produces FP32 master grads.
     """
 
-    def __init__(self, g: dict[str, int | float], initial: dict[str, torch.Tensor], precision: str):
+    def __init__(self, g: dict[str, int | float], initial: dict[str, torch.Tensor], precision: str,
+                 lora: dict | None = None):
         super().__init__()
         self.g = dict(g)
         self.precision = precision
-        self.names = [item[0] for item in inventory(g)]
-        self.indices = {name: i for i, name in enumerate(self.names)}
+        self.base_names = [item[0] for item in inventory(g)]
+        self.indices = {name: i for i, name in enumerate(self.base_names)}
         self.apply_weight_decay = {item[0]: item[3] for item in inventory(g)}
+        self.lora = dict(lora) if lora and lora.get("enabled", False) else None
         values = []
-        for name in self.names:
+        for name in self.base_names:
             value = initial[name].detach().to(torch.float32).clone()
             if precision == "bf16" and self.apply_weight_decay[name]:
                 # BF16 fixture upload initializes the FP32 master from the BF16
                 # source, so the independent reference must start identically.
                 value = value.to(torch.bfloat16).to(torch.float32)
-            values.append(nn.Parameter(value))
+            values.append(nn.Parameter(value, requires_grad=self.lora is None))
         self.parameters_list = nn.ParameterList(values)
+        self.lora_names = []
+        self.lora_indices: dict[str, int] = {}
+        adapter_values = []
+        if self.lora is not None:
+            for index, (name, shape, _, _) in enumerate(lora_inventory(g, self.lora)):
+                base_name = name[:-len(".lora_A.weight")] + ".weight" if index % 2 == 0 else None
+                if index % 2 == 0:
+                    self.lora_indices[base_name] = index // 2
+                self.lora_names.append(name)
+                self.apply_weight_decay[name] = True
+                adapter_values.append(nn.Parameter(initial[name].detach().to(torch.float32).clone()))
+        self.lora_parameters = nn.ParameterList(adapter_values)
+        self.names = self.lora_names if self.lora is not None else self.base_names
 
     def p(self, name: str) -> torch.Tensor:
         return self.parameters_list[self.indices[name]]
 
     def named_parameters(self, prefix: str = "", recurse: bool = True):  # type: ignore[override]
         del prefix, recurse
-        for name, parameter in zip(self.names, self.parameters_list):
+        parameters = self.lora_parameters if self.lora is not None else self.parameters_list
+        for name, parameter in zip(self.names, parameters):
             yield name, parameter
 
     def linear(self, x: torch.Tensor, name: str) -> torch.Tensor:
         weight = self.p(name)
         if self.precision == "bf16" and self.apply_weight_decay[name]:
             weight = weight.to(torch.bfloat16).to(torch.float32)
-        return F.linear(x, weight)
+        result = F.linear(x, weight)
+        if self.lora is not None and name in self.lora_indices:
+            index = self.lora_indices[name]
+            a, b = self.lora_parameters[2 * index:2 * index + 2]
+            # peft semantics: y = base(x) + (alpha/r) * (x @ A.T @ B.T).
+            result = result + F.linear(F.linear(x, a), b) * (
+                float(self.lora["alpha"]) / float(self.lora["rank"]))
+        return result
 
     def attention(self, layer: int, x: torch.Tensor, residual: torch.Tensor,
                   positions: torch.Tensor, docs: torch.Tensor) -> torch.Tensor:
@@ -275,8 +329,21 @@ def make_initial(g: dict[str, int | float], seed: int = 0x12345678) -> dict[str,
     return result
 
 
-def config(steps: int, accum_steps: int, precision: str) -> dict:
-    return {
+def add_lora_initial(g: dict[str, int | float], initial: dict[str, torch.Tensor], lora: dict,
+                     seed: int = 0x1234ABCD) -> None:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    for name, shape, _, _ in lora_inventory(g, lora):
+        if name.endswith(".lora_A.weight"):
+            # PyTorch/peft default: Kaiming-uniform A with a=sqrt(5), hence
+            # bound=1/sqrt(fan_in); B starts at exact zero.
+            initial[name] = (torch.rand(shape, generator=gen, dtype=torch.float32) * 2.0 - 1.0) / math.sqrt(shape[-1])
+        else:
+            initial[name] = torch.zeros(shape, dtype=torch.float32)
+
+
+def config(steps: int, accum_steps: int, precision: str, lora: bool = False,
+           selective: bool = False) -> dict:
+    result = {
         "optimizer_kind": "adamw",
         "adamw": {"lr": 0.001, "beta1": 0.9, "beta2": 0.999, "eps": 1e-8,
                   "weight_decay": 0.01, "blockwise_8bit": False},
@@ -290,6 +357,11 @@ def config(steps: int, accum_steps: int, precision: str) -> dict:
         "seed": 1337, "log_interval": 0, "save_interval": 0, "flush_layers": 1,
         "checkpoint_dir": "",
     }
+    if lora:
+        result["lora"] = {"enabled": True, "rank": 4, "alpha": 8.0, "target_mask": 7}
+        result["grad_checkpointing"] = True
+        result["selective_checkpointing"] = selective
+    return result
 
 
 def make_batches(steps: int, accum_steps: int, vocab: int) -> list[dict[str, np.ndarray]]:
@@ -323,7 +395,7 @@ def write_fixture(directory: Path, g: dict[str, int | float], initial: dict[str,
     with (directory / "init_weights.bin").open("wb") as f:
         f.write(b"QFIXW001")
         f.write(struct.pack("<I", len(initial)))
-        for name, shape, ne_dims, _ in inventory(g):
+        for name, shape, ne_dims, _ in fixture_inventory(g, cfg):
             value = initial[name]
             if name.endswith("A_log"):
                 value = -torch.exp(value)  # fixture/GGUF contract is ssm_a
@@ -426,7 +498,7 @@ def run_torch(g: dict[str, int | float], initial: dict[str, torch.Tensor],
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-    model = Qwen35PyTorchRef(g, initial, precision).to(device_name)
+    model = Qwen35PyTorchRef(g, initial, precision, cfg.get("lora")).to(device_name)
     model.label_smoothing = float(cfg["label_smoothing"])
     decay = [p for name, p in model.named_parameters() if model.apply_weight_decay[name]]
     no_decay = [p for name, p in model.named_parameters() if not model.apply_weight_decay[name]]
@@ -472,12 +544,18 @@ def run_torch(g: dict[str, int | float], initial: dict[str, torch.Tensor],
 
 def run_engine(exe: Path, backend: str, fixture: Path, dump: Path,
                checkpoint: Path | None = None, resume: Path | None = None,
-               stop_after: int | None = None, timeout: int = 2400) -> None:
+               stop_after: int | None = None, timeout: int = 2400,
+               lora: dict | None = None, selective: bool = False) -> None:
     if dump.exists():
         shutil.rmtree(dump)
     dump.mkdir(parents=True, exist_ok=True)
     command = [str(exe), "--backend", backend, "--fixture-dir", str(fixture),
                "--dump-dir", str(dump)]
+    if lora is not None:
+        command += ["--lora-rank", str(lora["rank"]), "--lora-alpha", str(lora["alpha"]),
+                    "--lora-targets", "all"]
+    if selective:
+        command += ["--selective-ckpt"]
     if checkpoint is not None:
         command += ["--save-checkpoint", str(checkpoint)]
     if resume is not None:
@@ -511,11 +589,17 @@ def load_result(directory: Path, require_grads: bool = True) -> dict:
 
 
 def compare_pytorch(reference: dict, got: dict, precision: str, names: Sequence[str],
-                    report_dir: Path) -> tuple[bool, dict]:
-    limits = ({"loss1": 1e-5, "lossk": 5e-5, "norm": 1e-5, "cos": 0.999999,
-               "grad": 1e-4, "weight": 1e-4} if precision == "fp32" else
-              {"loss1": 5e-3, "lossk": 1e-2, "norm": 1e-2, "cos": 0.999,
-               "grad": 2e-2, "weight": 1e-2})
+                    report_dir: Path, lora: bool = False) -> tuple[bool, dict]:
+    if lora:
+        limits = ({"loss1": 1e-4, "lossk": 1e-4, "norm": 1e-4, "cos": 0.9999,
+                   "grad": 1e-3, "weight": 1e-3} if precision == "fp32" else
+                  {"loss1": 1e-2, "lossk": 1e-2, "norm": 1e-2, "cos": 0.999,
+                   "grad": 2e-2, "weight": 1e-2})
+    else:
+        limits = ({"loss1": 1e-5, "lossk": 5e-5, "norm": 1e-5, "cos": 0.999999,
+                   "grad": 1e-4, "weight": 1e-4} if precision == "fp32" else
+                  {"loss1": 5e-3, "lossk": 1e-2, "norm": 1e-2, "cos": 0.999,
+                   "grad": 2e-2, "weight": 1e-2})
     rm, gm = reference["metrics"], got["metrics"]
     if len(rm) != len(gm) or not rm:
         raise RuntimeError(f"metric count mismatch: torch={len(rm)} engine={len(gm)}")
@@ -576,27 +660,33 @@ def diagnostic_rank(name: str, names: Sequence[str]) -> tuple[int, int]:
     return 2 + (100 - layer), -list(names).index(name)
 
 
-def prepare_fixture(root: Path, steps: int, accum: int, precision: str) -> tuple[dict, dict, list, dict, Path]:
+def prepare_fixture(root: Path, steps: int, accum: int, precision: str,
+                    lora: bool = False) -> tuple[dict, dict, list, dict, Path]:
     g = geometry()
     initial = make_initial(g)
     batches = make_batches(steps, accum, int(g["vocab"]))
-    cfg = config(steps, accum, precision)
+    cfg = config(steps, accum, precision, lora=lora, selective=lora)
+    if lora:
+        add_lora_initial(g, initial, cfg["lora"])
     fixture = root / "fixture"
     write_fixture(fixture, g, initial, batches, cfg)
     return g, initial, batches, cfg, fixture
 
 
-def parity_mode(args: argparse.Namespace, backend: str, precision: str, work: Path) -> tuple[bool, dict]:
+def parity_mode(args: argparse.Namespace, backend: str, precision: str, work: Path,
+                lora: bool = False) -> tuple[bool, dict]:
     steps = args.steps or 10
-    print(f"\n=== L4 PyTorch parity: {precision} {backend}, steps={steps}, accum={args.accum_steps} ===")
-    g, initial, batches, cfg, fixture = prepare_fixture(work, steps, args.accum_steps, precision)
+    print(f"\n=== L4 PyTorch{' LoRA' if lora else ''} parity: {precision} {backend}, steps={steps}, accum={args.accum_steps} ===")
+    g, initial, batches, cfg, fixture = prepare_fixture(work, steps, args.accum_steps, precision, lora=lora)
     torch_device = os.environ.get("QWEN_PYTORCH_DEVICE", "cpu")
     if torch_device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("QWEN_PYTORCH_DEVICE requested CUDA but torch.cuda.is_available() is false")
     reference = run_torch(g, initial, batches, cfg, precision, torch_device, work / "torch")
-    run_engine(args.exe, backend, fixture, work / backend)
+    run_engine(args.exe, backend, fixture, work / backend,
+               lora=cfg.get("lora"), selective=cfg.get("selective_checkpointing", False))
     got = load_result(work / backend)
-    return compare_pytorch(reference, got, precision, [x[0] for x in inventory(g)], work)
+    compared_inventory = lora_inventory(g, cfg["lora"]) if lora else inventory(g)
+    return compare_pytorch(reference, got, precision, [x[0] for x in compared_inventory], work, lora=lora)
 
 
 def compare_backend_runs(a: dict, b: dict, precision: str, label: str,
@@ -628,15 +718,16 @@ def compare_backend_runs(a: dict, b: dict, precision: str, label: str,
     return ok, result
 
 
-def cross_backend_mode(args: argparse.Namespace, work: Path) -> tuple[bool, dict]:
-    steps = args.steps or 20
+def cross_backend_mode(args: argparse.Namespace, work: Path, lora: bool = False) -> tuple[bool, dict]:
+    steps = args.steps or (10 if lora else 20)
     precision = args.precision
-    print(f"\n=== CUDA/VK parity + determinism: {precision}, steps={steps} ===")
-    g, _, _, _, fixture = prepare_fixture(work, steps, args.accum_steps, precision)
+    print(f"\n=== CUDA/VK{' LoRA' if lora else ''} parity + determinism: {precision}, steps={steps} ===")
+    g, _, _, cfg, fixture = prepare_fixture(work, steps, args.accum_steps, precision, lora=lora)
     results = {}
     for backend in ("cuda", "vk"):
         for run in (1, 2):
-            run_engine(args.exe, backend, fixture, work / f"{backend}_run{run}")
+            run_engine(args.exe, backend, fixture, work / f"{backend}_run{run}",
+                       lora=cfg.get("lora"), selective=cfg.get("selective_checkpointing", False))
             results[f"{backend}{run}"] = load_result(work / f"{backend}_run{run}")
     deterministic = {}
     ok = True
@@ -695,6 +786,8 @@ def main() -> int:
     parser.add_argument("--cross-backend-checkpoint", action="store_true")
     parser.add_argument("--split-step", type=int, default=10)
     parser.add_argument("--all", action="store_true")
+    parser.add_argument("--lora", action="store_true",
+                        help="verify the self-contained PEFT-semantics LoRA path (included in --all)")
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK)
     args = parser.parse_args()
     args.exe = args.exe.resolve()
@@ -724,13 +817,22 @@ def main() -> int:
             summaries.append({"case": "cross_backend_cuda_vk", "passed": passed, "details": summary})
             passed, summary = checkpoint_mode(args, work / "checkpoint")
             summaries.append({"case": "cross_backend_checkpoint", "passed": passed, "details": summary})
+            for precision in ("fp32", "bf16"):
+                for backend in ("cuda", "vk"):
+                    case_work = work / f"pytorch_lora_{precision}_{backend}"
+                    passed, summary = parity_mode(args, backend, precision, case_work, lora=True)
+                    summaries.append({"case": f"pytorch_lora_{precision}_{backend}", "passed": passed})
+            passed, summary = cross_backend_mode(args, work / "cross_backend_lora", lora=True)
+            summaries.append({"case": "cross_backend_lora_cuda_vk", "passed": passed, "details": summary})
         elif args.backend:
             passed, summary = parity_mode(args, args.backend, args.precision,
-                                          work / f"pytorch_{args.precision}_{args.backend}")
-            summaries.append({"case": f"pytorch_{args.precision}_{args.backend}",
+                                          work / f"pytorch{'_lora' if args.lora else ''}_{args.precision}_{args.backend}",
+                                          lora=args.lora)
+            summaries.append({"case": f"pytorch{'_lora' if args.lora else ''}_{args.precision}_{args.backend}",
                               "passed": passed, "details": summary})
         elif args.cross_backend:
-            passed, summary = cross_backend_mode(args, work / "cross_backend")
+            passed, summary = cross_backend_mode(args, work / ("cross_backend_lora" if args.lora else "cross_backend"),
+                                                 lora=args.lora)
             summaries.append({"case": "cross_backend_cuda_vk", "passed": passed, "details": summary})
         else:
             passed, summary = checkpoint_mode(args, work / "checkpoint")

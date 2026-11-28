@@ -5,6 +5,7 @@
     #include <yyjson.h>
 
     #include <algorithm>
+    #include <cstdlib>
     #include <fstream>
     #include <iomanip>
     #include <memory>
@@ -148,6 +149,11 @@ ProfileContext::ProfileContext(ProfileMode mode, size_t kernel_capacity, size_t 
     , _step_samples(step_capacity)
     , _mem_samples(mem_capacity)
 {
+    // Async dispatch markers are the low-overhead default. Opt in to synchronized
+    // per-kernel wall times when hardware attribution is more important than
+    // timing overhead (for example, --dump-profile top-kernel reports).
+    const auto* sync = std::getenv("QWEN_TRAIN_PROFILE_SYNC_PER_KERNEL");
+    if (sync != nullptr && sync[0] == '1' && sync[1] == '\0') { _mode = ProfileMode::sync_per_kernel; }
     _origin.tic();
 }
 
@@ -404,7 +410,7 @@ HostScope::~HostScope() noexcept
     ok                     = yyjson_mut_obj_add_uint(doc.get(), dropped_object, "kernels", dropped_samples(_kernel_written, _kernel_samples.size())) && ok;
     ok                     = yyjson_mut_obj_add_uint(doc.get(), dropped_object, "steps", dropped_samples(_step_written, _step_samples.size())) && ok;
     ok                     = yyjson_mut_obj_add_uint(doc.get(), dropped_object, "memory", dropped_samples(_mem_written, _mem_samples.size())) && ok;
-    const size_t top_count = aggregates.size() < 10 ? aggregates.size() : 10;
+    const size_t top_count = aggregates.size() < 15 ? aggregates.size() : 15;
     for (size_t i = 0; i < top_count; ++i)
     {
         const auto& aggregate = aggregates[i];

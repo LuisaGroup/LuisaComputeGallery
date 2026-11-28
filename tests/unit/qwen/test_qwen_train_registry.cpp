@@ -222,6 +222,73 @@ static auto test_qwen_train_registry_registration = [] {
             expect(sgd.value->plan().optimizer_fp32_bytes == sgd.value->plan().trainable_parameter_elements * sizeof(float));
         }
     };
+    "qwen_train_registry_lora_zero_master_inventory_and_budget"_test = [] {
+        TrainingConfig cfg;
+        cfg.lora.enabled = true;
+        cfg.lora.rank = 16;
+        cfg.lora.alpha = 32.0f;
+        cfg.optimizer_kind = OptimizerKind::adamw_8bit;
+        auto registry = ParameterRegistry::build_plan(Qwen35Geometry{}, cfg);
+        expect(registry.ok()) << registry.status.message;
+        if (!registry.ok()) { return; }
+        size_t base_count = 0u, lora_count = 0u, trainable_slabs = 0u;
+        uint64_t trainable_elements = 0u;
+        for (const auto& entry : registry.value->entries()) {
+            if (entry.is_lora_param) {
+                ++lora_count;
+                expect(entry.requires_grad);
+                expect(entry.apply_weight_decay);
+                expect(entry.dims.size() == 2u);
+                expect(entry.hf_name.find(entry.lora_is_b ? ".lora_B.weight" : ".lora_A.weight") != luisa::string::npos);
+                trainable_elements += entry.element_count;
+                const auto& layout = registry.value->plan().entries[&entry - registry.value->entries().data()];
+                expect(layout.slab_index != kNoParameterSlab);
+            } else {
+                ++base_count;
+                expect(!entry.requires_grad);
+                if (!entry.is_a_log_param && entry.role != QwenTensorRole::token_embd) {
+                    const auto& layout = registry.value->plan().entries[&entry - registry.value->entries().data()];
+                    expect(layout.slab_index == kNoParameterSlab) << entry.name;
+                }
+            }
+        }
+        expect(base_count == 426u);
+        expect(lora_count == 496u);
+        expect(registry.value->plan().trainable_parameter_elements == trainable_elements);
+        for (const auto& slab : registry.value->plan().slabs) { trainable_slabs += slab.trainable ? 1u : 0u; }
+        expect(trainable_slabs == 1u) << "all 496 adapters share one homogeneous FP32 slab";
+        const auto& plan = registry.value->plan();
+        expect(plan.master_fp32_bytes <= 128ull * 1024ull * 1024ull) << plan.master_fp32_bytes;
+        expect(plan.fp32_memory_bytes() + plan.optimizer_8bit_bytes + plan.bf16_compute_bytes + plan.fp32_compute_bytes <= 500ull * 1024ull * 1024ull);
+        expect(plan.bf16_compute_bytes == 0u && plan.fp32_compute_bytes == 0u);
+        const auto* a = registry.value->lora_a(QwenTensorRole::ffn_gate, 0u);
+        const auto* b = registry.value->lora_b(QwenTensorRole::ffn_gate, 0u);
+        expect(a != nullptr && b != nullptr);
+        if (a != nullptr && b != nullptr) {
+            expect(a->dims.size() == 2u && a->dims[0] == 2560u && a->dims[1] == 16u);
+            expect(b->dims.size() == 2u && b->dims[0] == 16u && b->dims[1] == 9216u);
+            expect(a->hf_name == "model.layers.0.mlp.gate_proj.lora_A.weight");
+            expect(b->name.find(".lora_B.weight") != luisa::string::npos);
+        }
+    };
+
+    "qwen_train_registry_lora_target_mask"_test = [] {
+        TrainingConfig cfg;
+        cfg.lora.enabled = true;
+        cfg.lora.target_mask = kLoraTargetAttn;
+        auto registry = ParameterRegistry::build_plan(Qwen35Geometry{}, cfg);
+        expect(registry.ok()) << registry.status.message;
+        if (!registry.ok()) { return; }
+        size_t count = 0u;
+        for (const auto& entry : registry.value->entries()) {
+            if (!entry.is_lora_param) { continue; }
+            ++count;
+            const auto role = entry.role;
+            expect(role == QwenTensorRole::attn_q || role == QwenTensorRole::attn_k ||
+                   role == QwenTensorRole::attn_v || role == QwenTensorRole::attn_output);
+        }
+        expect(count == 64u); // eight full-attention layers, four projections, A+B
+    };
     return 0;
 }();
 

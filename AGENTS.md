@@ -228,7 +228,15 @@ an MMA. FP16/BF16/FP32 behaviour, the direct-buffer ABI and the DX/VK Tile->XIR
 route (which still rejects FP8 storage with an explicit diagnostic) are
 unchanged. It is currently applied.
 
-`luisa-cuda135-tile-worker-warps.patch` widens ONLY the experimental worker-warp
+`luisa-vk-native-descriptor-pool-sync.patch adds one mutex per native
+Vulkan shader descriptor pool and uses it for compute/raster allocation and
+worker-thread deferred release. Vulkan descriptor pools require external
+synchronization; without it, recording a native dispatch can race command-buffer
+retirement (`vkAllocateDescriptorSets` versus `vkFreeDescriptorSets`). This was
+validated by `test_qwen_train_ops vk` with Khronos validation and synchronization
+validation enabled, with zero validation errors. It is currently applied.
+
+luisa-cuda135-tile-worker-warps.patch` widens ONLY the experimental worker-warp
 calibration hint: `LUISA_CUDA_TILE_WORKER_WARPS` now accepts `0, 1, 2, 4, 8, 16,
 32` (`src/backends/cuda/tile/cuda_tile.cpp`) and the codegen admission in
 `src/backends/cuda/tile/cuda_tile_codegen.cpp` accepts every power of two in

@@ -1,0 +1,72 @@
+diff --git a/src/backends/vk/native_raster_shader.cpp b/src/backends/vk/native_raster_shader.cpp
+index ae8aae916..d19084b03 100644
+--- a/src/backends/vk/native_raster_shader.cpp
++++ b/src/backends/vk/native_raster_shader.cpp
+@@ -563,8 +563,12 @@ VkRenderPass NativeRasterShader::encode_draw_state(
+             .descriptorPool = _descriptor_pool->pool,
+             .descriptorSetCount = static_cast<uint32_t>(_set_layouts.size()),
+             .pSetLayouts = _set_layouts.data()};
+-        auto allocate_result = vkAllocateDescriptorSets(
+-            logic_device, &allocate_info, sets.data());
++        VkResult allocate_result;
++        {
++            std::lock_guard lock{_descriptor_pool->mutex};
++            allocate_result = vkAllocateDescriptorSets(
++                logic_device, &allocate_info, sets.data());
++        }
+         if (allocate_result != VK_SUCCESS) {
+             LUISA_ERROR_WITH_LOCATION(
+                 "Native raster shader draw could not allocate {} descriptor sets "
+diff --git a/src/backends/vk/native_shader.cpp b/src/backends/vk/native_shader.cpp
+index 56a5f320a..abf544feb 100644
+--- a/src/backends/vk/native_shader.cpp
++++ b/src/backends/vk/native_shader.cpp
+@@ -34,6 +34,10 @@ NativeShaderDescriptorPool::~NativeShaderDescriptorPool() noexcept {
+ 
+ NativeShaderDescriptorDeferredRelease::~NativeShaderDescriptorDeferredRelease() noexcept {
+     if (pool != nullptr && pool->pool != VK_NULL_HANDLE && !sets.empty()) {
++        // Retirement runs on the stream worker while another command buffer may
++        // be recording on the application thread. Vulkan descriptor pools are
++        // externally synchronized, so pair this free with every allocation.
++        std::lock_guard lock{pool->mutex};
+         vkFreeDescriptorSets(pool->device, pool->pool,
+                              static_cast<uint32_t>(sets.size()),
+                              sets.data());
+@@ -237,8 +241,12 @@ void NativeShader::encode(
+             .descriptorPool = _descriptor_pool->pool,
+             .descriptorSetCount = static_cast<uint32_t>(_set_layouts.size()),
+             .pSetLayouts = _set_layouts.data()};
+-        auto allocate_result = vkAllocateDescriptorSets(
+-            logic_device, &allocate_info, sets.data());
++        VkResult allocate_result;
++        {
++            std::lock_guard lock{_descriptor_pool->mutex};
++            allocate_result = vkAllocateDescriptorSets(
++                logic_device, &allocate_info, sets.data());
++        }
+         if (allocate_result != VK_SUCCESS) {
+             LUISA_ERROR_WITH_LOCATION(
+                 "Native shader dispatch could not allocate {} descriptor sets "
+diff --git a/src/backends/vk/native_shader.h b/src/backends/vk/native_shader.h
+index 697a446ae..a634e800e 100644
+--- a/src/backends/vk/native_shader.h
++++ b/src/backends/vk/native_shader.h
+@@ -6,6 +6,8 @@
+ #include <luisa/runtime/rhi/argument.h>
+ #include <volk.h>
+ 
++#include <mutex>
++
+ namespace lc::vk {
+ using namespace luisa;
+ using namespace luisa::compute;
+@@ -20,6 +22,9 @@ struct CommandBufferState;
+ struct NativeShaderDescriptorPool {
+     VkDevice device{VK_NULL_HANDLE};
+     VkDescriptorPool pool{VK_NULL_HANDLE};
++    // Allocation happens during command recording; deferred release happens on
++    // the stream worker. The Vulkan descriptor-pool contract is external sync.
++    std::mutex mutex;
+     NativeShaderDescriptorPool(VkDevice device, VkDescriptorPool pool) noexcept
+         : device{device}, pool{pool} {}
+     NativeShaderDescriptorPool(NativeShaderDescriptorPool const &) = delete;

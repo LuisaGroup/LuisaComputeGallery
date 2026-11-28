@@ -21,6 +21,12 @@ using TrainRmsNormDwPartialKernel = compute::Kernel2D<void(
     compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t)>;
 using TrainNormDwReduceKernel = compute::Kernel2D<void(
     compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t)>;
+using TrainRmsNormDwFusedKernel = compute::Kernel2D<void(
+    compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Buffer<float>, uint32_t, uint32_t, uint32_t)>;
+using TrainGdnGatedNormDwFusedKernel = compute::Kernel2D<void(
+    compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t)>;
 
 using TrainGdnGatedNormFwdKernel = compute::Kernel2D<void(
     compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
@@ -38,10 +44,12 @@ using TrainGdnGatedNormDwPartialKernel = compute::Kernel2D<void(
 [[nodiscard]] TrainRmsNormDxKernel make_rmsnorm_dx_bwd_kernel(bool has_d_sum_out) noexcept;
 [[nodiscard]] TrainRmsNormDwPartialKernel make_rmsnorm_dw_partial_kernel() noexcept;
 [[nodiscard]] TrainNormDwReduceKernel make_rmsnorm_dw_reduce_kernel() noexcept;
+[[nodiscard]] TrainRmsNormDwFusedKernel make_rmsnorm_dw_fused_kernel() noexcept;
 
 [[nodiscard]] TrainGdnGatedNormFwdKernel make_gdn_gated_norm_train_fwd_kernel() noexcept;
 [[nodiscard]] TrainGdnGatedNormDxDzKernel make_gdn_gated_norm_bwd_dx_dz_kernel() noexcept;
 [[nodiscard]] TrainGdnGatedNormDwPartialKernel make_gdn_gated_norm_bwd_dw_partial_kernel() noexcept;
 [[nodiscard]] TrainNormDwReduceKernel make_gdn_gated_norm_bwd_dw_reduce_kernel() noexcept;
+[[nodiscard]] TrainGdnGatedNormDwFusedKernel make_gdn_gated_norm_bwd_dw_fused_kernel() noexcept;
 
 }// namespace luisa::qwen::train::kernels

@@ -280,10 +280,28 @@ using WriterText = std::unique_ptr<char, WriterDeleter>;
     {
         return invalid("label_smoothing must be in [0, 1)", "label_smoothing");
     }
-    if (flush_layers == 0) { return invalid("flush_layers must be non-zero", "flush_layers"); }
     if (precision.master_weights != ComputePrecision::fp32)
     {
         return invalid("Phase 1 master weights must be FP32", "precision.master_weights");
+    }
+    if (selective_checkpointing && !grad_checkpointing)
+    {
+        return invalid("selective activation checkpointing requires grad_checkpointing", "selective_checkpointing");
+    }
+    if (lora.enabled)
+    {
+        if (lora.rank == 0u || lora.rank > 256u)
+        {
+            return invalid("LoRA rank must be in [1, 256]", "lora.rank");
+        }
+        if (!std::isfinite(lora.alpha) || lora.alpha <= 0.0f)
+        {
+            return invalid("LoRA alpha must be finite and positive", "lora.alpha");
+        }
+        if ((lora.target_mask & kLoraTargetAll) == 0u || (lora.target_mask & ~kLoraTargetAll) != 0u)
+        {
+            return invalid("LoRA target mask must be a nonzero subset of attention/GDN/FFN", "lora.target_mask");
+        }
     }
     return Status::success();
 }
@@ -302,7 +320,8 @@ using WriterText = std::unique_ptr<char, WriterDeleter>;
     auto* sgd_object       = yyjson_mut_obj_add_obj(doc.get(), root, "sgd");
     auto* scheduler_object = yyjson_mut_obj_add_obj(doc.get(), root, "scheduler");
     auto* precision_object = yyjson_mut_obj_add_obj(doc.get(), root, "precision");
-    ok                     = ok && adamw_object != nullptr && sgd_object != nullptr && scheduler_object != nullptr && precision_object != nullptr;
+    auto* lora_object      = yyjson_mut_obj_add_obj(doc.get(), root, "lora");
+    ok                     = ok && adamw_object != nullptr && sgd_object != nullptr && scheduler_object != nullptr && precision_object != nullptr && lora_object != nullptr;
     if (!ok) { return Result<luisa::string>::failure(StatusCode::out_of_memory, "cannot allocate training configuration JSON objects"); }
 
     ok = yyjson_mut_obj_add_real(doc.get(), adamw_object, "lr", adamw.lr) && ok;
@@ -325,6 +344,11 @@ using WriterText = std::unique_ptr<char, WriterDeleter>;
     ok = yyjson_mut_obj_add_str(doc.get(), precision_object, "compute", precision_name(precision.compute).data()) && ok;
     ok = yyjson_mut_obj_add_str(doc.get(), precision_object, "master_weights", precision_name(precision.master_weights).data()) && ok;
 
+    ok = yyjson_mut_obj_add_bool(doc.get(), lora_object, "enabled", lora.enabled) && ok;
+    ok = yyjson_mut_obj_add_uint(doc.get(), lora_object, "rank", lora.rank) && ok;
+    ok = yyjson_mut_obj_add_real(doc.get(), lora_object, "alpha", lora.alpha) && ok;
+    ok = yyjson_mut_obj_add_uint(doc.get(), lora_object, "target_mask", lora.target_mask) && ok;
+
     ok = yyjson_mut_obj_add_uint(doc.get(), root, "max_steps", max_steps) && ok;
     ok = yyjson_mut_obj_add_uint(doc.get(), root, "micro_batch_size", micro_batch_size) && ok;
     ok = yyjson_mut_obj_add_uint(doc.get(), root, "seq_len", seq_len) && ok;
@@ -333,6 +357,7 @@ using WriterText = std::unique_ptr<char, WriterDeleter>;
     ok = yyjson_mut_obj_add_real(doc.get(), root, "label_smoothing", label_smoothing) && ok;
     ok = yyjson_mut_obj_add_sint(doc.get(), root, "ignore_index", ignore_index) && ok;
     ok = yyjson_mut_obj_add_bool(doc.get(), root, "grad_checkpointing", grad_checkpointing) && ok;
+    ok = yyjson_mut_obj_add_bool(doc.get(), root, "selective_checkpointing", selective_checkpointing) && ok;
     ok = yyjson_mut_obj_add_bool(doc.get(), root, "pack_sequences", pack_sequences) && ok;
     ok = yyjson_mut_obj_add_uint(doc.get(), root, "seed", seed) && ok;
     ok = yyjson_mut_obj_add_uint(doc.get(), root, "log_interval", log_interval) && ok;
@@ -396,6 +421,24 @@ using WriterText = std::unique_ptr<char, WriterDeleter>;
     auto* checkpoint = yyjson_obj_get(root, "checkpoint_dir");
     if (checkpoint == nullptr || !yyjson_is_str(checkpoint) || yyjson_get_str(checkpoint) == nullptr) { return parse_failure("checkpoint_dir"); }
     cfg.checkpoint_dir.assign(yyjson_get_str(checkpoint), yyjson_get_len(checkpoint));
+    // P6 keys are optional so every pre-P6 fixture remains source-compatible.
+    // When present, however, both the object and every field are strict.
+    if (auto* selective = yyjson_obj_get(root, "selective_checkpointing"); selective != nullptr)
+    {
+        if (!yyjson_is_bool(selective)) { return parse_failure("selective_checkpointing"); }
+        cfg.selective_checkpointing = yyjson_get_bool(selective);
+    }
+    if (auto* lora_object = yyjson_obj_get(root, "lora"); lora_object != nullptr)
+    {
+        if (!yyjson_is_obj(lora_object) ||
+            !read_bool(lora_object, "enabled", cfg.lora.enabled) ||
+            !read_u32(lora_object, "rank", cfg.lora.rank) ||
+            !read_number(lora_object, "alpha", cfg.lora.alpha) ||
+            !read_u32(lora_object, "target_mask", cfg.lora.target_mask))
+        {
+            return parse_failure("lora");
+        }
+    }
     if (auto status = cfg.validate(); !status.ok()) { return Result<TrainingConfig>::failure(std::move(status)); }
     return Result<TrainingConfig>::success(std::move(cfg));
 }
@@ -405,11 +448,13 @@ using WriterText = std::unique_ptr<char, WriterDeleter>;
     TrainingRuntimeSwitches result;
     result.disable               = query_flag("QWEN_TRAIN_DISABLE", false);
     result.precision             = query_text("QWEN_TRAIN_PRECISION", "bf16");
-    result.attn_bwd              = query_text("QWEN_TRAIN_ATTN_BWD", "naive");
-    result.gdn_bwd               = query_text("QWEN_TRAIN_GDN_BWD", "recurrent");
-    result.gemm_bwd              = query_text("QWEN_TRAIN_GEMM_BWD", "dsl");
+    result.attn_bwd = query_text("QWEN_TRAIN_ATTN_BWD", "flash");
+    result.gdn_bwd               = query_text("QWEN_TRAIN_GDN_BWD", "chunk_wy");
+    result.gemm_bwd              = query_text("QWEN_TRAIN_GEMM_BWD", "native");
     result.deterministic         = query_flag("QWEN_TRAIN_DETERMINISTIC", true);
     result.packed_attn           = query_flag("QWEN_TRAIN_PACKED_ATTN", true);
+    result.fused_opt             = query_flag("QWEN_TRAIN_FUSED_OPT", true);
+    result.graph_capture         = query_flag("QWEN_TRAIN_GRAPH", true);
     result.seq_len_override      = query_u32("QWEN_TRAIN_SEQ_LEN");
     result.flush_layers_override = query_u32("QWEN_TRAIN_FLUSH_LAYERS");
     return result;

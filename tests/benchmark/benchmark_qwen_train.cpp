@@ -11,11 +11,14 @@
 #include "train/kernels/kernels_attn_bwd.h"
 #include "train/kernels/kernels_embed_bwd.h"
 #include "train/kernels/kernels_gdn_bwd.h"
+#include "train/kernels/train_attn_executor.h"
+#include "train/kernels/train_gdn_executor.h"
 #include "train/kernels/kernels_gemm_bwd.h"
 #include "train/kernels/kernels_loss.h"
 #include "train/kernels/kernels_norm_bwd.h"
 #include "train/kernels/kernels_opt.h"
 #include "train/kernels/kernels_rope_bwd.h"
+#include "train/kernels/train_gemm_executor.h"
 #include "train/loss.h"
 #include "train/trainer.h"
 
@@ -40,6 +43,7 @@ namespace {
 
 constexpr uint64_t kReplicaTargetBytes = 64ull * 1024ull * 1024ull;
 constexpr uint32_t kMaxReplicas = 512u;
+constexpr size_t kMaxCopyBytes = 16ull * 1024ull * 1024ull;
 
 [[nodiscard]] Status invalid(luisa::string message) {
     return Status::error(StatusCode::invalid_argument, std::move(message));
@@ -78,7 +82,13 @@ struct Options {
     ComputePrecision precision{ComputePrecision::fp32};
     OptimizerKind optimizer{OptimizerKind::adamw};
     bool grad_ckpt{false};
+    bool grad_ckpt_explicit{false};
+    bool optimizer_explicit{false};
     double bandwidth{0.0};
+    double peak_fp32_tflops{0.0};
+    double peak_bf16_tflops{0.0};
+    luisa::string model_tier{"mini"};
+    uint32_t vocab{0u};
     luisa::string tier{"t16"};
     luisa::string device_tag{"unknown"};
     luisa::string csv;
@@ -86,10 +96,11 @@ struct Options {
 
 void usage() {
     std::fputs(
-        "benchmark_qwen_train <cuda|vk> [--all | --gemm-bwd | --attn-bwd | --gdn-bwd | --elem-bwd | --loss-ce | --opt | --step-bench]\n"
+        "benchmark_qwen_train <cuda|vk> [--all | --suite opt|elem|step | --gemm-bwd | --attn-bwd | --gdn-bwd | --elem-bwd | --loss-ce | --opt | --step-bench]\n"
         "  [--seq-len N] [--batch-size N] [--precision fp32|bf16] [--optimizer adamw|adamw_8bit]\n"
         "  [--grad-ckpt 0|1] [--warmup N] [--iters N] [--bandwidth GB_S]\n"
-        "  [--tier t16|t32|t80] [--device-tag TAG] [--csv PATH]\n", stdout);
+        "  [--peak-tflops FP32,BF16 | --peak-fp32-tflops FP32 --peak-bf16-tflops BF16]\n"
+        "  [--model-tier mini|4b-slice] [--vocab N] [--tier t16|t32|t80] [--device-tag TAG] [--csv PATH]\n", stdout);
 }
 
 [[nodiscard]] bool parse_u32(luisa::string_view text, uint32_t &value) noexcept {
@@ -116,7 +127,15 @@ void usage() {
         else if (flag == "--elem-bwd") { o.elem = true; }
         else if (flag == "--loss-ce") { o.loss = true; }
         else if (flag == "--opt") { o.opt = true; }
-        else if (flag == "--step-bench") { o.step = true; }
+        else if (flag == "--elem") { o.elem = true; }
+        else if (flag == "--step-bench" || flag == "--step") { o.step = true; }
+        else if (flag == "--suite") {
+            const auto value = next();
+            if (value == "opt") { o.opt = true; }
+            else if (value == "elem") { o.elem = true; }
+            else if (value == "step") { o.step = true; }
+            else { return false; }
+        }
         else if (flag == "--seq-len") { if (!parse_u32(next(), o.seq_len)) { return false; } }
         else if (flag == "--batch-size") { if (!parse_u32(next(), o.batch_size)) { return false; } }
         else if (flag == "--warmup") { if (!parse_u32(next(), o.warmup)) { return false; } }
@@ -125,6 +144,7 @@ void usage() {
             uint32_t value = 0u;
             if (!parse_u32(next(), value) || value > 1u) { return false; }
             o.grad_ckpt = value != 0u;
+            o.grad_ckpt_explicit = true;
         } else if (flag == "--precision") {
             const auto value = next();
             if (value == "fp32") { o.precision = ComputePrecision::fp32; }
@@ -135,12 +155,36 @@ void usage() {
             if (value == "adamw") { o.optimizer = OptimizerKind::adamw; }
             else if (value == "adamw_8bit") { o.optimizer = OptimizerKind::adamw_8bit; }
             else { return false; }
+            o.optimizer_explicit = true;
         } else if (flag == "--bandwidth") {
             const auto value = next();
             luisa::string copy{value};
             char *end = nullptr;
             o.bandwidth = std::strtod(copy.c_str(), &end);
             if (end != copy.c_str() + copy.size() || !std::isfinite(o.bandwidth) || o.bandwidth < 0.0) { return false; }
+        } else if (flag == "--peak-tflops" || flag == "--peak-fp32-tflops" || flag == "--peak-bf16-tflops") {
+            auto value = next();
+            auto parse_peak = [](luisa::string_view text, double &peak) {
+                luisa::string copy{text};
+                char *end = nullptr;
+                peak = std::strtod(copy.c_str(), &end);
+                return end == copy.c_str() + copy.size() && std::isfinite(peak) && peak >= 0.0;
+            };
+            if (flag == "--peak-fp32-tflops") {
+                if (!parse_peak(value, o.peak_fp32_tflops)) { return false; }
+            } else if (flag == "--peak-bf16-tflops") {
+                if (!parse_peak(value, o.peak_bf16_tflops)) { return false; }
+            } else {
+                const auto comma = value.find(',');
+                if (comma == luisa::string_view::npos || value.find(',', comma + 1u) != luisa::string_view::npos ||
+                    !parse_peak(value.substr(0u, comma), o.peak_fp32_tflops) ||
+                    !parse_peak(value.substr(comma + 1u), o.peak_bf16_tflops)) { return false; }
+            }
+        } else if (flag == "--model-tier") {
+            o.model_tier = next();
+            if (o.model_tier != "mini" && o.model_tier != "4b-slice") { return false; }
+        } else if (flag == "--vocab") {
+            if (!parse_u32(next(), o.vocab)) { return false; }
         } else if (flag == "--tier") {
             o.tier = next();
             if (o.tier != "t16" && o.tier != "t32" && o.tier != "t80") { return false; }
@@ -164,6 +208,28 @@ template<typename Dispatch>
 }
 
 template<typename T>
+void copy_from_chunked(Stream &stream, BufferView<T> view, luisa::span<const T> host) {
+    LUISA_ASSERT(host.size() == view.size(), "Chunked upload size mismatch.");
+    const auto chunk_elements = std::max<size_t>(1u, kMaxCopyBytes / sizeof(T));
+    for (size_t offset = 0u; offset < host.size();) {
+        const auto count = std::min(chunk_elements, host.size() - offset);
+        stream << view.subview(offset, count).copy_from(host.subspan(offset, count)) << synchronize();
+        offset += count;
+    }
+}
+
+template<typename T>
+void copy_to_chunked(Stream &stream, BufferView<T> view, luisa::span<T> host) {
+    LUISA_ASSERT(host.size() == view.size(), "Chunked download size mismatch.");
+    const auto chunk_elements = std::max<size_t>(1u, kMaxCopyBytes / sizeof(T));
+    for (size_t offset = 0u; offset < host.size();) {
+        const auto count = std::min(chunk_elements, host.size() - offset);
+        stream << view.subview(offset, count).copy_to(host.subspan(offset, count)) << synchronize();
+        offset += count;
+    }
+}
+
+template<typename T>
 class Ring {
 public:
     Ring(Device &device, Stream &stream, uint32_t replicas) noexcept
@@ -183,7 +249,7 @@ public:
     [[nodiscard]] luisa::vector<BufferView<T>> constant(size_t count, T value) {
         luisa::vector<T> host(count * _replicas, value);
         auto views = output(count);
-        _stream->operator<<(_slabs.back().copy_from(luisa::span<const T>{host})) << synchronize();
+        copy_from_chunked(*_stream, _slabs.back().view(), luisa::span<const T>{host});
         return views;
     }
 
@@ -193,7 +259,7 @@ public:
         uint64_t state = seed;
         for (auto &v : host) { v = random_float(state, bound); }
         auto views = output(count);
-        _stream->operator<<(_slabs.back().copy_from(luisa::span<const T>{host})) << synchronize();
+        copy_from_chunked(*_stream, _slabs.back().view(), luisa::span<const T>{host});
         return views;
     }
 
@@ -203,7 +269,7 @@ public:
         uint64_t state = seed;
         for (auto &v : host) { v = static_cast<int32_t>(splitmix64(state) % static_cast<uint32_t>(modulus)); }
         auto views = output(count);
-        _stream->operator<<(_slabs.back().copy_from(luisa::span<const T>{host})) << synchronize();
+        copy_from_chunked(*_stream, _slabs.back().view(), luisa::span<const T>{host});
         return views;
     }
 
@@ -212,7 +278,7 @@ public:
         luisa::vector<T> host(count * _replicas);
         for (size_t i = 0u; i < host.size(); ++i) { host[i] = static_cast<int32_t>((i % count) % period); }
         auto views = output(count);
-        _stream->operator<<(_slabs.back().copy_from(luisa::span<const T>{host})) << synchronize();
+        copy_from_chunked(*_stream, _slabs.back().view(), luisa::span<const T>{host});
         return views;
     }
 
@@ -231,7 +297,7 @@ public:
             std::copy(packed.begin(), packed.end(), host.begin() + static_cast<ptrdiff_t>(r * words));
         }
         auto views = output(words);
-        _stream->operator<<(_slabs.back().copy_from(luisa::span<const uint32_t>{host})) << synchronize();
+        copy_from_chunked(*_stream, _slabs.back().view(), luisa::span<const uint32_t>{host});
         return views;
     }
 
@@ -258,7 +324,7 @@ struct Row {
 [[nodiscard]] Status checksum(Stream &stream, BufferView<float> view, double &result) {
     luisa::vector<float> host(view.size());
     if (host.empty()) { return invalid("checksum view is empty"); }
-    stream << view.copy_to(luisa::span<float>{host}) << synchronize();
+    copy_to_chunked(stream, view, luisa::span<float>{host});
     long double sum = 0.0;
     bool any = false;
     for (size_t i = 0u; i < host.size(); ++i) {
@@ -274,18 +340,28 @@ struct Row {
     return Status::success();
 }
 
+[[nodiscard]] bool is_compute_roof_arm(luisa::string_view arm) noexcept {
+    return arm == "gemm-dgrad" || arm == "gemm-wgrad" || arm == "attn-gated-bwd" ||
+           arm == "gdn-recurrent-bwd" || arm == "loss-ce-lm-head-bwd" || arm == "step-bench";
+}
+
 void emit_row(const Options &o, const Row &row, std::FILE *csv) {
     const double tflops = row.median_ms > 0.0 ? row.flops / (row.median_ms * 1e9) : 0.0;
     const double gbs = row.median_ms > 0.0 ? row.bytes / (row.median_ms * 1e6) : 0.0;
-    const double roof = o.bandwidth > 0.0 ? 100.0 * gbs / o.bandwidth : 0.0;
+    const double dram_roof = o.bandwidth > 0.0 ? 100.0 * gbs / o.bandwidth : 0.0;
+    const double peak = o.precision == ComputePrecision::bf16 ? o.peak_bf16_tflops : o.peak_fp32_tflops;
+    const double compute_roof = peak > 0.0 && row.flops > 0.0 ? 100.0 * tflops / peak : 0.0;
+    const bool use_compute = is_compute_roof_arm(row.arm) && row.flops > 0.0 && peak > 0.0;
+    const double roof = use_compute ? compute_roof : dram_roof;
     std::printf("%-24s %-42s min=%9.4f ms median=%9.4f p95=%9.4f TFLOP/s=%9.3f GB/s=%9.3f roof=%7.3f%% tok/s=%10.3f vram=%9.3fMiB checksum=%.9g\n",
                 row.arm.c_str(), row.shape.c_str(), row.min_ms, row.median_ms, row.p95_ms,
                 tflops, gbs, roof, row.tokens_per_sec, row.vram_bytes / 1048576.0, row.checksum);
     if (csv != nullptr) {
-        std::fprintf(csv, "%s,%s,%s,%s,%s,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+        std::fprintf(csv, "%s,%s,%s,%s,%s,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%s\n",
                      o.backend.c_str(), o.tier.c_str(), o.device_tag.c_str(), row.arm.c_str(), row.shape.c_str(),
                      row.min_ms, row.median_ms, row.p95_ms, tflops, gbs, roof, row.tokens_per_sec,
-                     row.vram_bytes / 1048576.0, row.checksum);
+                     row.vram_bytes / 1048576.0, row.checksum, dram_roof, compute_roof,
+                     use_compute ? "compute" : (o.bandwidth > 0.0 ? "dram" : "uncalibrated"));
         std::fflush(csv);
     }
 }
@@ -331,10 +407,10 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
 }
 
 [[nodiscard]] Status bench_gemm(Device &device, Stream &stream, const Options &o, std::FILE *csv) {
-    auto dgrad_f32 = device.compile(kernels::make_gemm_dgrad_f32_kernel());
-    auto dgrad_bf16 = device.compile(kernels::make_gemm_dgrad_bf16_kernel());
-    auto wgrad = device.compile(kernels::make_gemm_wgrad_f32_kernel());
-    constexpr uint32_t shapes[][3] = {{64u, 2560u, 2560u}, {64u, 9216u, 2560u}};
+    TrainGemmExecutor executor;
+    if (auto status = executor.create(device); !status.ok()) { return status; }
+    constexpr uint32_t shapes[][3] = {{64u, 2560u, 2560u}, {64u, 9216u, 2560u},
+                                      {256u, 9216u, 2560u}};
     for (const auto &s : shapes) {
         const uint32_t M = s[0], N = s[1], K = s[2];
         const size_t xn = static_cast<size_t>(M) * K, yn = static_cast<size_t>(M) * N, wn = static_cast<size_t>(N) * K;
@@ -352,37 +428,32 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         if (o.precision == ComputePrecision::bf16) { wp = packed_ring.packed_bf16(wn, K, N, 0x3000u + N); }
         else { wf = ring.random(wn, 0x3000u + N, 0.04f); }
         if (o.precision == ComputePrecision::bf16 && wp.empty()) { return invalid("failed to pack BF16 GEMM benchmark weights"); }
-        const uint32_t dx_cb = ceil_div(K, 16u);
-        const uint64_t dx_threads = static_cast<uint64_t>(ceil_div(M, 16u)) * dx_cb * 256u;
-        const uint64_t dw_threads = static_cast<uint64_t>(ceil_div(N, 16u)) * dx_cb * 256u;
         char shape[128];
         std::snprintf(shape, sizeof(shape), "M%u_N%u_K%u_%s", M, N, K, o.precision == ComputePrecision::bf16 ? "bf16" : "fp32");
         const double flops = 2.0 * M * N * K;
         if (auto status = measure(device, stream, o, csv, "gemm-dgrad", shape, replicas, flops, bytes + xn * 4u,
             [&](uint32_t r) -> Status {
-                return launch(stream, dx_threads, 256u, [&](uint gx, uint gy) {
-                    return o.precision == ComputePrecision::bf16
-                               ? dgrad_bf16(dy[r], wp[r], dx[r], M, N, K, dx_cb, 0u).dispatch(gx, gy)
-                               : dgrad_f32(dy[r], wf[r], dx[r], M, N, K, dx_cb, 0u).dispatch(gx, gy);
-                });
+                ParamComputeView weights;
+                weights.storage = o.precision == ComputePrecision::bf16 ? WeightStorage::bf16_packed : WeightStorage::f32_dense;
+                if (o.precision == ComputePrecision::bf16) { weights.packed = wp[r]; }
+                else { weights.f32 = wf[r]; }
+                return executor.dgrad(stream, dy[r], weights, dx[r], M, N, K, false);
             }, [&](uint32_t r) { return dx[r]; }); !status.ok()) { return status; }
         if (auto status = measure(device, stream, o, csv, "gemm-wgrad", shape, replicas, flops, bytes + wn * 4u,
             [&](uint32_t r) -> Status {
-                return launch(stream, dw_threads, 256u, [&](uint gx, uint gy) {
-                    return wgrad(dy[r], x[r], dw[r], M, N, K, dx_cb, 0u).dispatch(gx, gy);
-                });
+                return executor.wgrad(stream, dy[r], x[r], dw[r], M, N, K, o.precision, false);
             }, [&](uint32_t r) { return dw[r]; }); !status.ok()) { return status; }
     }
     return Status::success();
 }
 
 [[nodiscard]] Status bench_attention(Device &device, Stream &stream, const Options &o, std::FILE *csv) {
-    auto fwd = device.compile(kernels::make_attn_gated_train_fwd_kernel());
-    auto gate_bwd = device.compile(kernels::make_attn_gate_and_d_bwd_kernel());
-    auto dq_bwd = device.compile(kernels::make_attn_dq_bwd_kernel());
-    auto dkdv_bwd = device.compile(kernels::make_attn_dk_dv_bwd_kernel());
+    TrainAttnExecutor executor;
+    if (auto status = executor.create(device); !status.ok()) { return status; }
     constexpr uint32_t qh = 16u, kvh = 4u, hd = 256u;
-    for (uint32_t S : {128u, 256u}) {
+    luisa::vector<uint32_t> lengths{128u, 256u};
+    if (o.seq_len != 128u && o.seq_len != 256u) { lengths.emplace_back(o.seq_len); }
+    for (uint32_t S : lengths) {
         const size_t qn = static_cast<size_t>(S) * qh * hd, kn = static_cast<size_t>(S) * kvh * hd;
         const uint64_t bytes = (7ull * qn + 3ull * kn + 5ull * S * qh) * 4u;
         const auto replicas = replica_count(bytes);
@@ -404,10 +475,10 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         auto dv = ring.output(kn);
         auto docs = ints.constant(S, 0);
         for (uint32_t r = 0u; r < replicas; ++r) {
-            if (auto status = launch(stream, static_cast<uint64_t>(S) * qh * 128u, 128u, [&](uint gx, uint gy) {
-                    return fwd(q[r], k[r], v[r], gate[r], docs[r], norm_out[r], o_raw[r], lse[r],
-                               S, qh, kvh, hd, 1.0f / std::sqrt(static_cast<float>(hd)), 1u).dispatch(gx, gy);
-                }); !status.ok()) { return status; }
+            if (auto status = executor.forward(stream, q[r], k[r], v[r], gate[r], docs[r],
+                                                norm_out[r], o_raw[r], lse[r], S, qh, kvh, hd,
+                                                1.0f / std::sqrt(static_cast<float>(hd)), 1u,
+                                                o.precision); !status.ok()) { return status; }
         }
         stream << synchronize();
         const double flops = 8.0 * S * S * qh * hd;
@@ -415,23 +486,18 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         std::snprintf(shape, sizeof(shape), "S%u_qh%u_kvh%u_hd%u", S, qh, kvh, hd);
         if (auto status = measure(device, stream, o, csv, "attn-gated-bwd", shape, replicas, flops, bytes,
             [&](uint32_t r) -> Status {
-                if (auto s = launch(stream, static_cast<uint64_t>(S) * qh * 128u, 128u, [&](uint gx, uint gy) {
-                        return gate_bwd(dout[r], gate[r], o_raw[r], dor[r], dgate[r], row_d[r], S, qh, hd).dispatch(gx, gy);
-                    }); !s.ok()) { return s; }
-                if (auto s = launch(stream, static_cast<uint64_t>(S) * qh * 128u, 128u, [&](uint gx, uint gy) {
-                        return dq_bwd(q[r], k[r], v[r], dor[r], lse[r], docs[r], row_d[r], dq[r], S, qh, kvh, hd,
-                                      1.0f / std::sqrt(static_cast<float>(hd)), 1u).dispatch(gx, gy);
-                    }); !s.ok()) { return s; }
-                return launch(stream, static_cast<uint64_t>(S) * kvh * 128u, 128u, [&](uint gx, uint gy) {
-                    return dkdv_bwd(q[r], k[r], v[r], dor[r], lse[r], docs[r], row_d[r], dk[r], dv[r], S, qh, kvh, hd,
-                                    1.0f / std::sqrt(static_cast<float>(hd)), 1u).dispatch(gx, gy);
-                });
+                return executor.backward(stream, q[r], k[r], v[r], gate[r], dout[r], docs[r],
+                                          o_raw[r], lse[r], dor[r], dgate[r], row_d[r], dq[r], dk[r], dv[r],
+                                          S, qh, kvh, hd, 1.0f / std::sqrt(static_cast<float>(hd)), 1u,
+                                          o.precision);
             }, [&](uint32_t r) { return dq[r]; }); !status.ok()) { return status; }
     }
     return Status::success();
 }
 
 [[nodiscard]] Status bench_gdn(Device &device, Stream &stream, const Options &o, std::FILE *csv) {
+    luisa::qwen::train::TrainGdnExecutor gdn_executor;
+    if (auto status = gdn_executor.create(device); !status.ok()) { return status; }
     auto conv_fwd = device.compile(kernels::make_gdn_conv1d_train_fwd_kernel());
     auto conv_dsrc = device.compile(kernels::make_gdn_conv1d_bwd_dsrc_kernel());
     auto conv_partial = device.compile(kernels::make_gdn_conv1d_bwd_dw_partial_kernel());
@@ -441,16 +507,15 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
     auto gates_partial = device.compile(kernels::make_gdn_gates_bwd_dparam_partial_kernel());
     auto gates_reduce = device.compile(kernels::make_gdn_gates_bwd_dparam_reduce_kernel());
     auto qk_bwd = device.compile(kernels::make_gdn_qk_norm_bwd_kernel());
-    auto rec_fwd = device.compile(kernels::make_gdn_recurrent_train_fwd_kernel());
-    auto rec_bwd = device.compile(kernels::make_gdn_recurrent_bwd_kernel());
-    auto rec_reduce = device.compile(kernels::make_gdn_recurrent_reduce_qk_kernel());
     auto norm_fwd = device.compile(kernels::make_gdn_gated_norm_train_fwd_kernel());
     auto norm_dx = device.compile(kernels::make_gdn_gated_norm_bwd_dx_dz_kernel());
     auto norm_partial = device.compile(kernels::make_gdn_gated_norm_bwd_dw_partial_kernel());
     auto norm_reduce = device.compile(kernels::make_gdn_gated_norm_bwd_dw_reduce_kernel());
     constexpr uint32_t vh = 32u, qkh = 16u, hd = 128u, conv_k = 4u;
     constexpr uint32_t qkn = qkh * hd, vn = vh * hd, qkv_n = 2u * qkn + vn;
-    for (uint32_t S : {128u, 256u}) {
+    luisa::vector<uint32_t> lengths{128u, 256u};
+    if (o.seq_len != 128u && o.seq_len != 256u) { lengths.emplace_back(o.seq_len); }
+    for (uint32_t S : lengths) {
         char shape[96];
         std::snprintf(shape, sizeof(shape), "S%u_vh%u_qkh%u_hd%u", S, vh, qkh, hd);
         // Depthwise causal convolution + SiLU backward and deterministic dW reduction.
@@ -579,22 +644,16 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
             auto dq = ring.output(qn);
             auto dk = ring.output(qn);
             for (uint32_t r = 0u; r < replicas; ++r) {
-                if (auto s = launch(stream, static_cast<uint64_t>(vh) * 128u, 128u, [&](uint gx, uint gy) {
-                        return rec_fwd(q[r], k[r], v[r], beta[r], g[r], initial[r], docs[r], chunk_states[r], rec_out[r], final_state[r],
-                                       S, vh, qkh, hd, chunks, kernels::kGdnChunkSize, 1u).dispatch(gx, gy);
-                    }); !s.ok()) { return s; }
+                if (auto s = gdn_executor.forward(stream, q[r], k[r], v[r], beta[r], g[r], initial[r],
+                                                  docs[r], chunk_states[r], rec_out[r], final_state[r],
+                                                  S, vh, qkh, hd, 1u); !s.ok()) { return s; }
             }
             stream << synchronize();
             if (auto status = measure(device, stream, o, csv, "gdn-recurrent-bwd", shape, replicas, 0.0, bytes,
                 [&](uint32_t r) -> Status {
-                    if (auto s = launch(stream, static_cast<uint64_t>(vh) * 128u, 128u, [&](uint gx, uint gy) {
-                            return rec_bwd(q[r], k[r], v[r], beta[r], g[r], docs[r], dout[r], chunk_states[r], scratch_dec[r], scratch_ds[r],
-                                           dq_vh[r], dk_vh[r], dv[r], dbeta[r], dg[r], di[r], S, vh, qkh, hd,
-                                           chunks, kernels::kGdnChunkSize, 1u).dispatch(gx, gy);
-                        }); !s.ok()) { return s; }
-                    return launch(stream, qn, 256u, [&](uint gx, uint gy) {
-                        return rec_reduce(dq_vh[r], dk_vh[r], dq[r], dk[r], S, vh, qkh, hd).dispatch(gx, gy);
-                    });
+                    return gdn_executor.backward(stream, q[r], k[r], v[r], beta[r], g[r], docs[r],
+                        dout[r], chunk_states[r], scratch_dec[r], scratch_ds[r], dq_vh[r], dk_vh[r],
+                        dv[r], dbeta[r], dg[r], di[r], dq[r], dk[r], S, vh, qkh, hd, 1u);
                 }, [&](uint32_t r) { return dv[r]; }); !status.ok()) { return status; }
         }
         // Per-head RMSNorm before SiLU(z), including deterministic dGamma.
@@ -650,7 +709,8 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
     auto embed_scan = device.compile(kernels::make_embed_radix_scan_kernel());
     auto embed_scatter = device.compile(kernels::make_embed_radix_scatter_kernel());
     auto embed_segments = device.compile(kernels::make_embed_find_segments_kernel());
-    auto embed_add = device.compile(kernels::make_embed_segmented_scatter_add_kernel());
+            auto embed_add = device.compile(kernels::make_embed_segmented_scatter_add_kernel());
+        auto embed_single = device.compile(kernels::make_embed_sort_and_segments_single_block_kernel());
     {
         const size_t n = static_cast<size_t>(M) * H;
         const uint32_t blocks = ceil_div(M, 16u);
@@ -721,6 +781,7 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
     }
     {
         constexpr uint32_t V = 16384u;
+        const bool fused_opt = query_runtime_switches().fused_opt && M <= 4096u;
         const size_t dout_n = static_cast<size_t>(M) * H, table_n = static_cast<size_t>(V) * H;
         constexpr uint32_t blocks = ceil_div(M, 256u);
         const uint64_t bytes = (dout_n + table_n) * 4u + 20ull * M * 4u;
@@ -739,6 +800,16 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         auto seg_token = uints.output(M), seg_id = uints.output(M), num_seg = uints.output(1u);
         if (auto status = measure(device, stream, o, csv, "embed-bwd", "M256_H2560_V16384", replicas, 0.0, bytes,
             [&](uint32_t r) -> Status {
+                if (fused_opt) {
+                    if (auto s = launch(stream, 256u, 256u, [&](uint gx, uint gy) {
+                            return embed_single(ids[r], keys0[r], vals0[r], seg_start[r], seg_end[r],
+                                                seg_token[r], seg_id[r], num_seg[r], M).dispatch(gx, gy);
+                        }); !s.ok()) { return s; }
+                    return launch(stream, dout_n, 256u, [&](uint gx, uint gy) {
+                        return embed_add(vals0[r], seg_start[r], seg_end[r], seg_token[r], num_seg[r], dout[r], dw[r],
+                                         M, H, 0u, V, 0u).dispatch(gx, gy);
+                    });
+                }
                 if (auto s = launch(stream, M, 256u, [&](uint gx, uint gy) {
                         return embed_init(ids[r], keys0[r], vals0[r], M).dispatch(gx, gy);
                     }); !s.ok()) { return s; }
@@ -788,8 +859,11 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
     if (o.precision == ComputePrecision::bf16) { wp = packed.packed_bf16(wn, H, V, 0x8300u); }
     else { wf = ring.random(wn, 0x8300u, 0.02f); }
     if (o.precision == ComputePrecision::bf16 && wp.empty()) { return invalid("failed to pack BF16 LM-head weights"); }
+    TrainGemmExecutor executor;
+    if (auto status = executor.create(device); !status.ok()) { return status; }
     CrossEntropyLoss ce;
     if (auto status = ce.create(device); !status.ok()) { return status; }
+    ce.set_gemm_hooks(executor.make_lm_head_hooks(o.precision));
     char shape[96];
     std::snprintf(shape, sizeof(shape), "M%u_H%u_V%u_%s", M, H, V, o.precision == ComputePrecision::bf16 ? "bf16" : "fp32");
     return measure(device, stream, o, csv, "loss-ce-lm-head-bwd", shape, replicas, 6.0 * M * H * V, bytes,
@@ -807,19 +881,41 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
 [[nodiscard]] Status bench_optimizer(Device &device, Stream &stream, const Options &o, std::FILE *csv) {
     constexpr uint32_t N = 16u * 1024u * 1024u;
     constexpr uint32_t grad_blocks = ceil_div(N, 4096u);
+    const bool fused = query_runtime_switches().fused_opt;
     auto norm_partial = device.compile(kernels::make_grad_norm_sq_partial_kernel());
     auto norm_final = device.compile(kernels::make_grad_norm_finalize_kernel());
-    auto adamw = device.compile(kernels::make_adamw_step_kernel(false, false));
-    auto adamw8 = device.compile(kernels::make_adamw_8bit_step_kernel(false, false));
-    auto sgd = device.compile(kernels::make_sgd_step_kernel(true, false, false, false));
+    auto norm_partial4 = device.compile(kernels::make_grad_norm_sq_partial_vec4_kernel());
+    auto norm_final_dev = device.compile(kernels::make_grad_norm_finalize_dev_kernel());
+    auto adamw = device.compile(kernels::make_adamw_step_kernel(false, false, false));
+    auto adamw8 = device.compile(kernels::make_adamw_8bit_step_kernel(false, false, false));
+    auto sgd = device.compile(kernels::make_sgd_step_kernel(true, false, false, false, false));
+    auto adamw4 = device.compile(kernels::make_adamw_step_vec4_kernel(false, false, false, true));
+    auto adamw8_4 = device.compile(kernels::make_adamw_8bit_step_vec4_kernel(false, false, false, true));
+    auto sgd4 = device.compile(kernels::make_sgd_step_vec4_kernel(true, false, false, false, false, true));
+    auto make_steps = [&](Ring<float> &ring, float max_norm) {
+        auto views = ring.output(8u);
+        const std::array<float, 8u> values{1e-3f, 0.1f, 0.001f, 1.0f, max_norm, 1.0f, 0.0f, 0.0f};
+        for (auto view : views) { stream << view.copy_from(luisa::span<const float>{values.data(), values.size()}); }
+        stream << synchronize();
+        return views;
+    };
     {
-        const auto replicas = replica_count(static_cast<uint64_t>(N) * 5u);
+        const auto replicas = replica_count(static_cast<uint64_t>(N) * 4u);
         Ring<float> ring{device, stream, replicas};
         auto grad = ring.random(N, 0x9100u, 0.01f);
         auto partial = ring.output(grad_blocks);
         auto stats = ring.output(2u);
-        if (auto status = measure(device, stream, o, csv, "grad-norm", "16M_params_64MiB", replicas, 0.0, static_cast<double>(N) * 5u,
+        auto steps = make_steps(ring, 1.0f);
+        if (auto status = measure(device, stream, o, csv, "grad-norm", fused ? "16M_params_64MiB_slab" : "16M_params_64MiB_scalar", replicas, 0.0, static_cast<double>(N) * 4u,
             [&](uint32_t r) -> Status {
+                if (fused) {
+                    if (auto s = launch(stream, static_cast<uint64_t>(grad_blocks) * 256u, 256u, [&](uint gx, uint gy) {
+                            return norm_partial(grad[r], partial[r], N, 0u, 4096u).dispatch(gx, gy);
+                        }); !s.ok()) { return s; }
+                    return launch(stream, 256u, 256u, [&](uint gx, uint gy) {
+                        return norm_final_dev(partial[r], stats[r], steps[r], grad_blocks).dispatch(gx, gy);
+                    });
+                }
                 if (auto s = launch(stream, static_cast<uint64_t>(grad_blocks) * 256u, 256u, [&](uint gx, uint gy) {
                         return norm_partial(grad[r], partial[r], N, 0u, 4096u).dispatch(gx, gy);
                     }); !s.ok()) { return s; }
@@ -829,7 +925,7 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
             }, [&](uint32_t r) { return stats[r]; }); !status.ok()) { return status; }
     }
     {
-        const auto replicas = replica_count(static_cast<uint64_t>(N) * 24u);
+        const auto replicas = replica_count(static_cast<uint64_t>(N) * 28u);
         Ring<float> ring{device, stream, replicas};
         Ring<uint32_t> uints{device, stream, replicas};
         auto master = ring.random(N, 0x9200u, 0.1f);
@@ -837,34 +933,22 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         auto m1 = ring.constant(N, 0.0f);
         auto m2 = ring.constant(N, 0.0f);
         auto stats = ring.constant(2u, 1.0f);
-        auto compute = ring.output(N);
-        auto dummy = uints.constant(1u, 0u);
-        if (auto status = measure(device, stream, o, csv, "adamw", "16M_params_64MiB", replicas, 0.0, static_cast<double>(N) * 20u,
+        auto dummy_f = ring.output(4u);
+        auto dummy_u = uints.constant(2u, 0u);
+        auto steps = make_steps(ring, 1.0f);
+        if (auto status = measure(device, stream, o, csv, "adamw", fused ? "16M_params_inplace_vec4" : "16M_params_inplace_scalar", replicas, 0.0, static_cast<double>(N) * 28u,
             [&](uint32_t r) -> Status {
-                return launch(stream, (static_cast<uint64_t>(N) + 1u) / 2u, 256u, [&](uint gx, uint gy) {
-                    return adamw(master[r], m1[r], m2[r], grad[r], stats[r], compute[r], dummy[r], N,
+                if (fused) {
+                    return launch(stream, N / 4u, 256u, [&](uint gx, uint gy) {
+                        return adamw4(master[r].as<float4>(), m1[r].as<float4>(), m2[r].as<float4>(),
+                                      grad[r].as<float4>(), stats[r], steps[r], dummy_f[r].as<float4>(),
+                                      dummy_u[r].as<uint2>(), N / 4u, 0.9f, 0.999f,
+                                      1e-8f, 0.01f, 0.0f, 0.0f, 0.0f).dispatch(gx, gy);
+                    });
+                }
+                return launch(stream, N / 2u, 256u, [&](uint gx, uint gy) {
+                    return adamw(master[r], m1[r], m2[r], grad[r], stats[r], dummy_f[r], dummy_u[r], N,
                                  1e-3f, 0.9f, 0.999f, 0.1f, 0.001f, 1e-8f, 0.01f).dispatch(gx, gy);
-                });
-            }, [&](uint32_t r) { return master[r]; }); !status.ok()) { return status; }
-    }
-    {
-        const auto replicas = replica_count(static_cast<uint64_t>(N) * 20u);
-        Ring<float> ring{device, stream, replicas};
-        Ring<uint32_t> uints{device, stream, replicas};
-        auto master = ring.random(N, 0x9400u, 0.1f);
-        auto grad = ring.random(N, 0x9500u, 0.01f);
-        auto m1 = uints.constant((N + 3u) / 4u, 0u);
-        auto m2 = uints.constant((N + 3u) / 4u, 0u);
-        auto scale1 = ring.constant(grad_blocks == 0u ? 1u : ceil_div(N, 256u), 0.0f);
-        auto scale2 = ring.constant(ceil_div(N, 256u), 0.0f);
-        auto stats = ring.constant(2u, 1.0f);
-        auto compute = ring.output(N);
-        auto dummy = uints.constant(1u, 0u);
-        if (auto status = measure(device, stream, o, csv, "adamw-8bit", "16M_params_64MiB", replicas, 0.0, static_cast<double>(N) * 8u,
-            [&](uint32_t r) -> Status {
-                return launch(stream, static_cast<uint64_t>(ceil_div(N, 256u)) * 256u, 256u, [&](uint gx, uint gy) {
-                    return adamw8(master[r], m1[r], m2[r], scale1[r], scale2[r], grad[r], stats[r], compute[r], dummy[r], N,
-                                  1e-3f, 0.9f, 0.999f, 0.1f, 0.001f, 1e-8f, 0.01f).dispatch(gx, gy);
                 });
             }, [&](uint32_t r) { return master[r]; }); !status.ok()) { return status; }
     }
@@ -872,16 +956,54 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         const auto replicas = replica_count(static_cast<uint64_t>(N) * 16u);
         Ring<float> ring{device, stream, replicas};
         Ring<uint32_t> uints{device, stream, replicas};
+        auto master = ring.random(N, 0x9400u, 0.1f);
+        auto grad = ring.random(N, 0x9500u, 0.01f);
+        auto m1 = uints.constant(N / 4u, 0u);
+        auto m2 = uints.constant(N / 4u, 0u);
+        auto scale1 = ring.constant(N / 256u, 0.0f);
+        auto scale2 = ring.constant(N / 256u, 0.0f);
+        auto stats = ring.constant(2u, 1.0f);
+        auto dummy_f = ring.output(4u);
+        auto dummy_u = uints.constant(2u, 0u);
+        auto steps = make_steps(ring, 1.0f);
+        if (auto status = measure(device, stream, o, csv, "adamw-8bit", fused ? "16M_params_inplace_vec4" : "16M_params_inplace_scalar", replicas, 0.0, static_cast<double>(N) * 16u,
+            [&](uint32_t r) -> Status {
+                if (fused) {
+                    return launch(stream, static_cast<uint64_t>(N / 256u) * 64u, 64u, [&](uint gx, uint gy) {
+                        return adamw8_4(master[r].as<float4>(), m1[r], m2[r], scale1[r], scale2[r],
+                                        grad[r].as<float4>(), stats[r], steps[r], dummy_f[r].as<float4>(),
+                                        dummy_u[r].as<uint2>(), N / 256u, 0.9f, 0.999f,
+                                        1e-8f, 0.01f, 0.0f, 0.0f, 0.0f).dispatch(gx, gy);
+                    });
+                }
+                return launch(stream, N, 256u, [&](uint gx, uint gy) {
+                    return adamw8(master[r], m1[r], m2[r], scale1[r], scale2[r], grad[r], stats[r], dummy_f[r], dummy_u[r], N,
+                                  1e-3f, 0.9f, 0.999f, 0.1f, 0.001f, 1e-8f, 0.01f).dispatch(gx, gy);
+                });
+            }, [&](uint32_t r) { return master[r]; }); !status.ok()) { return status; }
+    }
+    {
+        const auto replicas = replica_count(static_cast<uint64_t>(N) * 20u);
+        Ring<float> ring{device, stream, replicas};
+        Ring<uint32_t> uints{device, stream, replicas};
         auto master = ring.random(N, 0x9600u, 0.1f);
         auto grad = ring.random(N, 0x9700u, 0.01f);
         auto momentum = ring.constant(N, 0.0f);
         auto stats = ring.constant(2u, 1.0f);
-        auto compute = ring.output(N);
-        auto dummy = uints.constant(1u, 0u);
-        if (auto status = measure(device, stream, o, csv, "sgd", "16M_params_64MiB", replicas, 0.0, static_cast<double>(N) * 12u,
+        auto dummy_f = ring.output(4u);
+        auto dummy_u = uints.constant(2u, 0u);
+        auto steps = make_steps(ring, 1.0f);
+        if (auto status = measure(device, stream, o, csv, "sgd", fused ? "16M_params_inplace_vec4" : "16M_params_inplace_scalar", replicas, 0.0, static_cast<double>(N) * 20u,
             [&](uint32_t r) -> Status {
-                return launch(stream, (static_cast<uint64_t>(N) + 1u) / 2u, 256u, [&](uint gx, uint gy) {
-                    return sgd(master[r], momentum[r], grad[r], stats[r], compute[r], dummy[r], N,
+                if (fused) {
+                    return launch(stream, N / 4u, 256u, [&](uint gx, uint gy) {
+                        return sgd4(master[r].as<float4>(), momentum[r].as<float4>(), grad[r].as<float4>(),
+                                    stats[r], steps[r], dummy_f[r].as<float4>(), dummy_u[r].as<uint2>(),
+                                    N / 4u, 0.0f, 0.9f, 0.01f, 0u).dispatch(gx, gy);
+                    });
+                }
+                return launch(stream, N / 2u, 256u, [&](uint gx, uint gy) {
+                    return sgd(master[r], momentum[r], grad[r], stats[r], dummy_f[r], dummy_u[r], N,
                                1e-3f, 0.9f, 0.01f, 1u).dispatch(gx, gy);
                 });
             }, [&](uint32_t r) { return master[r]; }); !status.ok()) { return status; }
@@ -904,6 +1026,32 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
     g.gdn_head_dim = 32u;
     g.conv_kernel = 4u;
     g.full_attention_interval = 2u;
+    g.q_proj_n = 2u * g.q_heads * g.head_dim;
+    g.kv_proj_n = g.kv_heads * g.head_dim;
+    g.o_proj_k = g.q_heads * g.head_dim;
+    g.gdn_qkv_n = (2u * g.gdn_qk_heads + g.gdn_v_heads) * g.gdn_head_dim;
+    g.gdn_z_n = g.gdn_v_heads * g.gdn_head_dim;
+    g.gdn_gate_n = g.gdn_v_heads;
+    g.gdn_out_k = g.gdn_v_heads * g.gdn_head_dim;
+    g.context_length = 8192u;
+    return g;
+}
+
+[[nodiscard]] Qwen35Geometry step_geometry_4b_slice(uint32_t vocab_override) {
+    Qwen35Geometry g;
+    g.hidden = 2560u;
+    g.layers = 4u;
+    g.ffn = 9216u;
+    g.vocab = vocab_override != 0u ? vocab_override : 62080u;
+    g.q_heads = 16u;
+    g.kv_heads = 4u;
+    g.head_dim = 256u;
+    g.rope_dims = 64u;
+    g.gdn_qk_heads = 16u;
+    g.gdn_v_heads = 32u;
+    g.gdn_head_dim = 128u;
+    g.conv_kernel = 4u;
+    g.full_attention_interval = 4u;
     g.q_proj_n = 2u * g.q_heads * g.head_dim;
     g.kv_proj_n = g.kv_heads * g.head_dim;
     g.o_proj_k = g.q_heads * g.head_dim;
@@ -947,11 +1095,11 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
                                                           entry.dims[0], entry.dims[1], 0u, words, scales);
                 !status.ok()) { return status; }
             tensor.packed = device.create_buffer<uint32_t>(words.size());
-            stream << tensor.packed.copy_from(luisa::span<const uint32_t>{words}) << synchronize();
+            copy_from_chunked(stream, tensor.packed.view(), luisa::span<const uint32_t>{words});
         } else {
             tensor.storage = WeightStorage::f32_dense;
             tensor.f32 = device.create_buffer<float>(values.size());
-            stream << tensor.f32.copy_from(luisa::span<const float>{values}) << synchronize();
+            copy_from_chunked(stream, tensor.f32.view(), luisa::span<const float>{values});
         }
         tensors.emplace_back(std::move(tensor));
     }
@@ -960,17 +1108,21 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
 }
 
 [[nodiscard]] Status bench_step(Device &device, Stream &stream, const Options &o, std::FILE *csv) {
-    const auto geometry = step_geometry();
+    const bool is_4b_slice = o.model_tier == "4b-slice";
+    auto geometry = is_4b_slice ? step_geometry_4b_slice(o.vocab) : step_geometry();
+    if (!is_4b_slice && o.vocab != 0u) { geometry.vocab = o.vocab; }
     QwenDeviceWeights weights;
     if (auto status = make_step_weights(device, stream, geometry, o.precision, weights); !status.ok()) { return status; }
     TrainingConfig cfg;
     cfg.precision.compute = o.precision;
-    cfg.optimizer_kind = o.optimizer;
+    cfg.optimizer_kind = is_4b_slice && !o.optimizer_explicit ? OptimizerKind::adamw_8bit : o.optimizer;
     cfg.micro_batch_size = o.batch_size;
     cfg.seq_len = o.seq_len;
     cfg.accum_steps = 1u;
-    cfg.grad_checkpointing = o.grad_ckpt;
-    cfg.flush_layers = 1u;
+    cfg.grad_checkpointing = o.grad_ckpt_explicit ? o.grad_ckpt : is_4b_slice;
+    cfg.flush_layers = is_4b_slice ? 4u : 0u;
+    // Trainer chooses the LM-head chunk from the 64 MiB scratch target,
+    // clamped to [16,128] rows and rounded down to a multiple of 16.
     cfg.grad_clip = 1.0f;
     cfg.adamw.lr = 1e-4f;
     cfg.scheduler.kind = SchedulerKind::constant;
@@ -1010,7 +1162,7 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         if (entry.dims.size() == 2u && entry.role != QwenTensorRole::gdn_conv1d) { active += entry.element_count; }
     }
     const double tokens = static_cast<double>(o.batch_size) * o.seq_len;
-    double flops = (o.grad_ckpt ? 8.0 : 6.0) * active * tokens;
+    double flops = (cfg.grad_checkpointing ? 8.0 : 6.0) * active * tokens;
     for (uint32_t layer = 0u; layer < geometry.layers; ++layer) {
         if (is_full_attention_layer(geometry, layer)) {
             flops += 6.0 * o.batch_size * o.seq_len * o.seq_len * geometry.q_heads * geometry.head_dim;
@@ -1019,19 +1171,27 @@ void emit_row(const Options &o, const Row &row, std::FILE *csv) {
         }
     }
     char shape[256];
-    std::snprintf(shape, sizeof(shape), "S%u_B%u_%s_%s_ckpt%u_H256_F512_V1024", o.seq_len, o.batch_size,
+    std::snprintf(shape, sizeof(shape), "S%u_B%u_%s_%s_ckpt%u_%s_L%u_H%u_F%u_V%u", o.seq_len, o.batch_size,
                   o.precision == ComputePrecision::bf16 ? "bf16" : "fp32",
-                  o.optimizer == OptimizerKind::adamw_8bit ? "adamw8" : "adamw", o.grad_ckpt ? 1u : 0u);
+                  cfg.optimizer_kind == OptimizerKind::adamw_8bit ? "adamw8" : "adamw", cfg.grad_checkpointing ? 1u : 0u,
+                  is_4b_slice ? "4b_slice" : "mini", geometry.layers, geometry.hidden, geometry.ffn, geometry.vocab);
     Row step_row;
     if (auto status = measure(device, stream, o, csv, "step-bench", shape, 1u, flops, 0.0,
         [&](uint32_t) -> Status { return trainer.train_step(batch, &progress); },
         [&](uint32_t) { return trainer.parameters().entries().back().master_f32; },
         tokens, progress.vram_bytes, &step_row); !status.ok()) { return status; }
     const double tier_peak = o.tier == "t16" ? 100.0 : (o.tier == "t32" ? 200.0 : 400.0);
+    const double calibrated_peak = o.precision == ComputePrecision::bf16 ? o.peak_bf16_tflops : o.peak_fp32_tflops;
+    const double reference_peak = calibrated_peak > 0.0 ? calibrated_peak : tier_peak;
     const double achieved_tflops = step_row.median_ms > 0.0 ? flops / (step_row.median_ms * 1e9) : 0.0;
-    const double mfu = 100.0 * achieved_tflops / tier_peak;
-    std::printf("step FLOP model=%.9g FLOPs; median achieved=%.6f TFLOP/s; reference-only MFU at %s=%.3f%% (tier reference %.1f TFLOP/s, not a calibrated hardware measurement)\n",
-                flops, achieved_tflops, o.tier.c_str(), mfu, tier_peak);
+    const double mfu = 100.0 * achieved_tflops / reference_peak;
+    std::printf("step FLOP model=%.9g FLOPs; median achieved=%.6f TFLOP/s; MFU=%.3f%% (reference %.1f TFLOP/s, %s)\n",
+                flops, achieved_tflops, mfu, reference_peak,
+                calibrated_peak > 0.0 ? "calibrated peak" : "tier placeholder, not calibrated");
+    if (is_4b_slice) {
+        std::printf("4b-slice projected 32-layer full-4B step: median=%.4f ms (layer-dominated 8x projection from %.4f ms)\n",
+                    step_row.median_ms * 8.0, step_row.median_ms);
+    }
     return Status::success();
 }
 
@@ -1054,7 +1214,7 @@ int main(int argc, char **argv) {
     if (!options.csv.empty()) {
         csv = std::fopen(options.csv.c_str(), "wb");
         if (csv == nullptr) { std::fprintf(stderr, "cannot open CSV: %s\n", options.csv.c_str()); return 2; }
-        std::fputs("backend,tier,device_tag,arm,shape,min_ms,median_ms,p95_ms,tflops,gb_s,roof_pct,tokens_per_sec,vram_mib,checksum\n", csv);
+        std::fputs("backend,tier,device_tag,arm,shape,min_ms,median_ms,p95_ms,tflops,gb_s,roof_pct,tokens_per_sec,vram_mib,checksum,dram_roof_pct,compute_roof_pct,roof_kind\n", csv);
     }
     Context context{argv[0]};
     auto device = context.create_device(options.backend.c_str());

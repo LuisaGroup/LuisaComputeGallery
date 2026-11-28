@@ -3281,3 +3281,65 @@ A/B kill-switches). Sequential release benchmarks (`scripts/benchmark_qwen.py --
     CUDA (585/585), VK (414/414), DX12 (245/245); `test_qwen_native_attention` CUDA (149/149), VK (247/247),
     DX12 (82/82); `test_qwen_native_gdn` CUDA (114/114); `test_qwen_mtp` CUDA (36/36); `test_qwen_kv_cache`
     CUDA/VK (174/174); `test_qwen_caps` CUDA (25/25), VK (186/186); `example_qwen --backend vk --vk-dot4x8` PASS.
+
+---
+
+## Training Subsystem (`example_qwen_train` / `lc-example-qwen-train`)
+
+An opt-in, PyTorch-aligned supervised fine-tuning subsystem for the Qwen3.5 hybrid architecture lives under `src/qwen/train/` (`lc-example-qwen-train` static library + `example_qwen_train` CLI). It is **compiled out by default** (`gallery_enable_qwen_train=false` / `GALLERY_ENABLE_QWEN_TRAIN=OFF`), keeping `lc-example-qwen` and `example_qwen.exe` strictly isolated (**0** `luisa::qwen::train::` symbols in `example_qwen.exe`, zero modifications to `src/qwen/qwen/` or `src/qwen/example_qwen.cpp`).
+
+### Capabilities & Verification Status (Milestones M0–M5 Complete)
+
+- **Portable zero-atomic DSL backward & optimizer suite** (CUDA + Vulkan native XIR-to-SPIR-V with `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1`, 0 Vulkan Validation Layer errors):
+  - Linear `dgrad`/`wgrad` (FP32 & BF16), RMSNorm, partial NeoX RoPE + interleaved Q/gate prepare, causal GQA gated attention, complete Gated DeltaNet chain (causal depthwise conv1d+SiLU, `A_log` gates, QK L2 norm, chunk-checkpointed delta-rule recurrence with `vh % qk_heads` pairing, gated RMSNorm), SwiGLU, chunked LM-head + fused cross-entropy (`ignore_index=-100`, `label_smoothing`), deterministic 8-pass radix-segmented tied embedding backward, device-resident global grad-norm clipping, fused AdamW, 256-element blockwise 8-bit AdamW, and SGD/Nesterov.
+- **Training orchestration, data & checkpointing**:
+  - `Trainer` with activation checkpointing, gradient accumulation, `requires_grad` subset masking, WDDM TDR `flush_layers` batching, `QWEN_TRAIN_DISABLE=1` kill-switch, and zero-overhead static-macro profiler (`QWEN_TRAIN_ENABLE_PROFILE=0` compiles away all `ProfileContext::` symbols).
+  - Host data pipeline (`dataset.h/.cpp`): `.txt`, `.jsonl` (including multi-turn ChatML assistant-only `-100` masking), mmap `.bin`/`.idx`, SplitMix64 deterministic shuffle, sample packing with `position_ids`/`doc_ids`/`cu_seqlens` (zero cross-document leakage in both Full Attention and GDN), and async prefetch `DataLoader`.
+  - Atomic streamed checkpoints (`checkpoint.h/.cpp`): `manifest.json` with FNV-1a-64 preflight verification, sharded HuggingFace `.safetensors` weights, and 16 MiB-streamed `optim-*.bin` optimizer state.
+- **Verification gates passed (RTX 4080 SUPER, CUDA & strict Vulkan XIR)**:
+  - Host unit suites: `test_qwen_train_config` (98/98), `test_qwen_train_scheduler` (197/197), `test_qwen_train_registry` (4,940/4,940), `test_qwen_train_ref_bwd` (581/581 FP64 central finite-diff), `test_qwen_train_dataset` (864/864).
+  - Device suites (both CUDA and VK `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1`): `test_qwen_train_ops` (196/196), `test_qwen_train_blocks` (179/179: analytical vs finite-diff across all 27 roles, checkpointing parity, accumulation parity, packed doc isolation), `test_qwen_train_e2e` (29/29 default + 4/4 `--soak`: 64-sample overfit loss `0.00918` in FP32 & BF16, 0-ULP bit-exact resume, 0-byte VRAM drift across 100 steps and 10 Trainer lifetimes).
+  - **L4 PyTorch 2.14.0+cu126 parity (10 steps, `accum=2`, all 27 tensor roles)**:
+    - FP32 (CUDA & VK): step-1 loss rel diff `0.0`, step-10 loss rel diff `9.79e-8`, grad cosine `1.000000`, final weight `max_rel <= 2.9e-6`.
+    - BF16 (CUDA & VK): step-1 loss rel diff `0.0`, step-10 loss rel diff `<= 7.2e-6`, grad cosine `>= 0.9999985`, final weight `max_rel <= 2.5e-3`.
+  - **Cross-backend CUDA ↔ VK parity & checkpoint portability (20 steps)**: loss rel diff `0.0`, weight cosine `>= 0.99999999999997` (`max_rel = 1.30e-6`), CUDA→VK and VK→CUDA mid-run checkpoint resume `max_rel = 1.28e-6`, intra-backend determinism **0 differing bytes**.
+
+### Current Training Performance vs PyTorch (M5 Portable DSL Baseline)
+
+Measured sequentially on **NVIDIA GeForce RTX 4080 SUPER (16 GiB, driver `621.40`, release builds)** against **PyTorch `2.14.0+cu126`** (`benchmark_qwen_train` vs inline PyTorch CUDA benchmark; Vulkan runs with `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1`). The current M5 engine is **100% portable SIMT DSL** (no Tensor Core / cooperative-matrix backward GEMMs, FlashAttention-2 backward, or chunked WY GDN backward yet).
+
+#### End-to-End Training Step (2-Layer Hybrid Mini-Qwen: `1×GDN + 1×Attn`, `H=256, F=512, V=1024, B=1, AdamW`)
+
+| Workload | Luisa CUDA (DSL) | Luisa VK (XIR) | PyTorch 2.14 CUDA Eager (Hybrid) | PyTorch 2.14 CUDA (2×Attn Ref, no GDN loop) | Luisa CUDA vs PyTorch |
+|---|---:|---:|---:|---:|---:|
+| `S=256, FP32` | **6.49 ms** (39,449 tok/s) | **8.37 ms** (30,600 tok/s) | 268.57 ms (953 tok/s) | 8.97 ms (28,548 tok/s) | **41.4× faster** (vs hybrid eager) / **1.38× faster** (vs 2×Attn) |
+| `S=256, BF16` | **6.53 ms** (39,187 tok/s) | **7.57 ms** (33,819 tok/s) | 269.75 ms (949 tok/s) | — | **41.3× faster** (vs hybrid eager) |
+| `S=512, FP32` | **13.02 ms** (39,313 tok/s) | **15.81 ms** (32,387 tok/s) | 546.61 ms (937 tok/s) | — | **42.0× faster** (vs hybrid eager) |
+
+*Note on the hybrid step ratio*: PyTorch eager executes the GDN token recurrence as a Python loop over `S` steps (`~247 ms` at `S=256`), whereas LuisaCompute runs it inside a single compiled GPU kernel (`13.6 ms` at 4B width). Even against PyTorch's pure-Attention 2-layer baseline (`8.97 ms`, no GDN Python loop), both Luisa CUDA (`6.49 ms`) and Luisa Vulkan XIR (`8.37 ms`) are faster at small scale due to low C++ command-list dispatch overhead.
+
+#### Isolated 4B-Scale Operator Micro-Benchmarks (Median Wall Time)
+
+At full Qwen3.5-4B tensor dimensions (`H=2560, F=9216, hd=256, gdn_vh=32, gdn_hd=128`), performance splits cleanly into **memory-bound/fused operators** (where portable DSL already matches or beats PyTorch) and **compute-bound GEMM / Attention / LM-head operators** (where PyTorch cuBLAS Tensor Cores and SDPA lead until post-M5 optimizations land):
+
+| Operator (4B Shape) | Luisa CUDA (DSL) | Luisa VK (XIR) | PyTorch 2.14 CUDA | Luisa CUDA vs PyTorch |
+|---|---:|---:|---:|---:|
+| `grad-norm` (`16M` params, 64 MiB) | **0.0597 ms** | **0.1008 ms** | 0.2407 ms | **4.03× faster** |
+| `rmsnorm-bwd` (`M=256, H=2560`) | **0.0398 ms** | 0.0956 ms | 0.0625 ms (bwd-only) | **1.57× faster** |
+| `embed-bwd` (`M=256, H=2560, V=16384`) | **0.1973 ms** | 0.6401 ms | 0.2883 ms (bwd-only) | **1.46× faster** |
+| `swiglu-bwd` (`M=256, F=9216`) | **0.0783 ms** | 0.1175 ms | 0.0890 ms (bwd-only) | **1.14× faster** |
+| `adamw` (`16M` params, 64 MiB) | **0.8495 ms** | **0.9257 ms** | 0.8990 ms (`fused=True`) / 2.2471 ms (`fused=False`) | **1.06× faster** (`fused`) / **2.65×** (`unfused`) |
+| `adamw-8bit` (`16M` params, 64 MiB) | **0.7415 ms** | **0.8117 ms** | — | 4× smaller optimizer state |
+| `gdn-recurrent-bwd` (`S=256, vh=32, qkh=16, hd=128`) | **13.60 ms** (bwd) | **17.33 ms** (bwd) | 247.41 ms (eager fwd+bwd) | **~18× faster** vs PyTorch eager (needs chunked WY/UT for 4B scale) |
+| `attn-gated-bwd` (`S=256, qh=16, kvh=4, hd=256`) | 2.164 ms (FP32) | 1.959 ms (FP32) | 0.430 ms (FP32) / 0.391 ms (BF16) | **5.0× slower** (FP32) / **5.5×** (BF16) |
+| `gemm-dgrad` (`M=64, N=9216, K=2560`) | 1.202 ms (FP32) / 1.149 ms (BF16) | 0.973 ms (FP32) / 0.804 ms (BF16) | 0.173 ms (FP32) / 0.0765 ms (BF16 TC) | **6.9× slower** (FP32) / **15.0×** (BF16 TC) |
+| `gemm-wgrad` (`M=64, N=9216, K=2560`) | 1.276 ms (FP32) / 1.273 ms (BF16) | 1.039 ms (FP32) / 0.973 ms (BF16) | 0.172 ms (FP32) / 0.1066 ms (BF16 TC) | **7.4× slower** (FP32) / **11.9×** (BF16 TC) |
+| `loss-ce-lm-head-bwd` (`M=64, H=2560, V=16384`) | 112.57 ms (FP32) / 34.14 ms (BF16) | 109.63 ms (FP32) / 33.88 ms (BF16) | 1.049 ms (FP32) / 0.719 ms (BF16) | **107× slower** (FP32) / **47.5×** (BF16) |
+
+*Methodology note*: `benchmark_qwen_train` cycles `>= 64 MiB` slab-backed replica rings to keep L2 cold across iterations, whereas the PyTorch micro-benchmarks reuse a single tensor allocation per operator (warmer L2). Rows labeled `bwd-only` measure PyTorch `.backward()` alone; `loss-ce-lm-head-bwd` and `gdn-recurrent-bwd` PyTorch timings include forward+backward (and PyTorch GDN uses an eager Python recurrence rather than FlashLinearAttention/Triton).
+
+**Key Takeaways & Next Optimization Priorities** (see `train_plan/06-optimization.md` for the full staged plan):
+1. **Immediate 20–100× LM-Head Fix (P1)**: `loss-ce-lm-head-bwd` currently uses an untiled 1-thread-per-output loop and a redundant 2-pass forward; switching to a single-pass valid-token pre-count + tiled/tensor-core GEMM removes the largest 4B bottleneck immediately.
+2. **Tensor-Core / CoopMat Backward GEMMs (P2)**: Closing the 7–15× gap vs cuBLAS by adding CUDA `mma.sync` and Vulkan `GL_KHR_cooperative_matrix` `dgrad`/`wgrad` kernels and reusing existing inference forward GEMMs.
+3. **Chunked WY/UT GDN Backward (P3) & FlashAttention-2 Backward (P4)**: Cutting 4B-scale GDN recurrence (`13.6 ms -> <= 1.5 ms` @ `S=256`) and attention backward (`2.16 ms -> <= 0.45 ms`) to match or beat PyTorch across all 32 layers.
+4. **Launch Reduction & Graph Replay (P5) + 4B LoRA on 16 GiB (P6)**: Multi-tensor slab AdamW (eliminating ~1,200 launches/step), single-block embedding radix sort, `CudaGraphExt`/`VulkanReplayExt` (closing the Vulkan small-kernel dispatch floor), and LoRA/QLoRA adapters for full Qwen3.5-4B fine-tuning within `<= 12 GiB` VRAM.

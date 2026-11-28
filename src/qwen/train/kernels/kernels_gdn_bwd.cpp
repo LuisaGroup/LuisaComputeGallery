@@ -131,6 +131,36 @@ TrainGdnConvDwReduceKernel make_gdn_conv1d_bwd_dw_reduce_kernel() noexcept {
     return kernel;
 }
 
+TrainGdnConvDwFusedKernel make_gdn_conv1d_bwd_dw_fused_kernel() noexcept {
+    TrainGdnConvDwFusedKernel kernel = [](BufferFloat src, BufferFloat u, BufferInt doc_ids,
+                                          BufferFloat dy, BufferFloat dw, Var<uint> tokens,
+                                          Var<uint> channels, Var<uint> kernel_size,
+                                          Var<uint> use_doc_ids, Var<uint> accumulate) noexcept {
+        set_block_size(kThreads, 1u, 1u);
+        set_name("qwen_train_gdn_conv1d_bwd_dw_fused");
+        const auto count = channels * kernel_size;
+        const auto index = detail::linear_id();
+        $if (index < count & kernel_size > 0u) {
+            const auto c = index / kernel_size;
+            const auto j = index % kernel_size;
+            Var<float> sum = def(0.0f);
+            $for (t, tokens) {
+                $if (t + j + 1u >= kernel_size) {
+                    const auto s = t + j + 1u - kernel_size;
+                    $if (same_document(doc_ids, use_doc_ids, t, s) != 0u) {
+                        const auto ui = t * channels + c;
+                        const auto du = dy.read(ui) * detail::silu_grad(u.read(ui));
+                        sum += du * src.read(s * channels + c);
+                    };
+                };
+            };
+            $if (accumulate != 0u) { sum += dw.read(index); };
+            dw.write(index, sum);
+        };
+    };
+    return kernel;
+}
+
 TrainGdnGatesFwdKernel make_gdn_gates_train_fwd_kernel() noexcept {
     TrainGdnGatesFwdKernel kernel = [](BufferFloat a, BufferFloat b, BufferFloat a_log,
                                        BufferFloat dt_bias, BufferFloat beta, BufferFloat g,
@@ -213,6 +243,44 @@ TrainGdnGatesDparamReduceKernel make_gdn_gates_bwd_dparam_reduce_kernel() noexce
                 $if (accumulate != 0u) { sum += d_a_log.read(h); };
                 d_a_log.write(h, sum);
             };
+        };
+    };
+    return kernel;
+}
+
+TrainGdnGatesBwdFusedKernel make_gdn_gates_bwd_fused_kernel() noexcept {
+    TrainGdnGatesBwdFusedKernel kernel = [](BufferFloat a, BufferFloat b, BufferFloat a_log,
+                                            BufferFloat dt_bias, BufferFloat d_beta, BufferFloat d_g,
+                                            BufferFloat da, BufferFloat db, BufferFloat g,
+                                            BufferFloat d_a_log, BufferFloat d_dt_bias,
+                                            Var<uint> tokens, Var<uint> heads,
+                                            Var<float> threshold, Var<uint> accumulate) noexcept {
+        set_block_size(kThreads, 1u, 1u);
+        set_name("qwen_train_gdn_gates_bwd_fused");
+        // One lane per head writes da/db and reduces d_dt_bias/d_a_log in
+        // ascending token order with zero cross-thread global-memory hazards.
+        $for (h, thread_x(), heads, kThreads) {
+            const auto neg_exp_a = -exp(a_log.read(h));
+            const auto dtb = dt_bias.read(h);
+            Var<float> sum_dt = def(0.0f);
+            Var<float> sum_a = def(0.0f);
+            $for (t, tokens) {
+                const auto i = t * heads + h;
+                const auto bt = detail::sigmoid(b.read(i));
+                db.write(i, d_beta.read(i) * bt * (1.0f - bt));
+                const auto av = a.read(i) + dtb;
+                const auto sig_av = ite(av > threshold, 1.0f, detail::sigmoid(av));
+                const auto da_v = d_g.read(i) * neg_exp_a * sig_av;
+                da.write(i, da_v);
+                sum_dt += da_v;
+                sum_a += d_g.read(i) * g.read(i);
+            };
+            $if (accumulate != 0u) {
+                sum_dt += d_dt_bias.read(h);
+                sum_a += d_a_log.read(h);
+            };
+            d_dt_bias.write(h, sum_dt);
+            d_a_log.write(h, sum_a);
         };
     };
     return kernel;

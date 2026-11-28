@@ -94,6 +94,11 @@ void expect_same_config(const TrainingConfig& a, const TrainingConfig& b)
     expect(a.label_smoothing == b.label_smoothing);
     expect(a.ignore_index == b.ignore_index);
     expect(a.grad_checkpointing == b.grad_checkpointing);
+    expect(a.selective_checkpointing == b.selective_checkpointing);
+    expect(a.lora.enabled == b.lora.enabled);
+    expect(a.lora.rank == b.lora.rank);
+    expect(a.lora.alpha == b.lora.alpha);
+    expect(a.lora.target_mask == b.lora.target_mask);
     expect(a.pack_sequences == b.pack_sequences);
     expect(a.seed == b.seed);
     expect(a.log_interval == b.log_interval);
@@ -162,7 +167,7 @@ static auto test_qwen_train_config_registration = [] {
         expect(rejects([] { TrainingConfig c; c.scheduler.total_steps = 0; return c; }()));
         expect(rejects([] { TrainingConfig c; c.scheduler.min_lr_ratio = 1.1; return c; }()));
         expect(rejects([] { TrainingConfig c; c.label_smoothing = 1.0f; return c; }()));
-        expect(rejects([] { TrainingConfig c; c.flush_layers = 0; return c; }()));
+        expect(!rejects([] { TrainingConfig c; c.flush_layers = 0; return c; }()));
         expect(rejects([] { TrainingConfig c; c.precision.master_weights = ComputePrecision::bf16; return c; }()));
         expect(rejects([] { TrainingConfig c; c.grad_clip = std::numeric_limits<float>::infinity(); return c; }()));
         expect(!TrainingConfig::from_json("{not json").ok());
@@ -183,6 +188,64 @@ static auto test_qwen_train_config_registration = [] {
         }
     };
 
+    "qwen_train_config_lora_selective_json_and_validation"_test = [] {
+        TrainingConfig cfg;
+        cfg.lora.enabled = true;
+        cfg.lora.rank = 24;
+        cfg.lora.alpha = 48.0f;
+        cfg.lora.target_mask = kLoraTargetAttn | kLoraTargetFfn;
+        cfg.selective_checkpointing = true;
+        expect(cfg.validate().ok());
+        auto json = cfg.to_json();
+        expect(json.ok()) << json.status.message;
+        if (json.ok()) {
+            auto parsed = TrainingConfig::from_json(*json.value);
+            expect(parsed.ok()) << parsed.status.message;
+            if (parsed.ok()) { expect_same_config(cfg, *parsed.value); }
+            auto legacy = *json.value;
+            auto lora_key = legacy.find("\"lora\"");
+            auto selective_key = legacy.find("\"selective_checkpointing\"");
+            expect(lora_key != luisa::string::npos && selective_key != luisa::string::npos);
+            if (lora_key != luisa::string::npos && selective_key != luisa::string::npos) {
+                legacy.replace(lora_key, 6, "\"xlora\""); // unknown pre-P6 keys are ignored
+                selective_key = legacy.find("\"selective_checkpointing\"");
+                legacy.replace(selective_key, luisa::string{"\"selective_checkpointing\""}.size(), "\"xselective_checkpointing\"");
+                auto parsed_legacy = TrainingConfig::from_json(legacy);
+                expect(parsed_legacy.ok()) << parsed_legacy.status.message;
+                if (parsed_legacy.ok()) {
+                    expect(!parsed_legacy.value->lora.enabled);
+                    expect(!parsed_legacy.value->selective_checkpointing);
+                }
+            }
+        }
+        expect(![] { TrainingConfig c; c.selective_checkpointing = true; c.grad_checkpointing = false; return c; }().validate().ok());
+        expect(![] { TrainingConfig c; c.lora.enabled = true; c.lora.rank = 0; return c; }().validate().ok());
+        expect(![] { TrainingConfig c; c.lora.enabled = true; c.lora.rank = 257; return c; }().validate().ok());
+        expect(![] { TrainingConfig c; c.lora.enabled = true; c.lora.alpha = 0.0f; return c; }().validate().ok());
+        expect(![] { TrainingConfig c; c.lora.enabled = true; c.lora.alpha = std::numeric_limits<float>::infinity(); return c; }().validate().ok());
+        expect(![] { TrainingConfig c; c.lora.enabled = true; c.lora.target_mask = 0; return c; }().validate().ok());
+        expect(![] { TrainingConfig c; c.lora.enabled = true; c.lora.target_mask = 8; return c; }().validate().ok());
+        auto valid = cfg.to_json();
+        if (valid.ok()) {
+            auto malformed = *valid.value;
+            const luisa::string enabled{"\"enabled\": true"};
+            const auto key = malformed.find(enabled);
+            expect(key != luisa::string::npos);
+            if (key != luisa::string::npos) {
+                malformed.replace(key, enabled.size(), "\"enabled\": 1");
+                expect(!TrainingConfig::from_json(malformed).ok());
+            }
+            auto wrong_type = *valid.value;
+            const auto selective = wrong_type.find("\"selective_checkpointing\": true");
+            expect(selective != luisa::string::npos);
+            if (selective != luisa::string::npos) {
+                wrong_type.replace(selective, luisa::string{"\"selective_checkpointing\": true"}.size(),
+                                   "\"selective_checkpointing\": 1");
+                expect(!TrainingConfig::from_json(wrong_type).ok());
+            }
+        }
+    };
+
     "qwen_train_runtime_switches"_test = [] {
         {
             EnvGuard disable{ "QWEN_TRAIN_DISABLE", "1" };
@@ -195,12 +258,14 @@ static auto test_qwen_train_config_registration = [] {
             EnvGuard   disable{ "QWEN_TRAIN_DISABLE", "0" };
             EnvGuard   deterministic{ "QWEN_TRAIN_DETERMINISTIC", "0" };
             EnvGuard   packed{ "QWEN_TRAIN_PACKED_ATTN", "0" };
+            EnvGuard   fused{ "QWEN_TRAIN_FUSED_OPT", "0" };
+            EnvGuard   graph{ "QWEN_TRAIN_GRAPH", "0" };
             EnvGuard   seq{ "QWEN_TRAIN_SEQ_LEN", "1024" };
             EnvGuard   flush{ "QWEN_TRAIN_FLUSH_LAYERS", "8" };
             const auto switches = query_runtime_switches();
             expect(check_training_enabled().ok());
             expect(!switches.deterministic);
-            expect(!switches.packed_attn);
+            expect(!switches.packed_attn && !switches.fused_opt && !switches.graph_capture);
             expect(switches.seq_len_override == 1024);
             expect(switches.flush_layers_override == 8);
         }

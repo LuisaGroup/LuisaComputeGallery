@@ -110,6 +110,26 @@ TrainRmsNormDwPartialKernel make_rmsnorm_dw_partial_kernel() noexcept {
     return kernel;
 }
 
+TrainRmsNormDwFusedKernel make_rmsnorm_dw_fused_kernel() noexcept {
+    TrainRmsNormDwFusedKernel kernel = [](BufferFloat x, BufferFloat dy, BufferFloat rstd,
+                                          BufferFloat dw, Var<uint> rows, Var<uint> dim,
+                                          Var<uint> accumulate) noexcept {
+        set_block_size(kThreads, 1u, 1u);
+        set_name("qwen_train_rmsnorm_dw_fused");
+        const auto d = detail::linear_id();
+        $if (d < dim) {
+            Var<float> sum = def(0.0f);
+            $for (row, rows) {
+                const auto index = row * dim + d;
+                sum += dy.read(index) * x.read(index) * rstd.read(row);
+            };
+            $if (accumulate != 0u) { sum += dw.read(d); };
+            dw.write(d, sum);
+        };
+    };
+    return kernel;
+}
+
 TrainNormDwReduceKernel make_rmsnorm_dw_reduce_kernel() noexcept {
     TrainNormDwReduceKernel kernel = [](BufferFloat partial, BufferFloat dw, Var<uint> dim,
                                         Var<uint> num_row_blocks, Var<uint> accumulate) noexcept {
@@ -214,6 +234,27 @@ TrainGdnGatedNormDwPartialKernel make_gdn_gated_norm_bwd_dw_partial_kernel() noe
                 };
                 partial.write(block * dim + d, sum);
             };
+        };
+    };
+    return kernel;
+}
+
+TrainGdnGatedNormDwFusedKernel make_gdn_gated_norm_bwd_dw_fused_kernel() noexcept {
+    TrainGdnGatedNormDwFusedKernel kernel = [](BufferFloat o, BufferFloat z, BufferFloat dy,
+                                               BufferFloat rstd, BufferFloat dw,
+                                               Var<uint> rows, Var<uint> dim,
+                                               Var<uint> accumulate) noexcept {
+        set_block_size(kThreads, 1u, 1u);
+        set_name("qwen_train_gdn_gated_norm_dw_fused");
+        $for (d, thread_x(), dim, kThreads) {
+            Var<float> sum = def(0.0f);
+            $for (row, rows) {
+                const auto index = row * dim + d;
+                const auto dn = dy.read(index) * detail::silu(z.read(index));
+                sum += dn * o.read(index) * rstd.read(row);
+            };
+            $if (accumulate != 0u) { sum += dw.read(d); };
+            dw.write(d, sum);
         };
     };
     return kernel;

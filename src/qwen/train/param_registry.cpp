@@ -63,6 +63,102 @@ namespace
     return Status::success();
 }
 
+[[nodiscard]] uint32_t lora_target_bit(QwenTensorRole role) noexcept
+{
+    using R = QwenTensorRole;
+    switch (role)
+    {
+    case R::attn_q:
+    case R::attn_k:
+    case R::attn_v:
+    case R::attn_output:
+        return kLoraTargetAttn;
+    case R::gdn_qkv:
+    case R::gdn_gate:
+    case R::gdn_alpha:
+    case R::gdn_beta:
+    case R::gdn_out:
+        return kLoraTargetGdn;
+    case R::ffn_gate:
+    case R::ffn_up:
+    case R::ffn_down:
+        return kLoraTargetFfn;
+    default:
+        return 0u;
+    }
+}
+
+[[nodiscard]] luisa::string lora_param_name(luisa::string_view base, bool is_b)
+{
+    constexpr luisa::string_view suffix{".weight"};
+    if (base.size() < suffix.size() || base.substr(base.size() - suffix.size()) != suffix) { return {}; }
+    auto result = luisa::string{base.substr(0u, base.size() - suffix.size())};
+    result += is_b ? ".lora_B.weight" : ".lora_A.weight";
+    return result;
+}
+
+[[nodiscard]] Status append_lora_pair(luisa::vector<ParamEntry>& entries, const ParamEntry& base, uint32_t rank)
+{
+    if (base.dims.size() != 2u) { return invalid("LoRA target must be a rank-two [K,N] matrix", base.name); }
+    const auto k = base.dims[0];
+    const auto n = base.dims[1];
+    for (uint32_t side = 0u; side < 2u; ++side)
+    {
+        const bool is_b = side != 0u;
+        ParamEntry entry;
+        entry.role = base.role;
+        entry.layer = base.layer;
+        entry.name = lora_param_name(base.name, is_b);
+        entry.hf_name = lora_param_name(base.hf_name, is_b);
+        if (entry.name.empty() || entry.hf_name.empty()) { return invalid("cannot name LoRA adapter parameter", base.name); }
+        entry.dims = is_b ? luisa::vector<uint64_t>{rank, n} : luisa::vector<uint64_t>{k, rank};
+        if (!checked_element_count(luisa::span<const uint64_t>{entry.dims}, entry.element_count))
+        {
+            return invalid("LoRA adapter element count overflows uint64", entry.name);
+        }
+        entry.requires_grad = true;
+        entry.apply_weight_decay = true;
+        entry.is_lora_param = true;
+        entry.lora_is_b = is_b;
+        entries.emplace_back(std::move(entry));
+    }
+    return Status::success();
+}
+
+[[nodiscard]] uint64_t split_mix64(uint64_t& state) noexcept
+{
+    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31u);
+}
+
+[[nodiscard]] Status initialize_lora(compute::Stream& stream, const ParamEntry& entry, uint64_t seed, size_t entry_index)
+{
+    if (!entry.is_lora_param || !entry.master_f32) { return invalid("LoRA entry has no allocated FP32 master", entry.name); }
+    if (entry.lora_is_b || entry.dims.size() != 2u) { return Status::success(); }
+    constexpr size_t chunk_elements = (16u * 1024u * 1024u) / sizeof(float);
+    const float bound = 1.0f / std::sqrt(static_cast<float>(entry.dims[0]));
+    uint64_t rng = seed ^ (0xd1b54a32d192ed03ULL * static_cast<uint64_t>(entry_index + 1u));
+    luisa::vector<float> host;
+    for (size_t offset = 0u; offset < entry.master_f32.size();)
+    {
+        const size_t count = std::min(chunk_elements, entry.master_f32.size() - offset);
+        host.resize(count);
+        for (auto& value : host)
+        {
+            // Use the high 24 bits for a deterministic binary32 U[0,1) draw.
+            const auto bits = static_cast<uint32_t>(split_mix64(rng) >> 40u);
+            const float unit = static_cast<float>(bits) * (1.0f / 16777216.0f);
+            value = (2.0f * unit - 1.0f) * bound;
+        }
+        stream << entry.master_f32.subview(offset, count).copy_from(luisa::span<const float>{host})
+               << compute::synchronize();
+        offset += count;
+    }
+    return Status::success();
+}
+
 struct Placement {
     uint32_t slab{ kNoParameterSlab };
     uint64_t offset{ 0 };
@@ -126,10 +222,12 @@ template <typename T>
     for (size_t offset = 0; offset < buffer.size();)
     {
         const size_t count = std::min<size_t>(chunk_elements, buffer.size() - offset);
-        stream << buffer.view(offset, count).copy_from(luisa::span<const T>{ zeros.data(), count });
+        // Recycle the bounded CUDA staging allocation before queuing the next
+        // chunk; large arenas otherwise overflow the 64 MiB upload pool.
+        stream << buffer.view(offset, count).copy_from(luisa::span<const T>{ zeros.data(), count })
+               << compute::synchronize();
         offset += count;
     }
-    stream << compute::synchronize();
     return Status::success();
 }
 
@@ -516,129 +614,153 @@ template <typename T>
     }
 
     ParameterArenaPlan plan;
-    auto               vocab_result = plan_vocab_shards(embedding->dims[1], embedding->dims[0], max_storage_buffer_range);
+    auto vocab_result = plan_vocab_shards(embedding->dims[1], embedding->dims[0], max_storage_buffer_range);
     if (!vocab_result.ok()) { return Result<ParameterArenaPlan>::failure(std::move(vocab_result.status)); }
     plan.vocab = std::move(*vocab_result.value);
     plan.entries.resize(entries.size());
-    const bool     opt_adam          = cfg.optimizer_kind == OptimizerKind::adamw || cfg.optimizer_kind == OptimizerKind::adamw_8bit;
-    const bool     opt_8bit          = cfg.optimizer_kind == OptimizerKind::adamw_8bit || (cfg.optimizer_kind == OptimizerKind::adamw && cfg.adamw.blockwise_8bit);
-    const bool     opt_sgd_momentum  = cfg.optimizer_kind == OptimizerKind::sgd && cfg.sgd.momentum != 0.0f;
-    const uint64_t max_fp32_elements = max_slab_bytes / sizeof(float);
+    const bool opt_adam = cfg.optimizer_kind == OptimizerKind::adamw || cfg.optimizer_kind == OptimizerKind::adamw_8bit;
+    const bool opt_8bit = cfg.optimizer_kind == OptimizerKind::adamw_8bit || (cfg.optimizer_kind == OptimizerKind::adamw && cfg.adamw.blockwise_8bit);
+    const bool opt_sgd_momentum = cfg.optimizer_kind == OptimizerKind::sgd && cfg.sgd.momentum != 0.0f;
+    const bool lora_mode = cfg.lora.enabled;
+
+    struct GroupKey {
+        bool trainable;
+        bool weight_decay;
+        bool bf16;
+        bool a_log;
+        [[nodiscard]] bool operator==(const GroupKey&) const noexcept = default;
+    };
+    luisa::vector<GroupKey> groups;
+    auto append_slab = [&](GroupKey key) -> uint32_t {
+        ParameterArenaSlab slab;
+        slab.trainable = key.trainable;
+        slab.apply_weight_decay = key.weight_decay;
+        slab.is_bf16_compute = key.bf16;
+        slab.is_a_log_slab = key.a_log;
+        plan.slabs.emplace_back(slab);
+        groups.emplace_back(key);
+        return static_cast<uint32_t>(plan.slabs.size() - 1u);
+    };
 
     for (size_t i = 0; i < entries.size(); ++i)
     {
-        const auto& entry      = entries[i];
-        auto&       layout     = plan.entries[i];
+        const auto& entry = entries[i];
+        auto& layout = plan.entries[i];
         layout.parameter_index = i;
-        layout.elem_count      = entry.element_count;
-        uint64_t bytes         = 0;
+        layout.elem_count = entry.element_count;
+        uint64_t bytes = 0;
+        const bool allocate_master = !lora_mode || entry.requires_grad || entry.is_a_log_param;
         if (!scale_u64(entry.element_count, sizeof(float), bytes) ||
             !add_u64(plan.total_parameter_elements, entry.element_count, plan.total_parameter_elements) ||
-            !add_u64(plan.master_fp32_bytes, bytes, plan.master_fp32_bytes))
+            (allocate_master && !add_u64(plan.master_fp32_bytes, bytes, plan.master_fp32_bytes)))
         {
             return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "parameter memory total overflows uint64", entry.name);
         }
-        if (entry.requires_grad)
+        if (entry.requires_grad &&
+            (!add_u64(plan.trainable_parameter_elements, entry.element_count, plan.trainable_parameter_elements) ||
+             !add_u64(plan.grad_fp32_bytes, bytes, plan.grad_fp32_bytes)))
         {
-            if (!add_u64(plan.trainable_parameter_elements, entry.element_count, plan.trainable_parameter_elements) ||
-                !add_u64(plan.grad_fp32_bytes, bytes, plan.grad_fp32_bytes))
-            {
-                return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "trainable memory total overflows uint64", entry.name);
-            }
+            return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "trainable memory total overflows uint64", entry.name);
         }
-        if (cfg.precision.compute == ComputePrecision::bf16 && qwen_role_apply_weight_decay(entry.role))
+        // Non-LoRA accounting is intentionally unchanged. In LoRA mode base
+        // compute views are borrowed and LoRA FP32 compute aliases its master,
+        // so neither is a second arena allocation.
+        if (!lora_mode)
         {
-            uint64_t compute_bytes = 0;
-            if (!scale_u64(entry.element_count, sizeof(uint16_t), compute_bytes) ||
-                !add_u64(plan.bf16_compute_bytes, compute_bytes, plan.bf16_compute_bytes))
+            if (cfg.precision.compute == ComputePrecision::bf16 && qwen_role_apply_weight_decay(entry.role))
             {
-                return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "BF16 memory total overflows uint64");
+                uint64_t compute_bytes = 0;
+                if (!scale_u64(entry.element_count, sizeof(uint16_t), compute_bytes) ||
+                    !add_u64(plan.bf16_compute_bytes, compute_bytes, plan.bf16_compute_bytes))
+                {
+                    return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "BF16 memory total overflows uint64");
+                }
             }
-        }
-        else
-        {
-            if (!add_u64(plan.fp32_compute_bytes, bytes, plan.fp32_compute_bytes))
+            else if (!add_u64(plan.fp32_compute_bytes, bytes, plan.fp32_compute_bytes))
             {
                 return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "FP32 compute memory total overflows uint64");
             }
         }
-        if (entry.role == QwenTensorRole::token_embd) { continue; }
-        if (entry.element_count > max_fp32_elements)
-        {
-            return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "one non-embedding parameter exceeds max_slab_bytes", entry.name);
-        }
+        if (entry.role == QwenTensorRole::token_embd || (lora_mode && !allocate_master)) { continue; }
 
-        Placement placement;
-        if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::master_elements, entry.element_count, kParameterAlignmentElements, sizeof(float), max_slab_bytes, placement); !status.ok())
+        const GroupKey key{entry.requires_grad, entry.apply_weight_decay,
+                           !lora_mode && cfg.precision.compute == ComputePrecision::bf16 && qwen_role_apply_weight_decay(entry.role),
+                           entry.is_a_log_param};
+        uint32_t slab_index = kNoParameterSlab;
+        for (size_t n = groups.size(); n > 0u; --n)
         {
-            return Result<ParameterArenaPlan>::failure(std::move(status));
+            if (groups[n - 1u] == key) { slab_index = static_cast<uint32_t>(n - 1u); break; }
         }
-        layout.slab_index  = placement.slab;
-        layout.elem_offset = placement.offset;
+        if (slab_index == kNoParameterSlab) { slab_index = append_slab(key); }
+        auto* slab = &plan.slabs[slab_index];
+        uint64_t offset = 0;
+        const uint64_t alignment = entry.requires_grad ? kAdamW8BitBlockElements : kParameterAlignmentElements;
+        if (!checked_align_up(slab->master_elements, alignment, offset))
+        {
+            return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "parameter arena offset overflows uint64", entry.name);
+        }
+        uint64_t end = 0;
+        if (!checked_add(offset, entry.element_count, end))
+        {
+            return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "parameter arena extent overflows uint64", entry.name);
+        }
+        if (entry.requires_grad && !checked_align_up(end, kAdamW8BitBlockElements, end))
+        {
+            return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "parameter arena padding overflows uint64", entry.name);
+        }
+        uint64_t slab_bytes = 0;
+        bool fits = scale_u64(end, sizeof(float), slab_bytes) && slab_bytes <= max_slab_bytes;
+        if (!fits && slab->master_elements != 0u)
+        {
+            slab_index = append_slab(key);
+            slab = &plan.slabs[slab_index];
+            offset = 0u;
+            end = entry.element_count;
+            if (entry.requires_grad && !checked_align_up(end, kAdamW8BitBlockElements, end))
+            {
+                return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument, "parameter arena padding overflows uint64", entry.name);
+            }
+            fits = scale_u64(end, sizeof(float), slab_bytes) && slab_bytes <= max_slab_bytes;
+        }
+        if (!fits)
+        {
+            return Result<ParameterArenaPlan>::failure(StatusCode::invalid_argument,
+                                                       "one padded non-embedding parameter exceeds max_slab_bytes", entry.name);
+        }
+        layout.slab_index = slab_index;
+        layout.elem_offset = offset;
+        slab->master_elements = end;
         if (!entry.requires_grad) { continue; }
-        if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::grad_elements, entry.element_count, kParameterAlignmentElements, sizeof(float), max_slab_bytes, placement); !status.ok())
-        {
-            return Result<ParameterArenaPlan>::failure(std::move(status));
-        }
-        layout.grad_slab_index  = placement.slab;
-        layout.grad_elem_offset = placement.offset;
+
+        layout.grad_slab_index = slab_index;
+        layout.grad_elem_offset = offset;
+        slab->grad_elements = end;
+        if (key.bf16) { slab->compute_bf16_words = end / 2u; }
+        if (key.a_log) { slab->compute_f32_elements = end; }
         if (opt_adam || opt_sgd_momentum)
         {
-            if (opt_8bit)
-            {
-                if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::opt_m1_elements, packed_byte_word_count(entry.element_count), kAdamW8BitBlockElements / 4u, sizeof(uint32_t), max_slab_bytes, placement); !status.ok())
-                {
-                    return Result<ParameterArenaPlan>::failure(std::move(status));
-                }
-            }
-            else
-            {
-                if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::opt_m1_elements, entry.element_count, kParameterAlignmentElements, sizeof(float), max_slab_bytes, placement); !status.ok())
-                {
-                    return Result<ParameterArenaPlan>::failure(std::move(status));
-                }
-            }
-            layout.opt_m1_slab_index  = placement.slab;
-            layout.opt_m1_elem_offset = placement.offset;
+            layout.opt_m1_slab_index = slab_index;
+            layout.opt_m1_elem_offset = opt_8bit ? offset / 4u : offset;
+            slab->opt_m1_elements = opt_8bit ? end / 4u : end;
         }
         if (opt_adam)
         {
-            if (opt_8bit)
-            {
-                if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::opt_m2_elements, packed_byte_word_count(entry.element_count), kAdamW8BitBlockElements / 4u, sizeof(uint32_t), max_slab_bytes, placement); !status.ok())
-                {
-                    return Result<ParameterArenaPlan>::failure(std::move(status));
-                }
-            }
-            else
-            {
-                if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::opt_m2_elements, entry.element_count, kParameterAlignmentElements, sizeof(float), max_slab_bytes, placement); !status.ok())
-                {
-                    return Result<ParameterArenaPlan>::failure(std::move(status));
-                }
-            }
-            layout.opt_m2_slab_index  = placement.slab;
-            layout.opt_m2_elem_offset = placement.offset;
+            layout.opt_m2_slab_index = slab_index;
+            layout.opt_m2_elem_offset = opt_8bit ? offset / 4u : offset;
+            slab->opt_m2_elements = opt_8bit ? end / 4u : end;
         }
         if (opt_8bit)
         {
-            const uint64_t scales = block_count(entry.element_count);
-            if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::opt_m1_scale_elements, scales, kParameterAlignmentElements, sizeof(float), max_slab_bytes, placement); !status.ok())
-            {
-                return Result<ParameterArenaPlan>::failure(std::move(status));
-            }
-            layout.opt_m1_scale_slab_index = placement.slab;
-            layout.opt_m1_scale_offset     = placement.offset;
-            if (auto status = place_elements(plan.slabs, &ParameterArenaSlab::opt_m2_scale_elements, scales, kParameterAlignmentElements, sizeof(float), max_slab_bytes, placement); !status.ok())
-            {
-                return Result<ParameterArenaPlan>::failure(std::move(status));
-            }
-            layout.opt_m2_scale_slab_index = placement.slab;
-            layout.opt_m2_scale_offset     = placement.offset;
-            uint64_t code_bytes            = 0;
-            uint64_t scale_bytes           = 0;
+            layout.opt_m1_scale_slab_index = slab_index;
+            layout.opt_m2_scale_slab_index = slab_index;
+            layout.opt_m1_scale_offset = offset / kAdamW8BitBlockElements;
+            layout.opt_m2_scale_offset = offset / kAdamW8BitBlockElements;
+            slab->opt_m1_scale_elements = end / kAdamW8BitBlockElements;
+            slab->opt_m2_scale_elements = end / kAdamW8BitBlockElements;
+            uint64_t code_bytes = 0;
+            uint64_t scale_bytes = 0;
             if (!scale_u64(entry.element_count, 2, code_bytes) ||
-                !scale_u64(scales, 2 * sizeof(float), scale_bytes) ||
+                !scale_u64(block_count(entry.element_count), 2 * sizeof(float), scale_bytes) ||
                 !add_u64(plan.optimizer_8bit_bytes, code_bytes, plan.optimizer_8bit_bytes) ||
                 !add_u64(plan.optimizer_scale_fp32_bytes, scale_bytes, plan.optimizer_scale_fp32_bytes))
             {
@@ -647,8 +769,8 @@ template <typename T>
         }
         else
         {
-            const uint64_t states          = opt_adam ? 2u : (opt_sgd_momentum ? 1u : 0u);
-            uint64_t       optimizer_bytes = 0;
+            const uint64_t states = opt_adam ? 2u : (opt_sgd_momentum ? 1u : 0u);
+            uint64_t optimizer_bytes = 0;
             if (!scale_u64(entry.element_count, states * sizeof(float), optimizer_bytes) ||
                 !add_u64(plan.optimizer_fp32_bytes, optimizer_bytes, plan.optimizer_fp32_bytes))
             {
@@ -659,8 +781,8 @@ template <typename T>
 
     if (embedding->requires_grad)
     {
-        uint64_t code_bytes      = 0;
-        uint64_t scale_bytes     = 0;
+        uint64_t code_bytes = 0;
+        uint64_t scale_bytes = 0;
         uint64_t optimizer_bytes = 0;
         if (opt_8bit)
         {
@@ -708,6 +830,24 @@ template <typename T>
     registry._config                   = cfg;
     registry._max_storage_buffer_range = max_storage_buffer_range;
     registry._entries                  = std::move(*inventory.value);
+    if (cfg.lora.enabled)
+    {
+        const auto base_count = registry._entries.size();
+        registry._entries.reserve(base_count * 3u);
+        for (size_t i = 0u; i < base_count; ++i) { registry._entries[i].requires_grad = false; }
+        for (size_t i = 0u; i < base_count; ++i)
+        {
+            const auto& base = registry._entries[i];
+            const auto bit = lora_target_bit(base.role);
+            if (bit != 0u && (cfg.lora.target_mask & bit) != 0u)
+            {
+                if (auto status = append_lora_pair(registry._entries, base, cfg.lora.rank); !status.ok())
+                {
+                    return Result<ParameterRegistry>::failure(std::move(status));
+                }
+            }
+        }
+    }
     auto plan                          = plan_parameter_arena(registry._entries, cfg, max_storage_buffer_range);
     if (!plan.ok()) { return Result<ParameterRegistry>::failure(std::move(plan.status)); }
     registry._plan = std::move(*plan.value);
@@ -734,6 +874,7 @@ template <typename T>
 {
     if (_allocation_failed) { return invalid("parameter registry is fail-closed after an allocation failure"); }
     bool found = false;
+    bool changed = false;
     for (auto& entry : _entries)
     {
         if (entry.role == role && entry.layer == layer)
@@ -748,6 +889,7 @@ template <typename T>
                     return invalid("cannot unfreeze a parameter whose gradient/optimizer storage was not allocated");
                 }
             }
+            changed |= entry.requires_grad != requires_grad;
             entry.requires_grad = requires_grad;
             found               = true;
         }
@@ -755,16 +897,20 @@ template <typename T>
     if (!found) { return Status::error(StatusCode::not_found, "training parameter role/layer not found"); }
     // Freezing after allocation is a dispatch mask: retained storage keeps the
     // arena views stable and lets a later unfreeze resume without reallocating.
+    if (changed) { ++_requires_grad_epoch; }
     return _allocated ? Status::success() : _replan();
 }
 
 [[nodiscard]] Status ParameterRegistry::freeze_all()
 {
     if (_allocation_failed) { return invalid("parameter registry is fail-closed after an allocation failure"); }
+    bool changed = false;
     for (auto& entry : _entries)
     {
+        changed |= entry.requires_grad;
         entry.requires_grad = false;
     }
+    if (changed) { ++_requires_grad_epoch; }
     return _allocated ? Status::success() : _replan();
 }
 
@@ -772,6 +918,7 @@ template <typename T>
 {
     if (_allocation_failed) { return invalid("parameter registry is fail-closed after an allocation failure"); }
     bool found = false;
+    bool changed = false;
     for (auto& entry : _entries)
     {
         if (entry.layer == layer)
@@ -780,12 +927,24 @@ template <typename T>
             {
                 return invalid("cannot unfreeze a layer whose gradient/optimizer storage was not allocated");
             }
+            changed |= !entry.requires_grad;
             entry.requires_grad = true;
             found               = true;
         }
     }
     if (!found) { return Status::error(StatusCode::not_found, "decoder layer not found"); }
+    if (changed) { ++_requires_grad_epoch; }
     return _allocated ? Status::success() : _replan();
+}
+
+[[nodiscard]] bool ParameterRegistry::slab_all_trainable(size_t slab_index) const noexcept
+{
+    if (!_allocated || slab_index >= _plan.slabs.size() || !_plan.slabs[slab_index].trainable) { return false; }
+    for (size_t i = 0; i < _entries.size(); ++i)
+    {
+        if (_plan.entries[i].slab_index == slab_index && !_entries[i].requires_grad) { return false; }
+    }
+    return true;
 }
 
 [[nodiscard]] const ParamEntry* ParameterRegistry::find(luisa::string_view name) const noexcept
@@ -806,6 +965,24 @@ template <typename T>
     return nullptr;
 }
 
+[[nodiscard]] ParamEntry* ParameterRegistry::lora_a(QwenTensorRole role, uint64_t layer) noexcept
+{
+    for (auto& entry : _entries)
+    {
+        if (entry.is_lora_param && !entry.lora_is_b && entry.role == role && entry.layer == layer) { return &entry; }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] ParamEntry* ParameterRegistry::lora_b(QwenTensorRole role, uint64_t layer) noexcept
+{
+    for (auto& entry : _entries)
+    {
+        if (entry.is_lora_param && entry.lora_is_b && entry.role == role && entry.layer == layer) { return &entry; }
+    }
+    return nullptr;
+}
+
 [[nodiscard]] Status ParameterRegistry::allocate_device(compute::Device& device, compute::Stream& stream, const QwenDeviceWeights& weights)
 {
     if (auto status = check_training_enabled(); !status.ok()) { return status; }
@@ -816,9 +993,18 @@ template <typename T>
     const bool opt_sgd_momentum = _config.optimizer_kind == OptimizerKind::sgd && _config.sgd.momentum != 0.0f;
 
     // Validate the complete borrowed-weight contract before making any device
-    // allocation. Quantized FP8/Q8/W4 source formats are deliberately fail-closed.
+    // allocation. Quantized base weights are accepted only as frozen LoRA bases.
     for (const auto& entry : _entries)
     {
+        if (entry.is_lora_param)
+        {
+            if (!_config.lora.enabled || entry.dims.size() != 2u ||
+                (entry.lora_is_b ? entry.dims[0] : entry.dims[1]) != _config.lora.rank)
+            {
+                return invalid("LoRA adapter shape does not match TrainingConfig", entry.name);
+            }
+            continue;
+        }
         const auto* source = weights.find(entry.role, entry.layer);
         if (source == nullptr) { return Status::error(StatusCode::not_found, "borrowed source weight not found", entry.name); }
         if (source->element_count != entry.element_count || source->dims.size() != entry.dims.size() ||
@@ -838,9 +1024,28 @@ template <typename T>
             }
             if (packed_element_count(*source) < (entry.element_count + 1u) / 2u) { return invalid("borrowed BF16 source buffer is too small", entry.name); }
         }
+        else if (_config.lora.enabled && !entry.requires_grad && entry.dims.size() == 2u &&
+                 (source->storage == WeightStorage::q8_0_packed || source->storage == WeightStorage::fp8_packed))
+        {
+            const bool q8 = source->storage == WeightStorage::q8_0_packed;
+            const auto k = entry.dims[0];
+            const auto n = entry.dims[1];
+            const uint32_t group = source->group == 0u ? (q8 ? 32u : 64u) : source->group;
+            if (group != (q8 ? 32u : 64u) || (q8 && k % 32u != 0u) || k % 4u != 0u)
+            {
+                return Status::error(StatusCode::unsupported, "quantized LoRA base has an incompatible K/group layout", entry.name);
+            }
+            const auto expected_gpr = q8 ? k / 32u : (k + 63u) / 64u;
+            const auto gpr = source->groups_per_row == 0u ? expected_gpr : source->groups_per_row;
+            if (gpr != expected_gpr || packed_element_count(*source) < (entry.element_count + 3u) / 4u ||
+                scales_view_of(*source).size() < n * gpr)
+            {
+                return invalid("borrowed quantized source buffer/scale extent is too small", entry.name);
+            }
+        }
         else
         {
-            return Status::error(StatusCode::unsupported, "training supports only F32 and packed BF16 borrowed weights", entry.name);
+            return Status::error(StatusCode::unsupported, "training supports only F32/BF16 weights, or frozen Q8_0/FP8 LoRA bases", entry.name);
         }
     }
 
@@ -851,6 +1056,8 @@ template <typename T>
     {
         ParameterDeviceSlab device_slab;
         if (slab.master_elements != 0) { device_slab.master_f32 = device.create_buffer<float>(slab.master_elements); }
+        if (slab.compute_bf16_words != 0) { device_slab.compute_bf16 = device.create_buffer<uint32_t>(slab.compute_bf16_words); }
+        if (slab.compute_f32_elements != 0) { device_slab.compute_f32 = device.create_buffer<float>(slab.compute_f32_elements); }
         if (slab.grad_elements != 0) { device_slab.grad = device.create_buffer<float>(slab.grad_elements); }
         if (slab.opt_m1_elements != 0)
         {
@@ -881,7 +1088,10 @@ template <typename T>
     for (const auto& spec : _plan.vocab.shards)
     {
         ParameterDeviceShard shard;
-        shard.master_f32 = device.create_buffer<float>(spec.elem_count);
+        if (!_config.lora.enabled || (embedding != nullptr && embedding->requires_grad))
+        {
+            shard.master_f32 = device.create_buffer<float>(spec.elem_count);
+        }
         if (embedding != nullptr && embedding->requires_grad)
         {
             shard.grad = device.create_buffer<float>(spec.elem_count);
@@ -910,19 +1120,39 @@ template <typename T>
         _device_shards.emplace_back(std::move(shard));
     }
 
+    _borrowed_weight_bytes = 0u;
     for (size_t i = 0; i < _entries.size(); ++i)
     {
         auto&       entry       = _entries[i];
         const auto& layout      = _plan.entries[i];
-        const auto* source      = weights.find(entry.role, entry.layer);
-        entry.compute_w.storage = source->storage;
-        if (source->storage == WeightStorage::f32_dense)
+        const QwenDeviceTensor* source = nullptr;
+        if (entry.is_lora_param)
         {
-            entry.compute_w.f32 = source->f32.view(0, static_cast<size_t>(entry.element_count));
+            entry.compute_w.storage = WeightStorage::f32_dense;
         }
         else
         {
-            entry.compute_w.packed = packed_view_of(*source);
+            source = weights.find(entry.role, entry.layer);
+            if (source->storage == WeightStorage::f32_dense) {
+                _borrowed_weight_bytes += source->f32.size() * sizeof(float);
+            } else {
+                _borrowed_weight_bytes += packed_view_of(*source).size() * sizeof(uint32_t);
+                _borrowed_weight_bytes += scales_view_of(*source).size() * sizeof(float);
+            }
+            entry.compute_w.storage = source->storage;
+            if (source->storage == WeightStorage::f32_dense)
+            {
+                entry.compute_w.f32 = source->f32.view(0, static_cast<size_t>(entry.element_count));
+            }
+            else
+            {
+                entry.compute_w.packed = packed_view_of(*source);
+                entry.compute_w.scales = scales_view_of(*source);
+                entry.compute_w.group = source->group == 0u
+                    ? (source->storage == WeightStorage::q8_0_packed ? 32u :
+                       source->storage == WeightStorage::fp8_packed ? 64u : 0u)
+                    : source->group;
+            }
         }
         if (entry.role == QwenTensorRole::token_embd)
         {
@@ -933,7 +1163,7 @@ template <typename T>
                 auto&      device_shard = _device_shards[shard_index];
                 ParamShard shard;
                 shard.spec       = _plan.vocab.shards[shard_index];
-                shard.master_f32 = device_shard.master_f32.view();
+                if (device_shard.master_f32) { shard.master_f32 = device_shard.master_f32.view(); }
                 if (device_shard.grad) { shard.grad = device_shard.grad.view(); }
                 if (device_shard.opt_m1) { shard.opt_m1 = device_shard.opt_m1.view(); }
                 if (device_shard.opt_m2) { shard.opt_m2 = device_shard.opt_m2.view(); }
@@ -945,8 +1175,30 @@ template <typename T>
             }
             continue;
         }
+        if (layout.slab_index == kNoParameterSlab) { continue; }
         auto& master_slab = _device_slabs[layout.slab_index];
         entry.master_f32  = master_slab.master_f32.view(static_cast<size_t>(layout.elem_offset), static_cast<size_t>(entry.element_count));
+        if (entry.requires_grad)
+        {
+            if (entry.is_lora_param)
+            {
+                entry.compute_w.f32 = entry.master_f32;
+            }
+            else if (source->storage == WeightStorage::bf16_packed)
+            {
+                entry.compute_w.packed = master_slab.compute_bf16.view(static_cast<size_t>(layout.elem_offset / 2u),
+                                                                       static_cast<size_t>((entry.element_count + 1u) / 2u));
+            }
+            else if (entry.is_a_log_param)
+            {
+                entry.compute_w.f32 = master_slab.compute_f32.view(static_cast<size_t>(layout.elem_offset),
+                                                                   static_cast<size_t>(entry.element_count));
+            }
+            else
+            {
+                entry.compute_w.f32 = entry.master_f32;
+            }
+        }
         if (entry.requires_grad)
         {
             entry.grad = _device_slabs[layout.grad_slab_index].grad.view(static_cast<size_t>(layout.grad_elem_offset), static_cast<size_t>(entry.element_count));
@@ -979,13 +1231,34 @@ template <typename T>
         }
     }
 
-    for (const auto& entry : _entries)
+    for (auto& slab : _device_slabs)
     {
+        if (auto status = zero_buffer(stream, slab.master_f32); !status.ok()) { return status; }
+        if (auto status = zero_buffer(stream, slab.compute_bf16); !status.ok()) { return status; }
+        if (auto status = zero_buffer(stream, slab.compute_f32); !status.ok()) { return status; }
+    }
+    for (auto& shard : _device_shards)
+    {
+        if (auto status = zero_buffer(stream, shard.master_f32); !status.ok()) { return status; }
+    }
+    for (size_t entry_index = 0u; entry_index < _entries.size(); ++entry_index)
+    {
+        const auto& entry = _entries[entry_index];
+        if (entry.is_lora_param)
+        {
+            if (auto status = initialize_lora(stream, entry, _config.seed, entry_index); !status.ok())
+            {
+                _allocation_failed = true;
+                return status;
+            }
+            continue;
+        }
         const auto* source = weights.find(entry.role, entry.layer);
         if (entry.role == QwenTensorRole::token_embd)
         {
             for (const auto& shard : entry.shards)
             {
+                if (!shard.master_f32) { continue; }
                 if (auto status = initialize_master(stream, *source, entry.role, shard.spec.elem_offset, shard.master_f32, entry.name); !status.ok())
                 {
                     _allocation_failed = true;
@@ -993,10 +1266,25 @@ template <typename T>
                 }
             }
         }
-        else if (auto status = initialize_master(stream, *source, entry.role, 0, entry.master_f32, entry.name); !status.ok())
+        else
         {
-            _allocation_failed = true;
-            return status;
+            if (entry.master_f32)
+            {
+                if (auto status = initialize_master(stream, *source, entry.role, 0, entry.master_f32, entry.name); !status.ok())
+                {
+                    _allocation_failed = true;
+                    return status;
+                }
+            }
+            if (entry.requires_grad && source->storage == WeightStorage::bf16_packed)
+            {
+                const auto words = static_cast<size_t>((entry.element_count + 1u) / 2u);
+                stream << packed_view_of(*source).subview(0u, words).copy_to(entry.compute_w.packed);
+            }
+            else if (entry.requires_grad && entry.is_a_log_param)
+            {
+                stream << source->f32.view(0u, static_cast<size_t>(entry.element_count)).copy_to(entry.compute_w.f32);
+            }
         }
     }
     for (auto& slab : _device_slabs)

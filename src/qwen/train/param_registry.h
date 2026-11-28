@@ -65,6 +65,12 @@ struct ParameterArenaEntry {
 // The byte cap applies independently to every allocation in the slab; grad/opt
 // members are absent when their size is zero.
 struct ParameterArenaSlab {
+    bool trainable{ false };
+    bool apply_weight_decay{ false };
+    bool is_bf16_compute{ false };
+    bool is_a_log_slab{ false };
+    uint64_t compute_bf16_words{ 0 };
+    uint64_t compute_f32_elements{ 0 };
     uint64_t master_elements{ 0 };
     uint64_t grad_elements{ 0 };
     uint64_t opt_m1_elements{ 0 };
@@ -102,6 +108,8 @@ struct ParamComputeView {
     WeightStorage                 storage{ WeightStorage::f32_dense };
     compute::BufferView<float>    f32;
     compute::BufferView<uint32_t> packed;
+    compute::BufferView<float>    scales;
+    uint32_t                      group{0u};
 };
 
 struct ParamShard {
@@ -126,6 +134,8 @@ struct ParamEntry {
     bool                    requires_grad{ true };
     bool                    apply_weight_decay{ false };
     bool                    is_a_log_param{ false };
+    bool                    is_lora_param{ false };
+    bool                    lora_is_b{ false };
 
     // Non-embedding entries use these views. token_embd is represented once,
     // with its state split across `shards` and no unsharded state views.
@@ -142,7 +152,9 @@ struct ParamEntry {
 };
 
 struct ParameterDeviceSlab {
-    compute::Buffer<float>   master_f32;
+    compute::Buffer<float>    master_f32;
+    compute::Buffer<uint32_t> compute_bf16;
+    compute::Buffer<float>    compute_f32;
     compute::Buffer<float>   grad;
     compute::Buffer<float>   opt_m1;
     compute::Buffer<float>   opt_m2;
@@ -199,10 +211,17 @@ public:
     [[nodiscard]] luisa::span<ParamEntry>       entries() noexcept { return _entries; }
     [[nodiscard]] const ParamEntry*             find(luisa::string_view name) const noexcept;
     [[nodiscard]] ParamEntry*                   find(luisa::string_view name) noexcept;
+    [[nodiscard]] ParamEntry*                   lora_a(QwenTensorRole role, uint64_t layer) noexcept;
+    [[nodiscard]] ParamEntry*                   lora_b(QwenTensorRole role, uint64_t layer) noexcept;
     [[nodiscard]] const ParameterArenaPlan&     plan() const noexcept { return _plan; }
     [[nodiscard]] const Qwen35Geometry&         geometry() const noexcept { return _geometry; }
     [[nodiscard]] const TrainingConfig&         config() const noexcept { return _config; }
     [[nodiscard]] bool                          device_allocated() const noexcept { return _allocated; }
+    [[nodiscard]] uint64_t                      borrowed_weight_bytes() const noexcept { return _borrowed_weight_bytes; }
+    [[nodiscard]] uint64_t                      requires_grad_epoch() const noexcept { return _requires_grad_epoch; }
+    [[nodiscard]] bool                          slab_all_trainable(size_t slab_index) const noexcept;
+    [[nodiscard]] ParameterDeviceSlab&          device_slab(size_t slab_index) noexcept { return _device_slabs[slab_index]; }
+    [[nodiscard]] const ParameterDeviceSlab&    device_slab(size_t slab_index) const noexcept { return _device_slabs[slab_index]; }
 
 private:
     [[nodiscard]] Status      _replan();
@@ -217,6 +236,8 @@ private:
     luisa::vector<ParameterDeviceShard> _device_shards;
     bool                                _allocated{ false };
     bool                                _allocation_failed{ false };
+    uint64_t                            _borrowed_weight_bytes{ 0u };
+    uint64_t                            _requires_grad_epoch{ 0 };
 };
 
 } // namespace luisa::qwen::train

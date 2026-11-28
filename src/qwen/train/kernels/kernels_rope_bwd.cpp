@@ -89,6 +89,26 @@ void prepare_dw_partial_row_tile(const BufferFloat &proj, const BufferInt &posit
         partial.write(block * head_dim + d, sum);
     };
 }
+template<bool IsQ>
+void prepare_dw_fused_rows(const BufferFloat &proj, const BufferInt &positions,
+                           const BufferFloat &dout, const BufferFloat &rstd,
+                           const BufferFloat &dw, Var<uint> rows, Var<uint> heads,
+                           Var<uint> head_dim, Var<uint> rope_dim, Var<float> theta,
+                           Var<uint> accumulate) noexcept {
+    $for (d, thread_x(), head_dim, kThreads) {
+        Var<float> sum = def(0.0f);
+        $for (row, rows) {
+            const auto pos = cast<float>(positions.read(row / heads));
+            const auto out_base = row * head_dim;
+            const auto dn = detail::rope_bwd_at(dout, out_base, d, pos, rope_dim, theta);
+            constexpr uint32_t raw_factor = IsQ ? 2u : 1u;
+            const auto raw = proj.read(row * (raw_factor * head_dim) + d);
+            sum += dn * raw * rstd.read(row);
+        };
+        $if (accumulate != 0u) { sum += dw.read(d); };
+        dw.write(d, sum);
+    };
+}
 }// namespace
 
 TrainRopePartialBwdKernel make_rope_partial_bwd_kernel() noexcept {
@@ -195,6 +215,27 @@ TrainAttnPrepareBwdDwPartialKernel make_attn_prepare_bwd_dw_partial_kernel() noe
                                                k_block, tokens * kv_heads, kv_heads, head_dim,
                                                rope_dim, theta, rows_per_tile);
         };
+    };
+    return kernel;
+}
+
+TrainAttnPrepareBwdDwFusedKernel make_attn_prepare_bwd_dw_fused_kernel() noexcept {
+    TrainAttnPrepareBwdDwFusedKernel kernel = [](BufferFloat q_proj, BufferFloat k_proj,
+                                                 BufferInt positions, BufferFloat dq, BufferFloat dk,
+                                                 BufferFloat rstd_q, BufferFloat rstd_k,
+                                                 BufferFloat dq_norm_w, BufferFloat dk_norm_w,
+                                                 Var<uint> tokens, Var<uint> q_heads,
+                                                 Var<uint> kv_heads, Var<uint> head_dim,
+                                                 Var<uint> rope_dim, Var<float> theta,
+                                                 Var<uint> accumulate) noexcept {
+        set_block_size(kThreads, 1u, 1u);
+        set_name("qwen_train_attn_prepare_bwd_dw_fused");
+        prepare_dw_fused_rows<true>(q_proj, positions, dq, rstd_q, dq_norm_w,
+                                    tokens * q_heads, q_heads, head_dim,
+                                    rope_dim, theta, accumulate);
+        prepare_dw_fused_rows<false>(k_proj, positions, dk, rstd_k, dk_norm_w,
+                                     tokens * kv_heads, kv_heads, head_dim,
+                                     rope_dim, theta, accumulate);
     };
     return kernel;
 }

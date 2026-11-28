@@ -60,6 +60,18 @@ struct PrecisionConfig {
     ComputePrecision master_weights{ ComputePrecision::fp32 };
 };
 
+inline constexpr uint32_t kLoraTargetAttn = 1u << 0u;
+inline constexpr uint32_t kLoraTargetGdn  = 1u << 1u;
+inline constexpr uint32_t kLoraTargetFfn  = 1u << 2u;
+inline constexpr uint32_t kLoraTargetAll  = kLoraTargetAttn | kLoraTargetGdn | kLoraTargetFfn;
+
+struct LoraConfig {
+    bool enabled{false};
+    uint32_t rank{16};
+    float alpha{32.0f};
+    uint32_t target_mask{kLoraTargetAll};
+};
+
 struct TrainingConfig {
     OptimizerKind   optimizer_kind{ OptimizerKind::adamw };
     AdamWConfig     adamw{};
@@ -75,11 +87,13 @@ struct TrainingConfig {
     float         label_smoothing{ 0.0f };
     int32_t       ignore_index{ -100 };
     bool          grad_checkpointing{ true };
+    bool          selective_checkpointing{ false };
+    LoraConfig    lora{};
     bool          pack_sequences{ true };
     uint64_t      seed{ 1337 };
     uint32_t      log_interval{ 10 };
     uint32_t      save_interval{ 200 };
-    uint32_t      flush_layers{ 4 };
+    uint32_t      flush_layers{ 4 }; // 0 disables mid-step layer flushes (P5 graph capture).
     luisa::string checkpoint_dir;
 
     [[nodiscard]] Status                        validate() const noexcept;
@@ -101,11 +115,13 @@ struct TrainProgress {
 struct TrainingRuntimeSwitches {
     bool          disable{ false };
     luisa::string precision{ "bf16" };
-    luisa::string attn_bwd{ "naive" };
-    luisa::string gdn_bwd{ "recurrent" };
-    luisa::string gemm_bwd{ "dsl" };
+    luisa::string attn_bwd{ "flash" };
+    luisa::string gdn_bwd{ "chunk_wy" };
+    luisa::string gemm_bwd{ "native" };
     bool          deterministic{ true };
     bool          packed_attn{ true };
+    bool          fused_opt{ true };
+    bool          graph_capture{ true };
     uint32_t      seq_len_override{ 0 };
     uint32_t      flush_layers_override{ 0 };
 };

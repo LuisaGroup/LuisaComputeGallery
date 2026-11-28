@@ -75,6 +75,9 @@ void print_usage() {
         "  --seq-len N --batch-size N --accum-steps N\n"
         "  --grad-clip F --weight-decay F --warmup-steps N --seed N\n"
         "  --no-grad-ckpt --no-pack --flush-layers N\n"
+        "  --selective-ckpt            retain attention pre-FFN state, replay FFN only\n"
+        "  --lora-rank N --lora-alpha F --lora-targets <all|attn|gdn|ffn|csv>\n"
+        "  --q8-0                     upload native GGUF Q8_0 base weights (QLoRA)\n"
         "  --train-layers <csv>        freeze everything except these layer indices\n"
         "  --save-checkpoint <dir> --resume-checkpoint <dir> --save-interval N\n"
         "  --log-interval N --dump-profile <dir>\n"
@@ -237,9 +240,14 @@ struct CliArgs {
     luisa::optional<float> lr;
     luisa::optional<float> grad_clip;
     luisa::optional<float> weight_decay;
+    luisa::optional<uint32_t> lora_rank;
+    luisa::optional<float> lora_alpha;
+    luisa::optional<uint32_t> lora_target_mask;
     luisa::optional<OptimizerKind> optimizer;
     luisa::optional<ComputePrecision> precision;
     bool no_grad_checkpoint{false};
+    bool selective_checkpoint{false};
+    bool q8_0{false};
     bool no_pack{false};
 };
 
@@ -334,7 +342,33 @@ struct CliArgs {
         else if (option == "--lr") { ok = set_float(args.lr); }
         else if (option == "--grad-clip") { ok = set_float(args.grad_clip); }
         else if (option == "--weight-decay") { ok = set_float(args.weight_decay); }
+        else if (option == "--lora-rank") { ok = set_u32(args.lora_rank); }
+        else if (option == "--lora-alpha") { ok = set_float(args.lora_alpha); }
+        else if (option == "--lora-targets") {
+            luisa::string_view text;
+            ok = value(text);
+            if (ok) {
+                uint32_t mask = 0u;
+                size_t begin = 0u;
+                while (begin <= text.size()) {
+                    const auto comma = text.find(',', begin);
+                    const auto end = comma == luisa::string_view::npos ? text.size() : comma;
+                    const auto item = text.substr(begin, end - begin);
+                    if (item == "all" && text.size() == 3u) { mask = kLoraTargetAll; }
+                    else if (item == "attn") { mask |= kLoraTargetAttn; }
+                    else if (item == "gdn") { mask |= kLoraTargetGdn; }
+                    else if (item == "ffn") { mask |= kLoraTargetFfn; }
+                    else { ok = false; break; }
+                    if (comma == luisa::string_view::npos) { break; }
+                    begin = comma + 1u;
+                }
+                if (mask == 0u) { ok = false; }
+                if (ok) { args.lora_target_mask = mask; }
+            }
+        }
         else if (option == "--no-grad-ckpt") { args.no_grad_checkpoint = true; }
+        else if (option == "--selective-ckpt") { args.selective_checkpoint = true; }
+        else if (option == "--q8-0") { args.q8_0 = true; }
         else if (option == "--no-pack") { args.no_pack = true; }
         else if (option == "--optimizer") {
             luisa::string_view text;
@@ -400,6 +434,10 @@ void apply_overrides(const CliArgs &args, TrainingConfig &cfg) {
     if (args.warmup_steps) { cfg.scheduler.warmup_steps = *args.warmup_steps; }
     if (args.seed) { cfg.seed = *args.seed; }
     if (args.no_grad_checkpoint) { cfg.grad_checkpointing = false; }
+    if (args.lora_rank) { cfg.lora.enabled = true; cfg.lora.rank = *args.lora_rank; }
+    if (args.lora_alpha) { cfg.lora.alpha = *args.lora_alpha; }
+    if (args.lora_target_mask) { cfg.lora.target_mask = *args.lora_target_mask; }
+    if (args.selective_checkpoint) { cfg.grad_checkpointing = true; cfg.selective_checkpointing = true; }
     if (args.no_pack) { cfg.pack_sequences = false; }
     if (args.flush_layers) { cfg.flush_layers = *args.flush_layers; }
     if (args.save_interval) { cfg.save_interval = *args.save_interval; }
@@ -462,13 +500,24 @@ struct HostFixtureTensor {
     bool seen{false};
 };
 
+struct HostLoraWeight {
+    luisa::string name;
+    luisa::vector<float> values;
+};
+
 [[nodiscard]] Status load_fixture_weights(Device &device, Stream &stream,
                                           const luisa::filesystem::path &path,
                                           const Qwen35Geometry &geometry,
                                           const TrainingConfig &cfg,
-                                          QwenDeviceWeights &weights) {
-    auto inventory = build_parameter_inventory(geometry);
-    if (!inventory.ok()) { return std::move(inventory.status); }
+                                          QwenDeviceWeights &weights,
+                                          luisa::vector<HostLoraWeight> &lora_initial) {
+    // Building the plan here gives us the exact optional adapter inventory while
+    // keeping QwenDeviceWeights limited to the read-only base model tensors.
+    auto registry = ParameterRegistry::build_plan(geometry, cfg);
+    if (!registry.ok()) { return std::move(registry.status); }
+    const auto entries = registry.value->entries();
+    size_t base_count = 0u, lora_count = 0u;
+    for (const auto &entry : entries) { entry.is_lora_param ? ++lora_count : ++base_count; }
     FileHandle file{open_file(path, false)};
     if (!file) { return io_error("cannot open fixture init_weights.bin", path); }
     std::array<std::byte, 8u> magic{};
@@ -476,27 +525,29 @@ struct HostFixtureTensor {
     if (std::memcmp(magic.data(), "QFIXW001", 8u) != 0) { return invalid("fixture init_weights.bin magic must be QFIXW001"); }
     uint32_t tensor_count = 0u;
     if (auto status = read_u32(file.get(), tensor_count, path); !status.ok()) { return status; }
-    if (tensor_count != inventory.value->size()) { return invalid("fixture tensor count does not match geometry inventory"); }
-    luisa::vector<HostFixtureTensor> host(inventory.value->size());
+    if (tensor_count != base_count && (!cfg.lora.enabled || tensor_count != entries.size())) {
+        return invalid("fixture tensor count does not match the base or base+LoRA inventory");
+    }
+    luisa::vector<HostFixtureTensor> host(entries.size());
     for (uint32_t record = 0u; record < tensor_count; ++record) {
         uint32_t name_length = 0u;
         if (auto status = read_u32(file.get(), name_length, path); !status.ok()) { return status; }
         if (name_length == 0u || name_length > 4096u) { return invalid("fixture tensor name length is invalid"); }
         luisa::string name(name_length, '\0');
         if (auto status = read_exact(file.get(), name.data(), name.size(), path); !status.ok()) { return status; }
-        size_t entry_index = inventory.value->size();
-        for (size_t i = 0u; i < inventory.value->size(); ++i) {
-            const auto &entry = (*inventory.value)[i];
+        size_t entry_index = entries.size();
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            const auto &entry = entries[i];
             if (name == entry.hf_name || name == entry.name) {
-                if (entry_index != inventory.value->size()) { return invalid("ambiguous HF/GGUF fixture tensor name", name); }
+                if (entry_index != entries.size()) { return invalid("ambiguous HF/GGUF fixture tensor name", name); }
                 entry_index = i;
             }
         }
-        if (entry_index == inventory.value->size()) { return invalid("fixture tensor is absent from geometry inventory", name); }
+        if (entry_index == entries.size()) { return invalid("fixture tensor is absent from geometry/LoRA inventory", name); }
         auto &destination = host[entry_index];
         if (destination.seen) { return invalid("duplicate fixture tensor", name); }
         destination.seen = true;
-        destination.entry = &(*inventory.value)[entry_index];
+        destination.entry = &entries[entry_index];
         uint32_t ndims = 0u;
         if (auto status = read_u32(file.get(), ndims, path); !status.ok()) { return status; }
         if (ndims != destination.entry->dims.size()) { return invalid("fixture tensor rank mismatch", name); }
@@ -513,14 +564,30 @@ struct HostFixtureTensor {
         destination.values.resize(static_cast<size_t>(count));
         if (auto status = read_exact(file.get(), destination.values.data(), destination.values.size() * sizeof(float), path); !status.ok()) { return status; }
     }
-    for (const auto &tensor : host) {
-        if (!tensor.seen) { return invalid("fixture is missing a required parameter", tensor.entry == nullptr ? "unknown" : tensor.entry->name); }
+    size_t seen_lora = 0u;
+    lora_initial.clear();
+    for (size_t i = 0u; i < host.size(); ++i) {
+        auto &source = host[i];
+        const auto &entry = entries[i];
+        if (entry.is_lora_param) {
+            if (source.seen) {
+                ++seen_lora;
+                lora_initial.emplace_back(HostLoraWeight{entry.hf_name, std::move(source.values)});
+            }
+            continue; // adapters are initialized into registry masters after Trainer::create
+        }
+        if (!source.seen) { return invalid("fixture is missing a required base parameter", entry.name); }
+    }
+    if (seen_lora != 0u && seen_lora != lora_count) {
+        return invalid("fixture must contain either no LoRA tensors or the complete A/B inventory");
     }
 
     luisa::vector<QwenDeviceTensor> tensors;
-    tensors.reserve(host.size());
-    for (auto &source : host) {
-        const auto &entry = *source.entry;
+    tensors.reserve(base_count);
+    for (size_t i = 0u; i < host.size(); ++i) {
+        auto &source = host[i];
+        const auto &entry = entries[i];
+        if (entry.is_lora_param) { continue; }
         QwenDeviceTensor tensor;
         tensor.role = entry.role;
         tensor.layer = entry.layer;
@@ -617,9 +684,14 @@ struct HostFixtureTensor {
     FileHandle file{open_file(path, true)};
     if (!file) { return io_error("cannot create parameter dump", path); }
     if (auto status = write_exact(file.get(), gradients ? "QFIXG001" : "QFIXW001", 8u, path); !status.ok()) { return status; }
-    if (registry.entries().size() > UINT32_MAX) { return invalid("too many parameters for fixture dump"); }
-    if (auto status = write_u32(file.get(), static_cast<uint32_t>(registry.entries().size()), path); !status.ok()) { return status; }
+    uint64_t dump_count = 0u;
+    for (const auto &entry : registry.entries()) {
+        if (!registry.config().lora.enabled || entry.is_lora_param) { ++dump_count; }
+    }
+    if (dump_count > UINT32_MAX) { return invalid("too many parameters for fixture dump"); }
+    if (auto status = write_u32(file.get(), static_cast<uint32_t>(dump_count), path); !status.ok()) { return status; }
     for (auto &entry : registry.entries()) {
+        if (registry.config().lora.enabled && !entry.is_lora_param) { continue; }
         if (entry.hf_name.size() > UINT32_MAX) { return invalid("parameter name is too long for fixture dump"); }
         if (auto status = write_u32(file.get(), static_cast<uint32_t>(entry.hf_name.size()), path); !status.ok()) { return status; }
         if (auto status = write_exact(file.get(), entry.hf_name.data(), entry.hf_name.size(), path); !status.ok()) { return status; }
@@ -678,6 +750,7 @@ struct StepMetric {
 
 [[nodiscard]] Status apply_layer_mask(Trainer &trainer, luisa::string_view csv) {
     if (csv.empty()) { return Status::success(); }
+    if (trainer.config().lora.enabled) { return invalid("--train-layers cannot be combined with LoRA; use --lora-targets"); }
     if (auto status = trainer.parameters().freeze_all(); !status.ok()) { return status; }
     size_t begin = 0u;
     while (begin < csv.size()) {
@@ -719,14 +792,23 @@ struct StepMetric {
     Qwen35Geometry geometry{};
     if (auto status = load_geometry(fixture_dir / "geometry.json", geometry); !status.ok()) { return status; }
     QwenDeviceWeights weights;
+    luisa::vector<HostLoraWeight> lora_initial;
     if (auto status = load_fixture_weights(device, stream, fixture_dir / "init_weights.bin",
-                                           geometry, cfg, weights);
+                                           geometry, cfg, weights, lora_initial);
         !status.ok()) { return status; }
     luisa::vector<TokenBatch> batches;
     if (auto status = load_fixture_batches(fixture_dir / "batches.bin", cfg, batches); !status.ok()) { return status; }
     auto created = Trainer::create(device, stream, geometry, weights, cfg);
     if (!created.ok()) { return std::move(created.status); }
     auto &trainer = **created.value;
+    for (const auto &initial : lora_initial) {
+        auto *entry = trainer.parameters().find(initial.name);
+        if (entry == nullptr || !entry->is_lora_param || entry->master_f32.size() != initial.values.size()) {
+            return invalid("fixture LoRA tensor does not match the allocated adapter", initial.name);
+        }
+        stream << entry->master_f32.copy_from(luisa::span<const float>{initial.values});
+    }
+    stream << synchronize();
     if (auto status = apply_layer_mask(trainer, args.train_layers); !status.ok()) { return status; }
 
     uint64_t batch_cursor = 0u;
@@ -745,6 +827,11 @@ struct StepMetric {
     bool stopped = false;
     while (!stopped && (cfg.max_steps == 0u || trainer.global_step() < cfg.max_steps)) {
         if (args.stop_after_step && trainer.global_step() >= *args.stop_after_step) { break; }
+#if QWEN_TRAIN_ENABLE_PROFILE
+        // Fixture mode drives the public micro-batch methods directly rather
+        // than train_step, so bracket the equivalent optimizer step explicitly.
+        trainer.profiler().begin_step(trainer.global_step());
+#endif
         if (auto status = trainer.zero_grad(); !status.ok()) { return status; }
         float accumulated_loss = 0.0f;
         for (uint32_t micro = 0u; micro < cfg.accum_steps; ++micro) {
@@ -761,14 +848,18 @@ struct StepMetric {
         }
         TrainProgress progress{};
         if (auto status = trainer.optimizer_step(&progress); !status.ok()) { return status; }
+#if QWEN_TRAIN_ENABLE_PROFILE
+        trainer.profiler().end_step();
+#endif
         progress.loss = accumulated_loss / cfg.accum_steps;
         last_loss = progress.loss;
         metrics.emplace_back(StepMetric{progress.step, progress.loss, progress.lr, progress.grad_norm});
         if (cfg.log_interval != 0u && progress.step % cfg.log_interval == 0u) {
-            std::printf("step=%llu loss=%.9g lr=%.9g grad_norm=%.9g vram=%llu\n",
+            std::printf("step=%llu loss=%.9g lr=%.9g grad_norm=%.9g ms=%.3f tok/s=%.3f vram=%llu (%.3f GiB)\n",
                         static_cast<unsigned long long>(progress.step), progress.loss,
-                        progress.lr, progress.grad_norm,
-                        static_cast<unsigned long long>(progress.vram_bytes));
+                        progress.lr, progress.grad_norm, progress.elapsed_sec * 1000.0,
+                        progress.tokens_per_sec, static_cast<unsigned long long>(progress.vram_bytes),
+                        static_cast<double>(progress.vram_bytes) / 1073741824.0);
         }
         DatasetCursor cursor{};
         cursor.batch_index = batch_cursor;
@@ -831,6 +922,7 @@ struct StepMetric {
     auto tokenizer = QwenTokenizer::load(**reader.value, model.value->config().geometry.vocab);
     if (!tokenizer.ok()) { return std::move(tokenizer.status); }
     QwenWeightUploadOptions upload_options;
+    upload_options.q8_0 = args.q8_0;
     auto weights = QwenDeviceWeights::upload(device, stream, **reader.value, *model.value, upload_options);
     if (!weights.ok()) { return std::move(weights.status); }
     auto created = Trainer::create(device, stream, *model.value, *weights.value, cfg);
@@ -874,10 +966,11 @@ struct StepMetric {
     auto callback = [&](const TrainProgress &progress) {
         last_loss = progress.loss;
         if (cfg.log_interval != 0u && progress.step % cfg.log_interval == 0u) {
-            std::printf("step=%llu loss=%.9g lr=%.9g grad_norm=%.9g vram=%llu\n",
+            std::printf("step=%llu loss=%.9g lr=%.9g grad_norm=%.9g ms=%.3f tok/s=%.3f vram=%llu (%.3f GiB)\n",
                         static_cast<unsigned long long>(progress.step), progress.loss,
-                        progress.lr, progress.grad_norm,
-                        static_cast<unsigned long long>(progress.vram_bytes));
+                        progress.lr, progress.grad_norm, progress.elapsed_sec * 1000.0,
+                        progress.tokens_per_sec, static_cast<unsigned long long>(progress.vram_bytes),
+                        static_cast<double>(progress.vram_bytes) / 1073741824.0);
         }
         if (callback_status.ok() && !args.save_checkpoint.empty() && cfg.save_interval != 0u &&
             progress.step % cfg.save_interval == 0u) {

@@ -373,6 +373,7 @@ inline constexpr uint64_t kModelPayloadShardBytes = kCheckpointShardBytes - 8u -
     const auto entries = registry.entries();
     for (size_t i = 0u; i < entries.size(); ++i) {
         const auto &entry = entries[i];
+        if (registry.config().lora.enabled && !entry.is_lora_param) { continue; }
         const auto element_bytes = entry.compute_w.storage == WeightStorage::bf16_packed ? 2u : 4u;
         uint64_t total_bytes = 0u;
         if (!checked_mul(entry.element_count, element_bytes, total_bytes)) {
@@ -574,6 +575,7 @@ struct OptimRecordPlan {
     logical_bytes = 0u;
     for (size_t i = 0u; i < registry.entries().size(); ++i) {
         const auto &entry = registry.entries()[i];
+        if (registry.config().lora.enabled && !entry.is_lora_param) { continue; }
         if (entry.role == QwenTensorRole::token_embd) {
             for (size_t s = 0u; s < entry.shards.size(); ++s) {
                 if (s > UINT32_MAX) { return invalid("too many token_embd optimizer shards"); }
@@ -999,6 +1001,13 @@ struct ManifestData {
                            (trainer.config().optimizer_kind == OptimizerKind::adamw && trainer.config().adamw.blockwise_8bit);
     if (config.value->optimizer_kind != trainer.config().optimizer_kind || saved_8bit != live_8bit) {
         return invalid("checkpoint optimizer kind is incompatible with the live Trainer");
+    }
+    if (config.value->lora.enabled != trainer.config().lora.enabled ||
+        (config.value->lora.enabled &&
+         (config.value->lora.rank != trainer.config().lora.rank ||
+          config.value->lora.alpha != trainer.config().lora.alpha ||
+          config.value->lora.target_mask != trainer.config().lora.target_mask))) {
+        return invalid("checkpoint LoRA configuration is incompatible with the live Trainer");
     }
     auto *cursor = yyjson_obj_get(root, "dataset_cursor");
     if (cursor == nullptr || !yyjson_is_obj(cursor) ||
