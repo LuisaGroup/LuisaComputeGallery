@@ -183,6 +183,7 @@ or one whose feature only exists on some backends, says so in the same cell.
 | Example | What it shows | Backends |
 |---|---|---|
 | [example_qwen](examples/example_qwen.md) | Text-only, single-sequence Qwen3.5-4B inference on LuisaCompute: six explicitly selectable engine variants (ordinary DSL or Tile kernels × BF16, true FP8 E4M3, native Q8_0 int8-block or W4A16 group-wise weights), an... | dsl: cuda, dx, vk; tile: dx, vk (real-model inference and device suite); Tile CUDA is unavailable in this build |
+| [example_qwen4](examples/example_qwen4.md) | Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference front-end (Plans 01-04B): two-file GGUF checkpoint loading, Rule-1 ReadOnlyBufferManager MoE-only weight offload, dual-mode Host-Fiber/Device-Shader N-gram PLE,... | cuda, dx, vk (DSL); cuda additionally cuda_nvrtc |
 
 ## ntc
 
@@ -210,6 +211,6 @@ or one whose feature only exists on some backends, says so in the same cell.
 | embedding | 3 |
 | embedding_mm | 1 |
 | ocr | 2 |
-| qwen | 1 |
+| qwen | 2 |
 | ntc | 4 |
-| **total** | **66** |
+| **total** | **67** |

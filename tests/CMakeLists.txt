@@ -247,13 +247,78 @@ foreach (_gallery_qwen_test IN ITEMS
         test_qwen_gguf
         test_qwen_weights
         test_qwen_engine
-        test_qwen_speculative)
+        test_qwen_speculative
+        test_qwen_read_only_buffer_manager)
     gallery_test(${_gallery_qwen_test}
             SOURCES "unit/qwen/${_gallery_qwen_test}.cpp"
             DEPS lc-example-qwen
             INCLUDES "$SRC/qwen" "$SRC/ocr"
             LABELS "unit;unit_qwen")
 endforeach ()
+
+# Qwen4-35B-A3B: every test linking lc-example-qwen4 must see the SAME
+# QWEN4_ENABLE_BENCHMARK value as the library (the Qwen4Engine class layout
+# depends on it via QWEN4_BENCH_DECLARE_CTX); COND_DEFINES pins it whenever
+# GALLERY_ENABLE_QWEN4_BENCHMARK is on, so benchmark=y builds have zero
+# ODR/ABI mismatch on the inline accessors.
+set(_qwen4_bench_cond_defines "qwen4_benchmark:QWEN4_ENABLE_BENCHMARK=1")
+
+# Qwen4-35B-A3B (Plan 01): host-only model-contract / checkpoint / weight-store
+# planning tests. No device, no backend, no real checkpoint.
+  gallery_test(test_qwen4_model_weights
+          SOURCES "unit/qwen4/test_qwen4_model_weights.cpp"
+          DEPS lc-example-qwen4
+          INCLUDES "$SRC/qwen" "$SRC/ocr"
+          COND_DEFINES "${_qwen4_bench_cond_defines}"
+          CXX_STANDARD cxx23
+          LABELS "unit;unit_qwen4")
+
+    # Qwen4-35B-A3B (Plan 02): dual-mode N-gram (PLE) subsystem. Host-only; the
+    # provider tests run on the CPU fallback backend, no GPU and no real
+    # checkpoint needed.
+    gallery_test(test_qwen4_ngram
+            SOURCES "unit/qwen4/test_qwen4_ngram.cpp"
+            DEPS lc-example-qwen4
+            INCLUDES "$SRC/qwen" "$SRC/ocr"
+            COND_DEFINES "${_qwen4_bench_cond_defines}"
+            CXX_STANDARD cxx23
+            LABELS "unit;unit_qwen4")
+    # Qwen4-35B-A3B (Plan 03A): FP64 CPU reference oracles of the core-layer
+    # operators. Host-only, no device.
+    gallery_test(test_qwen4_ops_ref
+            SOURCES "unit/qwen4/test_qwen4_ops_ref.cpp"
+            DEPS lc-example-qwen4
+            INCLUDES "$SRC/qwen" "$SRC/ocr"
+            COND_DEFINES "${_qwen4_bench_cond_defines}"
+            CXX_STANDARD cxx23
+            LABELS "unit;unit_qwen4")
+
+    # Qwen4-35B-A3B (Plan 05): compile-time benchmark profiler. The OFF test
+    # links the default QWEN4_ENABLE_BENCHMARK=0 lc-example-qwen4 and proves the
+    # zero-overhead macro contract; the ON test compiles qwen4_benchmark.cpp
+    # directly with QWEN4_ENABLE_BENCHMARK=1 so the full profiler + exporters
+    # are always tested without touching the default library. Host-only except
+    # for the device-gated sync_per_kernel sections (probe cuda/dx/vk/fallback,
+    # skip cleanly when no backend exists).
+    # The OFF test is meaningless in a benchmark=y build (its static_assert pins
+    # QWEN4_ENABLE_BENCHMARK == 0 and the library layout no longer matches), so
+    # it is only registered when the profiler is compiled out.
+    if (NOT GALLERY_ENABLE_QWEN4_BENCHMARK)
+    gallery_test(test_qwen4_benchmark_off
+            SOURCES "unit/qwen4/test_qwen4_benchmark_off.cpp"
+            DEPS lc-example-qwen4 lc-example-qwen
+            INCLUDES "$SRC/qwen" "$SRC/ocr"
+            CXX_STANDARD cxx23
+            LABELS "unit;unit_qwen4")
+    endif ()
+    gallery_test(test_qwen4_benchmark_on
+            SOURCES "unit/qwen4/test_qwen4_benchmark_on.cpp" "../src/qwen/qwen4/qwen4_benchmark.cpp"
+            DEPS lc-example-qwen lc-yyjson
+            INCLUDES "$SRC/qwen" "$SRC/ocr" "$LC/src/ext/yyjson/src"
+            DEFINES "QWEN4_ENABLE_BENCHMARK=1"
+            CXX_STANDARD cxx23
+            LABELS "unit;unit_qwen4")
+
 
 # M0 training core: host-only tests, isolated behind the training build option.
 if (GALLERY_ENABLE_QWEN_TRAIN)
@@ -308,6 +373,7 @@ if (LUISA_QWEN_DEVICE_BACKEND)
 endif ()
 foreach (_gallery_qwen_device_test IN ITEMS
         test_qwen_kv_cache
+        test_qwen_read_only_buffer_manager_device
         test_qwen_caps
          test_qwen_coopvec_spike
         test_qwen_ops_dsl
@@ -321,15 +387,124 @@ foreach (_gallery_qwen_device_test IN ITEMS
             SOURCES "integration/qwen/${_gallery_qwen_device_test}.cpp"
             DEPS lc-example-qwen
             INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen")
+      if (LUISA_QWEN_DEVICE_BACKEND)
+          add_test(NAME ${_gallery_qwen_device_test}
+                  COMMAND $<TARGET_FILE:${_gallery_qwen_device_test}> ${LUISA_QWEN_DEVICE_BACKEND})
+          set_tests_properties(${_gallery_qwen_device_test} PROPERTIES
+                  LABELS "integration;integration_qwen"
+                  TIMEOUT 900
+                  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+      endif ()
+  endforeach ()
+
+    # Qwen4-35B-A3B (Plan 01): device weight-store regression test. Explicit
+    # backend argument; the only allowed skip is a backend without sparse buffers.
+      gallery_test(test_qwen4_weights_device NO_CTEST
+              SOURCES "integration/qwen4/test_qwen4_weights_device.cpp"
+              DEPS lc-example-qwen4
+              INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+              COND_DEFINES "${_qwen4_bench_cond_defines}"
+              CXX_STANDARD cxx23)
     if (LUISA_QWEN_DEVICE_BACKEND)
-        add_test(NAME ${_gallery_qwen_device_test}
-                COMMAND $<TARGET_FILE:${_gallery_qwen_device_test}> ${LUISA_QWEN_DEVICE_BACKEND})
-        set_tests_properties(${_gallery_qwen_device_test} PROPERTIES
-                LABELS "integration;integration_qwen"
+        add_test(NAME test_qwen4_weights_device
+                COMMAND $<TARGET_FILE:test_qwen4_weights_device> ${LUISA_QWEN_DEVICE_BACKEND})
+        set_tests_properties(test_qwen4_weights_device PROPERTIES
+                LABELS "integration;integration_qwen4"
                 TIMEOUT 900
                 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
     endif ()
-endforeach ()
+
+      # Qwen4-35B-A3B (Plan 02): dual-mode N-gram (PLE) device regression test.
+      # Explicit backend argument (dx / vk / cuda); no skip.
+      gallery_test(test_qwen4_ngram_device NO_CTEST
+              SOURCES "integration/qwen4/test_qwen4_ngram_device.cpp"
+              DEPS lc-example-qwen4
+              INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+              COND_DEFINES "${_qwen4_bench_cond_defines}"
+              CXX_STANDARD cxx23)
+      if (LUISA_QWEN_DEVICE_BACKEND)
+          add_test(NAME test_qwen4_ngram_device
+                  COMMAND $<TARGET_FILE:test_qwen4_ngram_device> ${LUISA_QWEN_DEVICE_BACKEND})
+          set_tests_properties(test_qwen4_ngram_device PROPERTIES
+                  LABELS "integration;integration_qwen4"
+                  TIMEOUT 900
+                  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+      endif ()
+
+        # Qwen4-35B-A3B (Plan 03A): portable DSL operator device regression test
+        # against the FP64 CPU oracles. Explicit backend argument (dx / vk / cuda).
+        gallery_test(test_qwen4_ops_dsl NO_CTEST
+                SOURCES "integration/qwen4/test_qwen4_ops_dsl.cpp"
+                DEPS lc-example-qwen4
+                INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+                COND_DEFINES "${_qwen4_bench_cond_defines}"
+                CXX_STANDARD cxx23)
+        if (LUISA_QWEN_DEVICE_BACKEND)
+            add_test(NAME test_qwen4_ops_dsl
+                    COMMAND $<TARGET_FILE:test_qwen4_ops_dsl> ${LUISA_QWEN_DEVICE_BACKEND})
+            set_tests_properties(test_qwen4_ops_dsl PROPERTIES
+                    LABELS "integration;integration_qwen4"
+                    TIMEOUT 900
+                    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+        endif ()
+
+        # Qwen4-35B-A3B (Plan 03B): CUDA native NVRTC operator device regression
+        # test (differential vs Qwen4DslOps AND the FP64 oracles on cuda;
+        # fail-closed rejection + DSL-mode Qwen4BackendOps on dx / vk).
+        gallery_test(test_qwen4_nvrtc NO_CTEST
+                SOURCES "integration/qwen4/test_qwen4_nvrtc.cpp"
+                DEPS lc-example-qwen4
+                INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+                COND_DEFINES "${_qwen4_bench_cond_defines}"
+                CXX_STANDARD cxx23)
+        if (LUISA_QWEN_DEVICE_BACKEND)
+            add_test(NAME test_qwen4_nvrtc
+                    COMMAND $<TARGET_FILE:test_qwen4_nvrtc> ${LUISA_QWEN_DEVICE_BACKEND})
+            set_tests_properties(test_qwen4_nvrtc PROPERTIES
+                    LABELS "integration;integration_qwen4"
+                    TIMEOUT 900
+                    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+        endif ()
+
+        # Qwen4-35B-A3B (Plan 04A): end-to-end Qwen4Engine offload /
+        # cross-backend integration test (mock tokenizer, FP64-oracle parity,
+        # chunked prefill, ngram modes, dsl vs cuda_nvrtc, all weight formats,
+        # GGUF split + --ple override, tight-VRAM MoE eviction stress).
+        gallery_test(test_qwen4_offload_e2e NO_CTEST
+                SOURCES "integration/qwen4/test_qwen4_offload_e2e.cpp"
+                DEPS lc-example-qwen4
+                INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+                COND_DEFINES "${_qwen4_bench_cond_defines}"
+                CXX_STANDARD cxx23)
+        if (LUISA_QWEN_DEVICE_BACKEND)
+            add_test(NAME test_qwen4_offload_e2e
+                    COMMAND $<TARGET_FILE:test_qwen4_offload_e2e> ${LUISA_QWEN_DEVICE_BACKEND})
+            set_tests_properties(test_qwen4_offload_e2e PROPERTIES
+                    LABELS "integration;integration_qwen4"
+                    TIMEOUT 900
+                    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+        endif ()
+
+        # Qwen4-35B-A3B (Plan 04B): toggleable MTP speculative decoding
+        # regression test (disabled-mode isolation, greedy equivalence
+        # K = 1/3/5 across dsl and cuda_nvrtc, forced rejection at every
+        # a in {0..K} via the deterministic draft-override hook, QSA 4-token /
+        # PLE-EOS boundary rollback, fixed-seed stochastic acceptance, session
+        # poisoning). Explicit backend argument (dx / vk / cuda).
+        gallery_test(test_qwen4_mtp NO_CTEST
+                SOURCES "integration/qwen4/test_qwen4_mtp.cpp"
+                DEPS lc-example-qwen4
+                INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+                COND_DEFINES "${_qwen4_bench_cond_defines}"
+                CXX_STANDARD cxx23)
+        if (LUISA_QWEN_DEVICE_BACKEND)
+            add_test(NAME test_qwen4_mtp
+                    COMMAND $<TARGET_FILE:test_qwen4_mtp> ${LUISA_QWEN_DEVICE_BACKEND})
+            set_tests_properties(test_qwen4_mtp PROPERTIES
+                    LABELS "integration;integration_qwen4"
+                    TIMEOUT 900
+                    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+        endif ()
 
 # ---------------------------------------------------------------------------
 # Benchmarks (built, not part of the test suite -- as in LuisaCompute, where they
@@ -355,6 +530,17 @@ gallery_test(benchmark_qwen_decode NO_CTEST
         SOURCES "benchmark/benchmark_qwen_decode.cpp"
         DEPS lc-example-qwen
         INCLUDES "$SRC/qwen" "$SRC/ocr")
+
+# Qwen4-35B-A3B standalone microbenchmark, roofline, MoE offload sweep,
+# N-gram sweep and zero-overhead verification suite (Plan 05 section 5).
+# COND_DEFINES pins the SAME QWEN4_ENABLE_BENCHMARK value as lc-example-qwen4
+# (the Qwen4Engine class layout depends on it via QWEN4_BENCH_DECLARE_CTX).
+gallery_test(benchmark_qwen4 NO_CTEST
+        SOURCES "benchmark/benchmark_qwen4.cpp"
+        DEPS lc-example-qwen4
+        INCLUDES "$SRC/qwen" "$SRC/ocr" "integration/qwen"
+        COND_DEFINES "${_qwen4_bench_cond_defines}"
+        CXX_STANDARD cxx23)
 
 if (GALLERY_ENABLE_QWEN_TRAIN)
     gallery_test(benchmark_qwen_train NO_CTEST

@@ -216,7 +216,20 @@ offset to the destination reservation while leaving the VA unoffset. The fix is
 now present in the current `origin/next`; this patch is retained for older pins
 and is not a separate local diff on the rebased checkout.
 
-`luisa-cuda-tile-fp8-storage.patch`
+`luisa-dx-sparse-buffer-unmap-usebox.patch fixes DX sparse-buffer partial
+unmaps (src/backends/dx/Resource/SparseBuffer.cpp): DeAllocateTile built a
+UseBox D3D12_TILE_REGION_SIZE for a buffer region, and the NULL-heap
+UpdateTileMappings unmap path then drops the region start coordinate on the
+NVIDIA driver, unmapping [0, coord + size) instead of [coord, coord + size)
+and silently destroying every earlier mapping of the resource (reads from the
+surviving pages return 0). The region now uses the plain non-box 1D form
+(.NumTiles only), exactly like AllocateTile. Found by
+test_qwen_read_only_buffer_manager_device dx: evicting page 1 of an arena
+zeroed page 0 while page 2 survived; CUDA/Vulkan were unaffected. The KV-cache
+allocator never observed it because its unmaps either start at tile 0 or are
+followed by a full remap+rewrite. It is currently applied.
+
+luisa-cuda-tile-fp8-storage.patch`
 (`src/backends/cuda/tile/cuda_tile_codegen.cpp`) FP8 STORAGE elements:
 `ScalarType::FLOAT8_E4M3FN`/`FLOAT8_E5M2` map to the CUDA Tile scalar names
 `__nv_fp8_e4m3`/`__nv_fp8_e5m2` in the value-type switch and in the

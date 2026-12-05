@@ -2,6 +2,7 @@
 // Bit-exact software BF16/FP8 codecs and checked packing. No exceptions.
 #include "qwen/common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -229,6 +230,150 @@ namespace luisa::qwen {
     if (rem > half || (rem == half && (q & 1u) != 0u)) { ++m; }
     // m may reach 0x400 (smallest normal), which is a valid FP16 encoding.
     return static_cast<uint16_t>(sign | m);
+}
+
+// ---------------------------------------------------------------------------
+// Q5_1 / IQ4_NL block codecs (GGML-reference bit-exact decoders; deterministic
+// reference encoders for the Qwen4 mock generator and tests).
+// ---------------------------------------------------------------------------
+void dequantize_q5_1_block(const std::byte *block, float *out32) noexcept {
+    uint16_t d_bits = 0, m_bits = 0;
+    uint32_t qh = 0;
+    std::memcpy(&d_bits, block + 0u, sizeof(d_bits));
+    std::memcpy(&m_bits, block + 2u, sizeof(m_bits));
+    std::memcpy(&qh, block + 4u, sizeof(qh));
+    const float d = fp16_to_f32(d_bits);
+    const float m = fp16_to_f32(m_bits);
+    const std::byte *qs = block + 8u;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        const uint32_t q = static_cast<uint8_t>(qs[j]);
+        const uint32_t x0 = (q & 0x0Fu) | (((qh >> j) & 1u) << 4u);
+        const uint32_t x1 = (q >> 4u) | (((qh >> (j + 16u)) & 1u) << 4u);
+        out32[j] = static_cast<float>(x0) * d + m;
+        out32[j + 16u] = static_cast<float>(x1) * d + m;
+    }
+}
+
+void dequantize_iq4_nl_block(const std::byte *block, float *out32) noexcept {
+    uint16_t d_bits = 0;
+    std::memcpy(&d_bits, block, sizeof(d_bits));
+    const float d = fp16_to_f32(d_bits);
+    const std::byte *qs = block + 2u;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        const uint32_t q = static_cast<uint8_t>(qs[j]);
+        out32[j] = d * static_cast<float>(kValuesIQ4NL[q & 0x0Fu]);
+        out32[j + 16u] = d * static_cast<float>(kValuesIQ4NL[q >> 4u]);
+    }
+}
+
+namespace {
+
+// All 32 inputs must be finite (checked once, up front).
+[[nodiscard]] bool block_inputs_finite(const float *in32) noexcept {
+    for (uint32_t j = 0; j < 32u; ++j) {
+        if (!std::isfinite(in32[j])) { return false; }
+    }
+    return true;
+}
+
+void write_fp16(std::byte *dst, float v) noexcept {
+    const uint16_t bits = f32_to_fp16(v);
+    dst[0] = static_cast<std::byte>(bits & 0xffu);
+    dst[1] = static_cast<std::byte>((bits >> 8u) & 0xffu);
+}
+
+// Deterministic nearest-index search over the signed IQ4_NL value table.
+// Ties keep the SMALLER index, so the result never depends on FP contraction.
+[[nodiscard]] uint32_t iq4_nl_nearest_index(float x) noexcept {
+    uint32_t best = 0u;
+    float best_err = std::fabs(x - static_cast<float>(kValuesIQ4NL[0]));
+    for (uint32_t i = 1u; i < 16u; ++i) {
+        const float err = std::fabs(x - static_cast<float>(kValuesIQ4NL[i]));
+        if (err < best_err) {
+            best_err = err;
+            best = i;
+        }
+    }
+    return best;
+}
+
+}// namespace
+
+[[nodiscard]] Status quantize_q5_1_block(const float *in32, std::byte *block24) noexcept {
+    if (!block_inputs_finite(in32)) {
+        return Status::error(StatusCode::invalid_argument,
+                             "q5_1 block input contains non-finite values", "in32");
+    }
+    float min_v = in32[0];
+    float max_v = in32[0];
+    for (uint32_t j = 1u; j < 32u; ++j) {
+        min_v = std::min(min_v, in32[j]);
+        max_v = std::max(max_v, in32[j]);
+    }
+    const float d = (max_v - min_v) / 31.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    write_fp16(block24 + 0u, d);
+    write_fp16(block24 + 2u, min_v);
+    std::byte *qs = block24 + 8u;
+    uint32_t qh = 0u;
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        // GGML reference: round half up on the non-negative scaled value.
+        const float v0 = (in32[j] - min_v) * id;
+        const float v1 = (in32[j + 16u] - min_v) * id;
+        const auto xi0 = static_cast<uint32_t>(v0 + 0.5f);
+        const auto xi1 = static_cast<uint32_t>(v1 + 0.5f);
+        qs[j] = static_cast<std::byte>((xi0 & 0x0Fu) | ((xi1 & 0x0Fu) << 4u));
+        qh |= ((xi0 & 0x10u) >> 4u) << j;
+        qh |= ((xi1 & 0x10u) >> 4u) << (j + 16u);
+    }
+    std::memcpy(block24 + 4u, &qh, sizeof(qh));
+    return Status::success();
+}
+
+[[nodiscard]] Status quantize_iq4_nl_block(const float *in32, std::byte *block18) noexcept {
+    if (!block_inputs_finite(in32)) {
+        return Status::error(StatusCode::invalid_argument,
+                             "iq4_nl block input contains non-finite values", "in32");
+    }
+    float amax = 0.0f;
+    float max_v = 0.0f;
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        const float a = std::fabs(in32[j]);
+        if (a > amax) {
+            amax = a;
+            max_v = in32[j];
+        }
+    }
+    // GGML reference: d = max_signed / -127 (the sign trick biases the table).
+    const float d = max_v / -127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    write_fp16(block18, d);
+    std::byte *qs = block18 + 2u;
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const uint32_t i0 = iq4_nl_nearest_index(in32[j] * id);
+        const uint32_t i1 = iq4_nl_nearest_index(in32[j + 16u] * id);
+        qs[j] = static_cast<std::byte>(i0 | (i1 << 4u));
+    }
+    return Status::success();
+}
+
+[[nodiscard]] Status quantize_q8_0_block(const float *in32, std::byte *block34) noexcept {
+    if (!block_inputs_finite(in32)) {
+        return Status::error(StatusCode::invalid_argument,
+                             "q8_0 block input contains non-finite values", "in32");
+    }
+    float amax = 0.0f;
+    for (uint32_t j = 0u; j < 32u; ++j) { amax = std::max(amax, std::fabs(in32[j])); }
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    write_fp16(block34, d);
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        // GGML reference: roundf (half away from zero), codes in [-127, 127].
+        const float q = std::round(in32[j] * id);
+        const auto code = static_cast<int32_t>(q);
+        block34[2u + j] = static_cast<std::byte>(static_cast<uint8_t>(static_cast<int8_t>(code)));
+    }
+    return Status::success();
 }
 
 // ---------------------------------------------------------------------------

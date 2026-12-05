@@ -1,0 +1,64 @@
+example_qwen4
+
+Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference front-end (Plans 01-04B): two-file GGUF checkpoint loading, Rule-1 ReadOnlyBufferManager MoE-only weight offload, dual-mode Host-Fiber/Device-Shader N-gram PLE, portable DSL + CUDA NVRTC kernels, and toggleable MTP speculative decoding with transactional rollback.
+
+| | |
+|---|---|
+| Group | qwen |
+| Sources | src/qwen/example_qwen4.cpp, src/qwen/qwen4/{qwen4_common,qwen4_model,qwen4_mock,qwen4_weights,qwen4_ngram,qwen4_qsa_cache,qwen4_state,qwen4_dsl_ops,qwen4_nvrtc_ops,qwen4_backend_ops,qwen4_engine,qwen4_mtp,qwen4_tokenizer,qwen4_benchmark}.{h,cpp} |
+| Backends | cuda, dx, vk (DSL); cuda additionally cuda_nvrtc |
+| Build | xmake build example_qwen4 |
+| Run | example_qwen4 --list-modes (offline) / example_qwen4 --mock --backend cuda / example_qwen4 --mock --backend cuda --mtp / example_qwen4 --model <split1.gguf> [--ple table.gguf] |
+
+Purpose
+
+example_qwen4 is the vertical slice of the Qwen4-35B-A3B engine: it opens a checkpoint (a real two-file GGUF split — -00001-of-00002.gguf trunk + optional MTP, -00002-of-00002.gguf holding only per_layer_token_embd.weight, or a --ple standalone table override — or the deterministic synthetic mock), validates the full Phase-0 tensor manifest fail-closed, builds the Qwen4WeightStore (every non-MoE tensor Persistent, ONLY routed MoE experts Offload), creates the Qwen4Engine, and generates text through the chat wrapper. With --mtp it drives the Plan-04B Qwen4MtpExecutor speculative-decoding loop (draft K tokens with the one-layer MTP block, verify them in a single target forward, accept/reject with qwen_speculative_accept, transactionally roll back and replay on partial acceptance).
+
+Modes
+
+- --list-modes / --help: offline; prints backends, kernel modes, ngram modes, weight formats, w4 groups, PLE formats, norm conventions, reasoning efforts, bench modes and the QWEN4_ENABLE_BENCHMARK compile state. Exits 0 without a GPU or checkpoint.
+- --mock [--mock-stress]: generates the deterministic SplitMix64 mock checkpoint (mock_small, or mock_offload_stress for tight-VRAM multi-wave MoE eviction) and runs full end-to-end inference with ZERO external files. The mock always carries mtp.* weights, so the default --no-mtp run also proves the Rule-3 disabled path ignores them.
+- --model <split1.gguf> [--ple <file>]: real checkpoint. Missing split 2 without --ple -> not_found; --ple overrides/skips split 2.
+
+CLI flags
+
+- --backend <dx|vk|cuda>: default auto-picks the first available of cuda, dx, vk.
+- --kernel-mode <dsl|cuda_nvrtc>: default dsl; cuda_nvrtc is CUDA-only and fails closed elsewhere (never a silent fallback).
+- --ngram-mode <host_fiber|device_shader>: default host_fiber.
+- --weight-format <bf16|fp8_e4m3|q8_0|w4_a16>: default bf16 (--format is a back-compat alias).
+- --w4-group <32|64|128>: default 64; auto-adjusts to 32 under --mock when not explicitly set (mock dims reject 64/128 on some projections).
+- --ple-format <bf16|q8_0|q5_1|iq4_nl>: default bf16.
+- --vram-budget <MiB>: 0 = auto (2 GiB mock / 8 GiB real). --budget-gib <GiB> is a back-compat alias.
+- --no-offload: every routed expert becomes Persistent; create fails closed (out_of_memory) when they do not fit.
+- --max-context <N>: default 128 (mock) / 2048 (real).
+- --mtp / --no-mtp: toggle MTP speculative decoding (default --no-mtp). Rule 3: the disabled path allocates ZERO MTP buffers/snapshots; --mtp requires mtp.* weights and fails closed (not_found) when absent.
+- --draft-depth <K>: drafted tokens per speculation round (default 3; must satisfy K + 1 <= max_prefill_chunk).
+- --reasoning-effort <off|low|high|xhigh>: chat-wrapper thinking control (default high).
+- --prompt <text>: user prompt (default "Hello Qwen4!").
+- --max-tokens <N>: generation budget (default 16).
+- --temperature <f> / --top-k <N> / --top-p <f> / --seed <u64>: sampling (defaults 0.0 = greedy, 20, 0.95, 42).
+- --bench-mode <async_phase|sync_per_kernel>: profiler timing mode (default async_phase).
+- --bench-out <dir>: with a QWEN4_ENABLE_BENCHMARK=1 build, exports steps.csv, kernels.csv, memory.csv, summary.json and trace.json and prints the roofline console summary; with a =0 build it prints a clear note and still reports throughput + the memory snapshot.
+
+Output
+
+The CLI prints the checkpoint/engine configuration, the prompt token count, `TOKENS:` (the exact generated id list — greedy --mock runs are bit-reproducible and identical with and without --mtp), `TEXT:` (escaped detokenization), throughput, the MTP round statistics (rounds, drafted/accepted/emitted, acceptance rate, tokens/round, draft/verify/rollback timings) when --mtp is on, and a memory breakdown (persistent / offload-resident / QSA KV / GDN / PLE / activations / mtp_state VRAM + host table RAM) from Qwen4Engine::memory_snapshot().
+
+Fail-closed behavior (never a silent fallback)
+
+- Missing split 2 without --ple -> not_found; split-2 file passed as --model -> invalid_argument; a --ple file without the table -> not_found.
+- enable_mtp on a checkpoint without mtp.* -> not_found; Qwen4MtpExecutor::create on a non-MTP engine -> invalid_argument; draft_depth 0 or K + 1 > max_prefill_chunk -> invalid_argument.
+- max_reserved_bytes below persistent + one expert page -> out_of_memory with an itemized breakdown; --no-offload with experts that do not fit -> out_of_memory.
+- A non-tile-multiple --page hint -> invalid_argument; Vulkan page counts are capped at 3072 sparse heaps (auto page growth).
+- The PLE table accepts exactly BF16 / Q8_0 / Q5_1 / IQ4_NL; F16 and every other GGUF type stay unsupported.
+- Media placeholder tokens (<|image_pad|> etc.) are rejected in text-only mode; a prompt containing <|im_start|>/<|im_end|> marker text is rejected (the chat wrapper is not spoofable).
+
+Tests
+
+- tests/unit/qwen4/test_qwen4_model_weights.cpp (host): Q5_1/IQ4_NL/Q8_0 block codecs, GGUF quant reads, geometry + hash-params validation, matrix pack round trips, expert layout byte sizes, schedule-config budgets, split/override/MTP manifest behavior.
+- tests/unit/qwen4/test_qwen4_ngram.cpp / test_qwen4_ops_ref.cpp (host): PLE hash/lookup planning and the FP64 CPU operator oracles.
+- tests/unit/qwen4/test_qwen4_benchmark_off.cpp / test_qwen4_benchmark_on.cpp (host): the zero-overhead macro contract and the full profiler + exporters.
+- tests/integration/qwen4/test_qwen4_weights_device.cpp (dx|vk|cuda): bit-exact persistent/expert readback in all four weight formats, tight-VRAM multi-wave eviction, persistent-never-evicts, --no-offload OOM.
+- tests/integration/qwen4/test_qwen4_ngram_device.cpp / test_qwen4_ops_dsl.cpp / test_qwen4_nvrtc.cpp (dx|vk|cuda): device PLE providers, DSL operators vs the FP64 oracles, NVRTC differential.
+- tests/integration/qwen4/test_qwen4_offload_e2e.cpp (dx|vk|cuda): end-to-end engine parity vs the FP64 oracle, chunked prefill, ngram modes, dsl vs cuda_nvrtc, all weight formats, GGUF split + --ple override, offload stress.
+- tests/integration/qwen4/test_qwen4_mtp.cpp (dx|vk|cuda, plus cuda_nvrtc on cuda): Plan-04B MTP regression — disabled-mode isolation, greedy equivalence at draft depth 1/3/5, forced rejection at every a in {0..K} via the deterministic draft-override hook, QSA 4-token / PLE-EOS boundary rollback, fixed-seed stochastic acceptance, session poisoning.

@@ -240,6 +240,7 @@ local qwen_host_tests = {
     "test_qwen_weights",
     "test_qwen_engine",
     "test_qwen_speculative",
+    "test_qwen_read_only_buffer_manager",
 }
 for _, name in ipairs(qwen_host_tests) do
     gallery_test(name, {
@@ -250,6 +251,72 @@ for _, name in ipairs(qwen_host_tests) do
         includes = {"$SRC/qwen", "$SRC/ocr"},
     })
 end
+
+-- Qwen4-35B-A3B: every test linking lc-example-qwen4 must see the SAME
+-- QWEN4_ENABLE_BENCHMARK value as the library (the Qwen4Engine class layout
+-- depends on it via QWEN4_BENCH_DECLARE_CTX); otherwise a benchmark=y build
+-- has an ODR/ABI mismatch on the inline accessors.
+local qwen4_bench_defines = {}
+if has_config("gallery_enable_qwen4_benchmark") then
+    table.insert(qwen4_bench_defines, "QWEN4_ENABLE_BENCHMARK=1")
+end
+
+-- Qwen4-35B-A3B (Plan 01): host-only model-contract / checkpoint / weight-store
+-- planning tests. No device, no backend, no real checkpoint.
+  gallery_test("test_qwen4_model_weights", {
+      sources = {"unit/qwen4/test_qwen4_model_weights.cpp"},
+      deps = {"lc-example-qwen4"},
+      includes = {"$SRC/qwen", "$SRC/ocr"},
+      defines = qwen4_bench_defines,
+      cxx_standard = "cxx23",
+  })
+
+  -- Qwen4-35B-A3B (Plan 02): dual-mode N-gram (PLE) subsystem. Host-only; the
+  -- provider tests run on the CPU fallback backend, no GPU and no real
+  -- checkpoint needed.
+  gallery_test("test_qwen4_ngram", {
+ sources = {"unit/qwen4/test_qwen4_ngram.cpp"},
+ deps = {"lc-example-qwen4"},
+ includes = {"$SRC/qwen", "$SRC/ocr"},
+ defines = qwen4_bench_defines,
+ cxx_standard = "cxx23",
+  })
+  -- Qwen4-35B-A3B (Plan 03A): FP64 CPU reference oracles of the core-layer
+  -- operators. Host-only, no device.
+  gallery_test("test_qwen4_ops_ref", {
+ sources = {"unit/qwen4/test_qwen4_ops_ref.cpp"},
+ deps = {"lc-example-qwen4"},
+ includes = {"$SRC/qwen", "$SRC/ocr"},
+ defines = qwen4_bench_defines,
+ cxx_standard = "cxx23",
+  })
+
+  -- Qwen4-35B-A3B (Plan 05): compile-time benchmark profiler. The OFF test
+  -- links the default QWEN4_ENABLE_BENCHMARK=0 lc-example-qwen4 and proves the
+  -- zero-overhead macro contract; the ON test compiles qwen4_benchmark.cpp
+  -- directly with QWEN4_ENABLE_BENCHMARK=1 so the full profiler + exporters
+  -- are always tested without touching the default library. Host-only except
+  -- for the device-gated sync_per_kernel sections (probe cuda/dx/vk/fallback,
+  -- skip cleanly when no backend exists).
+  -- The OFF test is meaningless in a benchmark=y build (its static_assert pins
+  -- QWEN4_ENABLE_BENCHMARK == 0 and the library layout no longer matches), so
+  -- it is only registered when the profiler is compiled out.
+  if not has_config("gallery_enable_qwen4_benchmark") then
+  gallery_test("test_qwen4_benchmark_off", {
+      sources = {"unit/qwen4/test_qwen4_benchmark_off.cpp"},
+      deps = {"lc-example-qwen4", "lc-example-qwen"},
+      includes = {"$SRC/qwen", "$SRC/ocr"},
+      cxx_standard = "cxx23",
+  })
+  end
+  gallery_test("test_qwen4_benchmark_on", {
+      sources = {"unit/qwen4/test_qwen4_benchmark_on.cpp",
+          "$SRC/qwen/qwen4/qwen4_benchmark.cpp"},
+      deps = {"lc-example-qwen", "lc-yyjson"},
+      includes = {"$SRC/qwen", "$SRC/ocr", "$LC/src/ext/yyjson/src"},
+      defines = {"QWEN4_ENABLE_BENCHMARK=1"},
+      cxx_standard = "cxx23",
+  })
 
 -- M0 training core: host-only tests, isolated behind the training build option.
 if has_config("gallery_enable_qwen_train") then
@@ -290,6 +357,9 @@ end
 --   xmake run test_qwen_ops_tile dx
 local qwen_device_tests = {
     "test_qwen_kv_cache",
+    -- Read-only weight offloading (MoE-style) sparse buffer manager; the only
+    -- allowed skip is a backend without sparse-buffer support.
+    "test_qwen_read_only_buffer_manager_device",
     -- Phase 9c LCV-1: capability record vs the VK backend's own negotiation
     -- (VulkanExtensionStatusExt::cooperative_status()); runs on any backend,
     -- asserting the fail-closed answer on dx/cuda.
@@ -324,6 +394,75 @@ for _, name in ipairs(qwen_device_tests) do
       })
 end
 
+  -- Qwen4-35B-A3B (Plan 01): device weight-store regression test. Explicit
+  -- backend argv[1]; the only allowed skip is a backend without sparse buffers.
+  gallery_test("test_qwen4_weights_device", {
+      sources = {"integration/qwen4/test_qwen4_weights_device.cpp"},
+      deps = {"lc-example-qwen4"},
+      includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+      defines = qwen4_bench_defines,
+      cxx_standard = "cxx23",
+  })
+
+    -- Qwen4-35B-A3B (Plan 02): dual-mode N-gram (PLE) device regression test.
+    -- Explicit backend argv[1] (dx / vk / cuda); no skip.
+    gallery_test("test_qwen4_ngram_device", {
+        sources = {"integration/qwen4/test_qwen4_ngram_device.cpp"},
+        deps = {"lc-example-qwen4"},
+        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+        defines = qwen4_bench_defines,
+        cxx_standard = "cxx23",
+    })
+
+    -- Qwen4-35B-A3B (Plan 03A): portable DSL operator device regression test
+    -- against the FP64 CPU oracles. Explicit backend argv[1] (dx / vk / cuda).
+    gallery_test("test_qwen4_ops_dsl", {
+        sources = {"integration/qwen4/test_qwen4_ops_dsl.cpp"},
+        deps = {"lc-example-qwen4"},
+        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+        defines = qwen4_bench_defines,
+        cxx_standard = "cxx23",
+    })
+
+    -- Qwen4-35B-A3B (Plan 03B): CUDA native NVRTC operator device regression
+    -- test (differential vs Qwen4DslOps AND the FP64 oracles on cuda;
+    -- fail-closed rejection + DSL-mode Qwen4BackendOps on dx / vk). Explicit
+    -- backend argv[1] (dx / vk / cuda).
+    gallery_test("test_qwen4_nvrtc", {
+        sources = {"integration/qwen4/test_qwen4_nvrtc.cpp"},
+        deps = {"lc-example-qwen4"},
+        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+        defines = qwen4_bench_defines,
+        cxx_standard = "cxx23",
+    })
+
+    -- Qwen4-35B-A3B (Plan 04A): end-to-end Qwen4Engine offload / cross-backend
+    -- integration test (mock tokenizer, FP64-oracle prefill/decode parity,
+    -- chunked-prefill equivalence, host_fiber vs device_shader, dsl vs
+    -- cuda_nvrtc, all four weight formats, real GGUF split + --ple override,
+    -- tight-VRAM MoE eviction stress). Explicit backend argv[1] (dx / vk / cuda).
+    gallery_test("test_qwen4_offload_e2e", {
+        sources = {"integration/qwen4/test_qwen4_offload_e2e.cpp"},
+        deps = {"lc-example-qwen4"},
+        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+        defines = qwen4_bench_defines,
+        cxx_standard = "cxx23",
+    })
+
+    -- Qwen4-35B-A3B (Plan 04B): toggleable MTP speculative decoding regression
+    -- test (disabled-mode isolation, greedy equivalence K = 1/3/5 across dsl
+    -- and cuda_nvrtc, forced rejection at every a in {0..K} via the
+    -- deterministic draft-override hook, QSA 4-token / PLE-EOS boundary
+    -- rollback, fixed-seed stochastic acceptance, session poisoning).
+    -- Explicit backend argv[1] (dx / vk / cuda).
+    gallery_test("test_qwen4_mtp", {
+        sources = {"integration/qwen4/test_qwen4_mtp.cpp"},
+        deps = {"lc-example-qwen4"},
+        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+        defines = qwen4_bench_defines,
+        cxx_standard = "cxx23",
+    })
+
 -- ---------------------------------------------------------------------------
 -- Benchmarks (built, not part of the test suite).
 -- ---------------------------------------------------------------------------
@@ -353,6 +492,19 @@ gallery_test("benchmark_qwen_decode", {
     sources = {"benchmark/benchmark_qwen_decode.cpp"},
     deps = {"lc-example-qwen"},
     includes = {"$SRC/qwen", "$SRC/ocr"},
+})
+
+-- Qwen4-35B-A3B standalone microbenchmark, roofline, MoE offload sweep,
+-- N-gram sweep and zero-overhead verification suite (Plan 05 section 5).
+--   xmake run benchmark_qwen4 cuda --suite all --quick
+-- Sees the SAME QWEN4_ENABLE_BENCHMARK value as lc-example-qwen4 (the
+-- Qwen4Engine class layout depends on it via QWEN4_BENCH_DECLARE_CTX).
+gallery_test("benchmark_qwen4", {
+    sources = {"benchmark/benchmark_qwen4.cpp"},
+    deps = {"lc-example-qwen4"},
+    includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+    defines = qwen4_bench_defines,
+    cxx_standard = "cxx23",
 })
 
 if has_config("gallery_enable_qwen_train") then

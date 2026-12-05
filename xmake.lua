@@ -27,6 +27,9 @@ option("gallery_enable_qwen_train", {default = false,
 option("gallery_enable_qwen_train_profile", {default = false,
     description = "Enable compile-time static-macro profiler in Qwen3.5 training (QWEN_TRAIN_ENABLE_PROFILE=1).",
     showmenu = true})
+option("gallery_enable_qwen4_benchmark", {default = false,
+    description = "Enable compile-time static-macro benchmark/profiler stubs in Qwen4 inference (QWEN4_ENABLE_BENCHMARK=1).",
+    showmenu = true})
 
 -- ---------------------------------------------------------------------------
 -- 1. local options (git-ignored): LC_DIR and lc_options

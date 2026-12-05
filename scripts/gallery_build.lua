@@ -45,6 +45,7 @@ local gallery_condition_config = {
     yyjson_xrepo = "lc_yyjson_use_xrepo",
     qwen_train = "gallery_enable_qwen_train",
     qwen_train_profile = "gallery_enable_qwen_train_profile",
+    qwen4_benchmark = "gallery_enable_qwen4_benchmark",
 }
 
 function gallery_condition_holds(key)

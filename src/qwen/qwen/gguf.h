@@ -16,8 +16,11 @@
 // Tensor dtypes: F32 (0) and BF16 (30) payloads can be read raw or decoded to
 // FP32. Q8_0 (8) is explicitly DETECTED and its block geometry validated, and
 // an explicit dequantizing read is provided -- Q8_0 is INT8 block
-// quantization and is never silently treated as FP8. All other GGUF types
-// are rejected at open time (fail closed).
+// quantization and is never silently treated as FP8. Q5_1 (7) and IQ4_NL (20)
+// (the GGUF Engram table formats, Plan 01) are likewise detected, validated
+// (element count a multiple of 32) and decoded only through their explicit
+// dequantizing reads. All other GGUF types are rejected at open time (fail
+// closed).
 //
 // Metadata is kept in a typed tree; scalar/array/string accessors cover what
 // the Qwen config and tokenizer metadata need (including the full
@@ -89,7 +92,7 @@ enum class GgufTensorType : uint32_t {
 };
 
 [[nodiscard]] luisa::string_view gguf_tensor_type_name(uint32_t type) noexcept;
-// True for the types this reader can open (F32, BF16, Q8_0).
+// True for the types this reader can open (F32, BF16, Q8_0, Q5_1, IQ4_NL).
 [[nodiscard]] bool gguf_tensor_type_supported(uint32_t type) noexcept;
 
 inline constexpr uint32_t kGgufMaxRank = 4u;
@@ -199,6 +202,12 @@ public:
     // Explicit Q8_0 dequantization: value = fp16(scale) * int8(code), blocks
     // of 32 along the flattened row-major element order. Fails for non-Q8_0.
     [[nodiscard]] Status read_tensor_q8_0_f32(const GgufTensorInfo &tensor, luisa::span<float> out);
+    // Explicit Q5_1 dequantization (value = code5 * fp16(d) + fp16(m),
+    // split-half blocks of 32; see qwen/common.h). Fails for non-Q5_1.
+    [[nodiscard]] Status read_tensor_q5_1_f32(const GgufTensorInfo &tensor, luisa::span<float> out);
+    // Explicit IQ4_NL dequantization (value = kValuesIQ4NL[index] * fp16(d),
+    // split-half blocks of 32). Fails for non-IQ4_NL.
+    [[nodiscard]] Status read_tensor_iq4_nl_f32(const GgufTensorInfo &tensor, luisa::span<float> out);
 
 private:
     GgufReader() noexcept = default;

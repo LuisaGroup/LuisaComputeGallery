@@ -1874,6 +1874,68 @@
             "--help"
           ],
           "backend_style": "flag"
+        },
+        {
+          "name": "lc-example-qwen4",
+          "kind": "static",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "qwen4/*.cpp"
+          ],
+          "deps": [
+            "lc-example-qwen",
+            "lc-yyjson"
+          ],
+          "includes": [
+            "$GROUP",
+            "$SRC",
+            "$SRC/ocr",
+            "$LC/src/ext/yyjson/src"
+          ],
+          "defines": [
+            {
+              "value": "QWEN4_ENABLE_BENCHMARK=1",
+              "when": "qwen4_benchmark"
+            }
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (tests live in tests/unit/qwen4 and tests/integration/qwen4)",
+          "notes": "Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference library with ReadOnlyBufferManager MoE-only offloading, dual-mode Host-Fiber/Device-Shader N-gram PLE, portable Luisa DSL (DX/VK/CUDA) + CUDA NVRTC kernels, toggleable MTP speculative decoding, deterministic mock mode, and compile-time QWEN4_ENABLE_BENCHMARK instrumentation."
+        },
+        {
+          "name": "example_qwen4",
+          "kind": "binary",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "example_qwen4.cpp"
+          ],
+          "deps": [
+            "lc-example-qwen4",
+            "lc-example-qwen",
+            "lc-yyjson"
+          ],
+          "includes": [
+            "$GROUP",
+            "$SRC",
+            "$SRC/ocr",
+            "$LC/src/ext/yyjson/src"
+          ],
+          "defines": [
+            {
+              "value": "QWEN4_ENABLE_BENCHMARK=1",
+              "when": "qwen4_benchmark"
+            }
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "`example_qwen4 --list-modes` / `--help` need neither device nor model; `--mock --backend <dx|vk|cuda>` runs deterministic mock-weight inference.",
+          "headless": [
+            "--list-modes"
+          ],
+          "backend_style": "flag"
         }
       ]
     },

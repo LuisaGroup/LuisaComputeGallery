@@ -115,6 +115,42 @@ inline constexpr uint8_t kFp8E4M3Nan = 0x7fu;
 inline constexpr uint32_t kQ8_0BlockSize = 32u;
 inline constexpr uint64_t kQ8_0BlockBytes = 34u;// 2-byte FP16 scale + 32 int8
 
+// ---------------------------------------------------------------------------
+// Q5_1 / IQ4_NL block geometry (the GGUF Engram table formats, Plan 01).
+//
+// Q5_1 (GGML type 7): 24 bytes per 32 weights --
+//   [0..2)  FP16 `d` (scale), [2..4) FP16 `m` (minimum),
+//   [4..8)  uint32 `qh` high bits (bit j of the 5-bit code of element j for
+//           j < 16 lives at bit j; element j + 16's bit lives at bit j + 16),
+//   [8..24) 16 bytes `qs` of low nibbles: element j uses qs[j] & 0xF, element
+//           j + 16 uses qs[j] >> 4 (split-half layout).
+//   value = code5 * d + m.
+// IQ4_NL (GGML type 20): 18 bytes per 32 weights --
+//   [0..2) FP16 `d`, [2..18) 16 bytes `qs` of 4-bit indices into the signed
+//   non-uniform kValuesIQ4NL table (same split-half layout).
+//   value = kValuesIQ4NL[index] * d.
+// Both decoders are bit-exact against the GGML reference; the encoders are the
+// deterministic GGML-reference quantizers (used by the Qwen4 mock checkpoint
+// generator and by tests -- never as a silent re-quantization of a checkpoint).
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kQ5_1BlockSize = 32u;
+inline constexpr uint64_t kQ5_1BlockBytes = 24u;
+inline constexpr uint32_t kIQ4_NLBlockSize = 32u;
+inline constexpr uint64_t kIQ4_NLBlockBytes = 18u;
+inline constexpr int8_t kValuesIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                            1,    13,   25,  38,  53,  69,  89,  113};
+
+// Exact split-half block decoders (32 FP32 outputs per 24/18-byte block). Any
+// bit pattern decodes; no failure mode exists.
+void dequantize_q5_1_block(const std::byte *block, float *out32) noexcept;
+void dequantize_iq4_nl_block(const std::byte *block, float *out32) noexcept;
+
+// Deterministic GGML-reference block encoders (one 32-value block per call).
+// Non-finite input is a recoverable failure and nothing is written.
+[[nodiscard]] Status quantize_q5_1_block(const float *in32, std::byte *block24) noexcept;
+[[nodiscard]] Status quantize_iq4_nl_block(const float *in32, std::byte *block18) noexcept;
+[[nodiscard]] Status quantize_q8_0_block(const float *in32, std::byte *block34) noexcept;
+
 // Signed int8 code -> FP32 (exact; the same identity the device kernels use:
 // ((code ^ 0x80) - 128) is the sign extension, done in integer arithmetic).
 [[nodiscard]] inline float int8_to_f32(uint8_t code) noexcept {

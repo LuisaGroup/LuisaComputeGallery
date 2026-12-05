@@ -37,3 +37,22 @@ gallery_target(example_qwen_train
     HEADLESS
     HEADLESS_ARGS --help
 )
+# Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference library with ReadOnlyBufferManager MoE-only offloading, dual-mode Host-Fiber/Device-Shader N-gram PLE, portable Luisa DSL (DX/VK/CUDA) + CUDA NVRTC kernels, toggleable MTP speculative decoding, deterministic mock mode, and compile-time QWEN4_ENABLE_BENCHMARK instrumentation.
+gallery_target(lc-example-qwen4
+    KIND static
+    CXX_STANDARD cxx23
+    SOURCES "qwen4/*.cpp"
+    DEPS lc-example-qwen lc-yyjson
+    INCLUDES "$GROUP" "$SRC" "$SRC/ocr" "$LC/src/ext/yyjson/src"
+    COND_DEFINES "qwen4_benchmark:QWEN4_ENABLE_BENCHMARK=1"
+    NO_HEADLESS_TEST
+)
+gallery_target(example_qwen4
+    CXX_STANDARD cxx23
+    SOURCES "example_qwen4.cpp"
+    DEPS lc-example-qwen4 lc-example-qwen lc-yyjson
+    INCLUDES "$GROUP" "$SRC" "$SRC/ocr" "$LC/src/ext/yyjson/src"
+    COND_DEFINES "qwen4_benchmark:QWEN4_ENABLE_BENCHMARK=1"
+    HEADLESS
+    HEADLESS_ARGS --list-modes
+)

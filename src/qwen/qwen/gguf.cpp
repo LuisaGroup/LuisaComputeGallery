@@ -346,6 +346,32 @@ struct Cursor {
             }
             return Result<uint64_t>::success(bytes);
         }
+        case static_cast<uint32_t>(GgufTensorType::q5_1): {
+            if (elements % kQ5_1BlockSize != 0u) {
+                return Result<uint64_t>::failure(StatusCode::io_error,
+                                                 "Q5_1 tensor element count is not a multiple of 32",
+                                                 "tensor");
+            }
+            uint64_t bytes = 0;
+            if (!checked_mul(elements / kQ5_1BlockSize, kQ5_1BlockBytes, bytes)) {
+                return Result<uint64_t>::failure(StatusCode::io_error,
+                                                 "GGUF tensor payload size overflow", "tensor");
+            }
+            return Result<uint64_t>::success(bytes);
+        }
+        case static_cast<uint32_t>(GgufTensorType::iq4_nl): {
+            if (elements % kIQ4_NLBlockSize != 0u) {
+                return Result<uint64_t>::failure(StatusCode::io_error,
+                                                 "IQ4_NL tensor element count is not a multiple of 32",
+                                                 "tensor");
+            }
+            uint64_t bytes = 0;
+            if (!checked_mul(elements / kIQ4_NLBlockSize, kIQ4_NLBlockBytes, bytes)) {
+                return Result<uint64_t>::failure(StatusCode::io_error,
+                                                 "GGUF tensor payload size overflow", "tensor");
+            }
+            return Result<uint64_t>::success(bytes);
+        }
         default:
             return Result<uint64_t>::failure(StatusCode::unsupported,
                                              "unsupported GGUF tensor type", "tensor");
@@ -370,6 +396,7 @@ struct Cursor {
         case GgufTensorType::q5_k: return "Q5_K";
         case GgufTensorType::q6_k: return "Q6_K";
         case GgufTensorType::q8_k: return "Q8_K";
+        case GgufTensorType::iq4_nl: return "IQ4_NL";
         case GgufTensorType::i8: return "I8";
         case GgufTensorType::i16: return "I16";
         case GgufTensorType::i32: return "I32";
@@ -383,7 +410,9 @@ struct Cursor {
 [[nodiscard]] bool gguf_tensor_type_supported(uint32_t type) noexcept {
     return type == static_cast<uint32_t>(GgufTensorType::f32) ||
            type == static_cast<uint32_t>(GgufTensorType::bf16) ||
-           type == static_cast<uint32_t>(GgufTensorType::q8_0);
+           type == static_cast<uint32_t>(GgufTensorType::q8_0) ||
+           type == static_cast<uint32_t>(GgufTensorType::q5_1) ||
+           type == static_cast<uint32_t>(GgufTensorType::iq4_nl);
 }
 
 void GgufReaderDeleter::operator()(GgufReader *reader) const noexcept { delete reader; }
@@ -829,6 +858,46 @@ GgufReader::meta_string_array(luisa::string_view key) const {
             const auto code = static_cast<int8_t>(block[2u + i]);
             out[b * kQ8_0BlockSize + i] = scale * static_cast<float>(code);
         }
+    }
+    return Status::success();
+}
+
+[[nodiscard]] Status GgufReader::read_tensor_q5_1_f32(const GgufTensorInfo &tensor, luisa::span<float> out) {
+    if (tensor.type != static_cast<uint32_t>(GgufTensorType::q5_1)) {
+        return Status::error(StatusCode::unsupported, "tensor is not Q5_1", tensor.name);
+    }
+    if (static_cast<uint64_t>(out.size()) != tensor.element_count) {
+        return Status::error(StatusCode::invalid_argument,
+                             "GGUF tensor Q5_1 read size mismatch", tensor.name);
+    }
+    // One block at a time: 2-byte FP16 d + 2-byte FP16 m + 4-byte qh + 16-byte qs.
+    const uint64_t blocks = tensor.element_count / kQ5_1BlockSize;
+    std::byte block[kQ5_1BlockBytes];
+    for (uint64_t b = 0; b < blocks; ++b) {
+        if (auto s = read_exact(tensor.data_offset + b * kQ5_1BlockBytes, block); !s.ok()) {
+            return s;
+        }
+        dequantize_q5_1_block(block, out.data() + b * kQ5_1BlockSize);
+    }
+    return Status::success();
+}
+
+[[nodiscard]] Status GgufReader::read_tensor_iq4_nl_f32(const GgufTensorInfo &tensor, luisa::span<float> out) {
+    if (tensor.type != static_cast<uint32_t>(GgufTensorType::iq4_nl)) {
+        return Status::error(StatusCode::unsupported, "tensor is not IQ4_NL", tensor.name);
+    }
+    if (static_cast<uint64_t>(out.size()) != tensor.element_count) {
+        return Status::error(StatusCode::invalid_argument,
+                             "GGUF tensor IQ4_NL read size mismatch", tensor.name);
+    }
+    // One block at a time: 2-byte FP16 d + 16-byte qs of 4-bit table indices.
+    const uint64_t blocks = tensor.element_count / kIQ4_NLBlockSize;
+    std::byte block[kIQ4_NLBlockBytes];
+    for (uint64_t b = 0; b < blocks; ++b) {
+        if (auto s = read_exact(tensor.data_offset + b * kIQ4_NLBlockBytes, block); !s.ok()) {
+            return s;
+        }
+        dequantize_iq4_nl_block(block, out.data() + b * kIQ4_NLBlockSize);
     }
     return Status::success();
 }

@@ -5736,8 +5736,8 @@ void qwen35_attn_prepare_model_body(
             const auto x0 = cache[0] * inv * wcache[0];
             const auto x1 = cache[1] * inv * wcache[1];
             const auto rr = qwen_rope_pair(x0, x1, pos, lane, kRope, theta);
-            q_out.write(dst + lane, rr.get<0>());
-            q_out.write(dst + lane + 32u, rr.get<1>());
+            q_out.write(dst + lane, rr.template get<0>());
+            q_out.write(dst + lane + 32u, rr.template get<1>());
             for (uint32_t j = 2u; j < kLanes; j++) {
                 q_out.write(dst + lane + 32u * j, cache[j] * inv * wcache[j]);
             }
@@ -5773,14 +5773,14 @@ void qwen35_attn_prepare_model_body(
                       const auto lo = k_proj.read(src + p) * inv * k_norm_w.read(p);
                       const auto hi = k_proj.read(src + p + 32u) * inv * k_norm_w.read(p + 32u);
                       const auto pr = qwen_rope_pair(lo, hi, pos, p, kRope, theta);
-                      out_v = ite(ch < 32u, pr.get<0>(), pr.get<1>());
+                      out_v = ite(ch < 32u, pr.template get<0>(), pr.template get<1>());
                   } $else {
                       out_v = k_proj.read(src + ch) * inv * k_norm_w.read(ch);
                   };
                   return out_v;
               };
-              Var<float> v0 = rr.get<0>();
-              Var<float> v1 = rr.get<1>();
+              Var<float> v0 = rr.template get<0>();
+              Var<float> v1 = rr.template get<1>();
               k_out.write(dst + lane, v0);
               k_out.write(dst + lane + 32u, v1);
               if (append_kv) {
