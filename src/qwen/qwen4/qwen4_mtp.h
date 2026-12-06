@@ -202,9 +202,12 @@ public:
     [[nodiscard]] Status restore_snapshot(compute::CommandList &cmd) noexcept;
 
     [[nodiscard]] uint32_t kv_len() const noexcept;
-    // Exact device bytes owned at create (QSA indexer + activation buffers +
-    // snapshot backup; main-KV pages commit lazily and are accounted by the
-    // allocator, mirroring the trunk's vram_qsa_kv_committed separation).
+    // Exact device bytes owned at create: the physical activation backing
+    // buffers (the persistent-per-phase owning buffers + the ONE transient
+    // _scratch_arena, never the BufferViews aliasing it) + the QSA indexer
+    // cache + the QSA snapshot backup; main-KV pages commit lazily and are
+    // accounted by the allocator, mirroring the trunk's
+    // vram_qsa_kv_committed separation.
     [[nodiscard]] uint64_t vram_bytes() const noexcept { return _vram_bytes; }
     [[nodiscard]] Qwen4QsaCache &qsa_cache() noexcept { return *_qsa_cache; }
     [[nodiscard]] const Qwen4QsaCache &qsa_cache() const noexcept { return *_qsa_cache; }
@@ -249,60 +252,78 @@ private:
         _add_replicate_c{};
 
     // ---- T = 1 activation buffers ----------------------------------------------
-    compute::Buffer<uint32_t> _tok_dev{};
-    compute::Buffer<float> _emb_buf{};      // [1, H]
-    compute::Buffer<float> _emb_norm_buf{}; // [1, H]
-    compute::Buffer<float> _h_norm_buf{};   // [1, C*H]
-    compute::Buffer<float> _fc_h_buf{};     // [1, H]
-    compute::Buffer<float> _fc_e_buf{};     // [1, H]
-    compute::Buffer<float> _x_mtp_buf{};    // [1, C*H]
-    // HC working.
-    compute::Buffer<float> _norm_x_buf{};     // [1, C*H]
-    compute::Buffer<float> _hc_r_buf{};       // [1, B]
-    compute::Buffer<float> _hc_up_buf{};      // [1, C*H]
-    compute::Buffer<float> _hc_inj_raw_buf{}; // [1, C]
-    compute::Buffer<float> _hc_inj_buf{};     // [1, C]
-    compute::Buffer<float> _block_in_buf{};   // [1, H]
-    compute::Buffer<float> _block_out_buf{};  // [1, H]
-    // QSA working.
-    compute::Buffer<float> _qsa_q_gate_buf{};    // [1, 2*q_dim]
-    compute::Buffer<float> _qsa_k_raw_buf{};     // [1, kv_dim]
-    compute::Buffer<float> _qsa_v_in_buf{};      // [1, kv_dim]
-    compute::Buffer<float> _qsa_idx_qk_buf{};    // [1, idx_dim]
-    compute::Buffer<float> _qsa_q_buf{};         // [1, q_dim]
-    compute::Buffer<float> _qsa_gate_buf{};      // [1, q_dim]
-    compute::Buffer<float> _qsa_k_rot_buf{};     // [1, kv_dim]
-    compute::Buffer<float> _qsa_idx_q_buf{};     // [1, idx_q_heads*idx_head_dim]
-    compute::Buffer<float> _qsa_idx_raw_k_buf{}; // [1, idx_head_dim]
-    compute::Buffer<float> _qsa_scores_scratch{};// [1, score_stride]
-    compute::Buffer<int> _qsa_selected_buf{};    // [1, row_stride]
-    compute::Buffer<float> _qsa_attn_out{};      // [1, q_dim]
-    // MoE working.
-    compute::Buffer<float> _router_logits{};     // [1, E]
-    compute::Buffer<uint32_t> _router_indices{}; // [1, K]
-    compute::Buffer<float> _router_weights{};    // [1, K]
-    compute::Buffer<float> _shared_gate_buf{};   // [1, Is]
-    compute::Buffer<float> _shared_up_buf{};     // [1, Is]
-    compute::Buffer<float> _shared_act_buf{};    // [1, Is]
-    compute::Buffer<float> _shared_out{};        // [1, H]
-    compute::Buffer<float> _shared_gate_logit{}; // [1, 1]
-    compute::Buffer<float> _moe_x_grouped{};     // [K, H]
-    compute::Buffer<float> _moe_y_grouped{};     // [K, H]
-    compute::Buffer<float> _moe_gate_up_scratch{};// [K, 2I]
-    compute::Buffer<float> _moe_act_scratch{};   // [K, I]
-    compute::Buffer<float> _moe_slot_outs{};     // [1, K, H]
-    compute::Buffer<uint32_t> _wave_token_perm_dev{}; // [K]
-    compute::Buffer<uint32_t> _wave_slot_ids_dev{};   // [K]
-    // Final mixer / LM head.
-    compute::Buffer<float> _final_h_buf{}; // [1, H]
-    compute::Buffer<float> _logits_dev{};  // [1, vocab]
-    compute::Buffer<float> _dummy_f32{};   // [1]
+    // Persistent-across-phase buffers each own their device storage; every
+    // phase-disjoint transient activation is packed into the single
+    // _scratch_arena below and reached through a 64-float (256-byte) aligned
+    // BufferView of it, so a draft/replay step never allocates device memory and
+    // never fragments the heap, while two simultaneously live phases can never
+    // alias (stages that DO reuse an offset are temporally disjoint on the
+    // in-order stream; see the comments below).
+    compute::Buffer<float> _dummy_f32{};       // [1] dummy scale/residual staging
+    compute::Buffer<float> _x_mtp_buf{};       // [1, C*H] residual stream (F/A/Q/M)
+    compute::Buffer<float> _block_in_buf{};    // [1, H] block input (F/A/Q/M)
+    compute::Buffer<float> _block_out_buf{};   // [1, H] block output (F/A/Q/M)
+    compute::Buffer<float> _hc_inj_buf{};      // [1, C] HC inject gates (F/A/Q/M)
+    compute::Buffer<float> _logits_dev{};      // [1, vocab] draft logits
+    compute::Buffer<float> _scratch_arena{};   // ONE arena for all transients below
+    // Phase F (FC input prep).
+    compute::BufferView<uint32_t> _tok_dev{};   // [1]
+    compute::BufferView<float> _emb_buf{};      // [1, H]
+    compute::BufferView<float> _emb_norm_buf{}; // [1, H]
+    compute::BufferView<float> _h_norm_buf{};   // [1, C*H]
+    compute::BufferView<float> _fc_h_buf{};     // [1, H]
+    compute::BufferView<float> _fc_e_buf{};     // [1, H]
+    // Phase A (HC pre-mix & final mixer).
+    compute::BufferView<float> _norm_x_buf{};     // [1, C*H]
+    compute::BufferView<float> _hc_r_buf{};       // [1, B]
+    compute::BufferView<float> _hc_up_buf{};      // [1, C*H]
+    compute::BufferView<float> _hc_inj_raw_buf{}; // [1, C]
+    compute::BufferView<float> _final_h_buf{};    // [1, H]
+    // Phase Q (QSA, T = 1) -- persistent Q state, read by the later stages.
+    compute::BufferView<float> _qsa_q_buf{};         // [1, q_dim]
+    compute::BufferView<float> _qsa_gate_buf{};      // [1, q_dim]
+    compute::BufferView<float> _qsa_v_in_buf{};      // [1, kv_dim]
+    compute::BufferView<float> _qsa_k_rot_buf{};     // [1, kv_dim]
+    compute::BufferView<float> _qsa_idx_q_buf{};     // [1, idx_q_heads*idx_head_dim]
+    compute::BufferView<float> _qsa_idx_raw_k_buf{}; // [1, idx_head_dim]
+    // Phase Q stage Q1 (projection scratch; dead before stage Q2 starts).
+    compute::BufferView<float> _qsa_q_gate_buf{};  // [1, 2*q_dim]
+    compute::BufferView<float> _qsa_k_raw_buf{};   // [1, kv_dim]
+    compute::BufferView<float> _qsa_idx_qk_buf{};  // [1, idx_dim]
+    // Phase Q stage Q2 (SAME arena offset as stage Q1).
+    compute::BufferView<float> _qsa_scores_scratch{};// [1, score_stride]
+    compute::BufferView<int> _qsa_selected_buf{};    // [1, row_stride]
+    compute::BufferView<float> _qsa_attn_out{};      // [1, q_dim]
+    // Phase M (MoE, T = 1) -- persistent M state, read after the wave loop.
+    compute::BufferView<float> _router_weights{};    // [1, K]
+    compute::BufferView<float> _shared_out{};        // [1, H]
+    compute::BufferView<float> _shared_gate_logit{}; // [1, 1]
+    // Phase M stage M1 (router + shared expert; dead before the waves start).
+    compute::BufferView<float> _router_logits{};     // [1, E]
+    compute::BufferView<uint32_t> _router_indices{}; // [1, K]
+    compute::BufferView<float> _shared_gate_buf{};   // [1, Is]
+    compute::BufferView<float> _shared_up_buf{};     // [1, Is]
+    compute::BufferView<float> _shared_act_buf{};    // [1, Is]
+    // Phase M stage M2 (SAME arena offset as stage M1).
+    compute::BufferView<float> _moe_x_grouped{};      // [K, H]
+    compute::BufferView<float> _moe_y_grouped{};      // [K, H]
+    compute::BufferView<float> _moe_slot_outs{};      // [1, K, H]
+    compute::BufferView<float> _moe_gate_up_scratch{};// [K, 2I]
+    compute::BufferView<float> _moe_act_scratch{};    // [K, I]
+    compute::BufferView<uint32_t> _wave_token_perm_dev{}; // [K]
+    compute::BufferView<uint32_t> _wave_slot_ids_dev{};   // [K]
 
     // ---- host staging (outlives every queued command) --------------------------
     uint32_t _host_token{0};
     luisa::vector<uint32_t> _host_router_indices; // [K]
     luisa::vector<uint32_t> _host_wave_token_perm;
     luisa::vector<uint32_t> _host_wave_slot_ids;
+    // Per-step MoE regrouping scratch, hoisted so a draft/replay step performs
+    // ZERO host allocations (_host_expert_counts is explicitly cleared, the
+    // luisa::vector_resize sizing does not zero-initialize).
+    luisa::vector<uint32_t> _host_expert_counts;   // [E]
+    luisa::vector<uint32_t> _host_unique_experts;  // capacity E
+    luisa::vector<uint32_t> _host_expert_offset;   // capacity E (per wave)
 
     uint64_t _vram_bytes{0};
 };
@@ -333,7 +354,10 @@ public:
 
     // Reset the engine + draft, clear the statistics, consume the prompt,
     // capture the last prompt row's pre-final hidden and sample
-    // first_token_out (the round-0 pending token). Synchronizes.
+    // first_token_out (the round-0 pending token). The prefill forward itself
+    // is host-synchronized (it returns the prompt logits); the trailing
+    // pending-hidden capture is a pure device-to-device copy that stays
+    // enqueued on the in-order engine stream (no extra pipeline drain).
     [[nodiscard]] Status prefill(luisa::span<const uint32_t> prompt_tokens,
                                  uint32_t &first_token_out) noexcept;
     // One draft -> verify -> accept -> rollback round (see the file contract).

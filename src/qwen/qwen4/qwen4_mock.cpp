@@ -216,13 +216,15 @@ struct GgufTensorEntry {
 }
 
 [[nodiscard]] luisa::vector<std::byte> encode_f32(luisa::span<const float> values) {
-    luisa::vector<std::byte> out(values.size_bytes());
+    luisa::vector<std::byte> out;
+    luisa::vector_resize(out, values.size_bytes());
     std::memcpy(out.data(), values.data(), values.size_bytes());
     return out;
 }
 
 [[nodiscard]] luisa::vector<std::byte> encode_bf16(luisa::span<const float> values) {
-    luisa::vector<std::byte> out(values.size() * 2u);
+    luisa::vector<std::byte> out;
+    luisa::vector_resize(out, values.size() * 2u);// every byte is written below
     for (size_t i = 0u; i < values.size(); ++i) {
         const uint16_t code = f32_to_bf16(values[i]);
         out[2u * i] = static_cast<std::byte>(code & 0xffu);
@@ -247,7 +249,8 @@ struct GgufTensorEntry {
     const uint64_t block_bytes = fmt == Qwen4PleFormat::q8_0    ? kQ8_0BlockBytes
                                  : fmt == Qwen4PleFormat::q5_1  ? kQ5_1BlockBytes
                                                                 : kIQ4_NLBlockBytes;
-    out.resize(static_cast<size_t>(blocks * block_bytes));
+    // Every block writer below fills its whole block, so no zero fill is needed.
+    luisa::vector_resize(out, static_cast<size_t>(blocks * block_bytes));
     for (uint64_t b = 0u; b < blocks; ++b) {
         const float *src = values.data() + b * 32u;
         std::byte *dst = out.data() + b * block_bytes;
@@ -360,7 +363,7 @@ Qwen4MockCheckpoint::generate(const Qwen4Geometry &geom, uint64_t seed,
         t.layer = req.layer;
         t.rows = req.rows;
         t.cols = req.cols;
-        t.values.resize(static_cast<size_t>(req.rows * req.cols));
+        luisa::vector_resize(t.values, static_cast<size_t>(req.rows * req.cols));
         luisa::span<float> values{t.values};
         if (req.role == Qwen4TensorRole::gdn_a_log) {
             rng.fill(values, -1.5f, -0.5f);
@@ -385,9 +388,9 @@ Qwen4MockCheckpoint::generate(const Qwen4Geometry &geom, uint64_t seed,
             x.expert_id = e;
             x.is_mtp = is_mtp;
             const uint64_t mat = static_cast<uint64_t>(geom.moe_intermediate_size) * geom.hidden_size;
-            x.gate.resize(static_cast<size_t>(mat));
-            x.up.resize(static_cast<size_t>(mat));
-            x.down.resize(static_cast<size_t>(mat));
+            luisa::vector_resize(x.gate, static_cast<size_t>(mat));
+            luisa::vector_resize(x.up, static_cast<size_t>(mat));
+            luisa::vector_resize(x.down, static_cast<size_t>(mat));
             fill_matrix(x.gate, geom.hidden_size);
             fill_matrix(x.up, geom.hidden_size);
             fill_matrix(x.down, geom.moe_intermediate_size);
@@ -398,12 +401,14 @@ Qwen4MockCheckpoint::generate(const Qwen4Geometry &geom, uint64_t seed,
     if (geom.has_mtp) { fill_experts(0u, true); }
     // PLE table (master -> encoded bytes -> exact dequantized reference).
     {
-        luisa::vector<float> master(static_cast<size_t>(geom.ple_table_rows) * geom.ple_head_dim);
+        luisa::vector<float> master;
+        luisa::vector_resize(master,
+                             static_cast<size_t>(geom.ple_table_rows) * geom.ple_head_dim);
         rng.fill(master, -0.5f, 0.5f);
         if (auto s = encode_ple_bytes(ple_format, master, out.ple_table_bytes); !s.ok()) {
             return Result<Qwen4MockCheckpoint>::failure(std::move(s));
         }
-        out.ple_table_f32.resize(master.size());
+        luisa::vector_resize(out.ple_table_f32, master.size());
         if (auto s = decode_ple_bytes(ple_format, out.ple_table_bytes, out.ple_table_f32);
             !s.ok()) {
             return Result<Qwen4MockCheckpoint>::failure(std::move(s));

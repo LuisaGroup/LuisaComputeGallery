@@ -45,9 +45,9 @@
 //   binding is reused). begin_lookup / finish_and_materialize / destruction
 //   must happen on that same thread. Never two providers' schedulers nested on
 //   one thread: the second provider reuses the first one's binding.
-// - begin_lookup copies the tokens and resolves triples/row-ids on the calling
-//   thread, then kicks the gather off via luisa::fiber::async_parallel. All
-//   async state lives in the member PendingLookupJob (no stack captures).
+// - begin_lookup resolves triples/row-ids on the calling thread, then kicks the
+//   gather off via luisa::fiber::async_parallel. All async state lives in the
+//   member PendingLookupJob (no stack captures).
 // - The staging buffer (pinned or pageable) is overwritten by the NEXT
 //   begin_lookup; the copy recorded by finish_and_materialize borrows it.
 //   Callers must submit the command list to the same stream before the next
@@ -391,7 +391,6 @@ private:
 
     // ---- pending lookup job (never captured by reference on the stack) --------
     struct PendingLookupJob {
-        luisa::vector<uint32_t> tokens;    // copied input batch
         luisa::vector<int64_t> triples;    // [3*T]
         luisa::vector<uint64_t> row_ids;   // [T*16] (host mode)
         // Dedup plan (host mode, enable_prefill_ngram_dedup): unique row ids,
@@ -403,6 +402,10 @@ private:
         // to cache partition b (only when the hot cache is enabled).
         luisa::vector<uint32_t> bucket_items;  // all items, bucket-major
         luisa::vector<uint32_t> bucket_begin;  // partitions+1 offsets
+        // Reuse-only bucket scratch, sized to the (immutable) partition count so
+        // _resolve_batch does zero heap allocations per forward.
+        luisa::vector<uint32_t> bucket_counts; // [partitions] items per bucket
+        luisa::vector<uint32_t> bucket_cursor; // [partitions] fill cursors
         luisa::fiber::counter counter{};       // gather completion
         uint32_t token_count{0};
         uint32_t work_items{0};   // N (or unique count with dedup)

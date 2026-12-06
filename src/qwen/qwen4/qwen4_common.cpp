@@ -428,9 +428,16 @@ namespace {
                 return Status::error(StatusCode::invalid_argument,
                                      "qwen4 pack: bf16 takes no scales", "scales_out");
             }
-            luisa::vector<uint16_t> codes(static_cast<size_t>(elements));
-            for (uint64_t i = 0; i < elements; ++i) { codes[static_cast<size_t>(i)] = f32_to_bf16(values[i]); }
-            return pack_bf16_pairs(codes, words_out);
+            // Pack the pairs straight into the words (low element in the low
+            // half, an odd trailing element zero-padded in the high half):
+            // bit-identical to pack_bf16_pairs without a per-element code buffer.
+            const uint64_t words = (elements + 1u) / 2u;
+            for (uint64_t w = 0; w < words; ++w) {
+                const uint32_t lo = f32_to_bf16(values[2u * w]);
+                const uint32_t hi = (2u * w + 1u < elements) ? f32_to_bf16(values[2u * w + 1u]) : 0u;
+                words_out[w] = lo | (hi << 16u);
+            }
+            return Status::success();
         }
         case Qwen4WeightFormat::fp8_e4m3: {
             const uint64_t groups_per_row = fp8_group_count(k);
@@ -444,7 +451,43 @@ namespace {
                 return Status::error(StatusCode::invalid_argument,
                                      "qwen4 pack: fp8 word count mismatch", "words_out");
             }
-            luisa::vector<uint8_t> codes(static_cast<size_t>(elements));
+            if (k % 4u == 0u) {
+                // Word-aligned rows: quantize directly into the packed words. A
+                // 64-element group always starts on a word boundary and the byte
+                // lanes are exactly pack_fp8_quads' little-endian quad order, so
+                // no per-byte code buffer is needed.
+                for (uint64_t row = 0; row < n; ++row) {
+                    const float *src = values.data() + row * k;
+                    uint32_t *dst = words_out.data() + row * k / 4u;
+                    float *sc = scales_out.data() + row * groups_per_row;
+                    for (uint64_t g = 0; g < groups_per_row; ++g) {
+                        const uint64_t begin = g * kFp8GroupSize;
+                        const uint64_t end = std::min<uint64_t>(begin + kFp8GroupSize, k);
+                        float max_abs = 0.0f;
+                        for (uint64_t i = begin; i < end; ++i) {
+                            max_abs = std::max(max_abs, std::fabs(src[i]));
+                        }
+                        const float scale = max_abs / kFp8E4M3Max;
+                        sc[g] = scale;
+                        if (scale == 0.0f) {
+                            for (uint64_t w = begin / 4u; w < end / 4u; ++w) { dst[w] = 0u; }
+                            continue;
+                        }
+                        for (uint64_t w = begin / 4u; w < end / 4u; ++w) {
+                            uint32_t word = 0u;
+                            for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                                word |= static_cast<uint32_t>(
+                                            f32_to_fp8_e4m3(src[4u * w + lane] / scale))
+                                        << (8u * lane);
+                            }
+                            dst[w] = word;
+                        }
+                    }
+                }
+                return Status::success();
+            }
+            luisa::vector<uint8_t> codes;
+            luisa::vector_resize(codes, static_cast<size_t>(elements));
             for (uint64_t row = 0; row < n; ++row) {
                 const float *src = values.data() + row * k;
                 uint8_t *dst = codes.data() + row * k;
@@ -545,17 +588,26 @@ namespace {
     }
     switch (format) {
         case Qwen4WeightFormat::bf16: {
-            if (static_cast<uint64_t>(words.size()) != (elements + 1u) / 2u) {
+            const uint64_t packed_words = (elements + 1u) / 2u;
+            if (static_cast<uint64_t>(words.size()) != packed_words) {
                 return Status::error(StatusCode::invalid_argument,
                                      "qwen4 dequant: bf16 word count mismatch", "words");
             }
-            luisa::vector<uint16_t> codes(static_cast<size_t>(elements));
-            if (auto s = unpack_bf16_pairs(words, elements, codes); !s.ok()) { return s; }
-            for (uint64_t i = 0; i < elements; ++i) { out[i] = bf16_to_f32(codes[static_cast<size_t>(i)]); }
+            // Unpack straight out of the words (same little-endian halves as
+            // unpack_bf16_pairs) without a per-element code buffer.
+            for (uint64_t i = 0; i < elements; ++i) {
+                const uint32_t word = words[static_cast<size_t>(i / 2u)];
+                out[i] = bf16_to_f32(static_cast<uint16_t>((word >> (16u * (i & 1u))) & 0xffffu));
+            }
+            if ((elements & 1u) != 0u && (words[packed_words - 1u] >> 16u) != 0u) {
+                return Status::error(StatusCode::invalid_argument,
+                                     "bf16 unpack padding half is nonzero", "packed");
+            }
             return Status::success();
         }
         case Qwen4WeightFormat::fp8_e4m3: {
-            if (static_cast<uint64_t>(words.size()) != (elements + 3u) / 4u) {
+            const uint64_t packed_words = (elements + 3u) / 4u;
+            if (static_cast<uint64_t>(words.size()) != packed_words) {
                 return Status::error(StatusCode::invalid_argument,
                                      "qwen4 dequant: fp8 word count mismatch", "words");
             }
@@ -566,12 +618,26 @@ namespace {
                 return Status::error(StatusCode::invalid_argument,
                                      "qwen4 dequant: fp8 scale count mismatch", "scales");
             }
-            luisa::vector<uint8_t> codes(static_cast<size_t>(elements));
-            if (auto s = unpack_fp8_quads(words, elements, codes); !s.ok()) { return s; }
+            // Unpack straight out of the words (elem = row * k + i addresses the
+            // same byte lane unpack_fp8_quads would produce) without a per-element
+            // code buffer; this also handles k % 4 != 0.
             for (uint64_t row = 0; row < n; ++row) {
                 for (uint64_t i = 0; i < k; ++i) {
+                    const uint64_t elem = row * k + i;
+                    const uint32_t word = words[static_cast<size_t>(elem / 4u)];
+                    const auto code =
+                        static_cast<uint8_t>((word >> (8u * (elem & 3u))) & 0xFFu);
                     const float scale = scales[row * groups_per_row + i / kFp8GroupSize];
-                    out[row * k + i] = fp8_e4m3_to_f32(codes[static_cast<size_t>(row * k + i)]) * scale;
+                    out[row * k + i] = fp8_e4m3_to_f32(code) * scale;
+                }
+            }
+            if ((elements & 3u) != 0u) {
+                const uint32_t last = words[packed_words - 1u];
+                for (uint32_t b = static_cast<uint32_t>(elements & 3u); b < 4u; ++b) {
+                    if (((last >> (8u * b)) & 0xFFu) != 0u) {
+                        return Status::error(StatusCode::invalid_argument,
+                                             "fp8 unpack padding byte is nonzero", "packed");
+                    }
                 }
             }
             return Status::success();

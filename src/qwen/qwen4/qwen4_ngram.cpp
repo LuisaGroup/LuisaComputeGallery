@@ -241,9 +241,11 @@ Status ref_qwen4_ple_lookup(const Qwen4Geometry &g, const Qwen4PleHashParams &pa
     if (out_ple.size() != tokens.size() * embed) {
         return Status::error(StatusCode::invalid_argument, "PLE output size mismatch", "out_ple");
     }
-    luisa::vector<int64_t> triples(3u * tokens.size());
+    luisa::vector<int64_t> triples;
+    luisa::vector_resize(triples, 3u * tokens.size());
     qwen4_ple_resolve_triples(tokens, params, history_in, triples, history_out);
-    luisa::vector<float> row(head_dim);
+    luisa::vector<float> row;
+    luisa::vector_resize(row, head_dim);
     for (size_t i = 0u; i < tokens.size(); ++i) {
         const int64_t t0 = triples[3u * i + 0u];
         const int64_t t1 = triples[3u * i + 1u];
@@ -722,8 +724,10 @@ Status ref_qwen4_ple_dilated_conv4_silu_add(const Qwen4Geometry &g, float eps,
     const double eps64 = static_cast<double>(eps);
     // Normalized samples as FLOAT (the exact values the device stores in its
     // FP32 history), so oracle-chunked == oracle-full bit-for-bit.
-    luisa::vector<float> gn(T * sw);
-    luisa::vector<double> inv_rms(T * C);
+    luisa::vector<float> gn;
+    luisa::vector_resize(gn, T * sw);
+    luisa::vector<double> inv_rms;
+    luisa::vector_resize(inv_rms, T * C);
     for (uint64_t t = 0u; t < T; ++t) {
         for (uint64_t c = 0u; c < C; ++c) {
             const uint64_t base = t * sw + c * H;
@@ -826,7 +830,7 @@ Result<Qwen4PleNgramProvider::Ptr> Qwen4PleNgramProvider::create_from_gguf(
         }
         borrow = true;
     } else {
-        owned.resize(static_cast<size_t>(expect));
+        luisa::vector_resize(owned, static_cast<size_t>(expect));
         if (auto s = reader.read_tensor_bytes(*info, owned); !s.ok()) {
             return Result<Ptr>::failure(std::move(s));
         }
@@ -926,7 +930,10 @@ Result<Qwen4PleNgramProvider::Ptr> Qwen4PleNgramProvider::_create(
         if (borrow_table) {
             p->_table_view = table_bytes;
         } else {
-            p->_table_owned.assign(table_bytes.begin(), table_bytes.end());
+            // Owned copy: one allocation, then a single bulk memcpy (the
+            // destination is fully overwritten, so no zero fill is needed).
+            luisa::vector_resize(p->_table_owned, table_bytes.size());
+            std::memcpy(p->_table_owned.data(), table_bytes.data(), table_bytes.size());
             p->_table_view = p->_table_owned;
         }
         // Worker count: explicit or clamp(hw/2, 2, 8).
@@ -959,7 +966,7 @@ Result<Qwen4PleNgramProvider::Ptr> Qwen4PleNgramProvider::_create(
             }
         }
         if (!p->_using_pinned) {
-            p->_staging.resize(static_cast<size_t>(staging_floats));
+            luisa::vector_resize(p->_staging, static_cast<size_t>(staging_floats));
             p->_staging_ptr = p->_staging.data();
         }
         // Optional direct-mapped hot-row cache (Plan 06 Track F hook).
@@ -971,7 +978,10 @@ Result<Qwen4PleNgramProvider::Ptr> Qwen4PleNgramProvider::_create(
             const uint64_t slots =
                 static_cast<uint64_t>(p->_cache_partitions) * p->_cache_per_partition;
             p->_cache_tags.assign(static_cast<size_t>(slots), UINT64_MAX);
-            p->_cache_rows.resize(static_cast<size_t>(slots) * p->_head_dim);
+            // Only the slots actually decoded are ever read (a tag equals a row
+            // id exclusively after its row was written), so no zero fill.
+            luisa::vector_resize(p->_cache_rows,
+                                 static_cast<size_t>(slots) * p->_head_dim);
             p->_cache_hits_per_partition.assign(p->_cache_partitions, 0u);
         }
         return Result<Ptr>::success(std::move(p));
@@ -1009,24 +1019,32 @@ Result<Qwen4PleNgramProvider::Ptr> Qwen4PleNgramProvider::_create(
             "device_max_shard_bytes");
     }
     p->_rows_per_shard = static_cast<uint32_t>(rows_per_shard);
-    // Upload every shard (host staging stays alive until the synchronize).
-    luisa::vector<luisa::vector<uint32_t>> host_shards;
-    host_shards.reserve(static_cast<size_t>(shard_count64));
+    // Upload every shard through ONE staging buffer: the buffer is reused for
+    // the next shard only after the recorded copy has synchronized, so peak
+    // staging host RAM is one shard instead of the whole table.
+    luisa::vector<uint32_t> shard_staging;
     p->_shards.reserve(static_cast<size_t>(shard_count64));
     for (uint64_t s = 0u; s < shard_count64; ++s) {
         const uint64_t row0 = s * rows_per_shard;
         const uint64_t nrows = std::min<uint64_t>(rows_per_shard, rows - row0);
         const uint64_t bytes = nrows * row_bytes;
         const uint64_t words = (bytes + 3u) / 4u;
-        auto &hv = host_shards.emplace_back(static_cast<size_t>(words), 0u);
-        std::memcpy(hv.data(), table_bytes.data() + row0 * row_bytes,
+        luisa::vector_resize(shard_staging, static_cast<size_t>(words));
+        if (bytes < words * 4u) {
+            // Zero the tail padding of the final partial word BEFORE the memcpy,
+            // which keeps the uploaded words bit-identical to a zero-filled
+            // staging vector.
+            shard_staging[static_cast<size_t>(words - 1u)] = 0u;
+        }
+        std::memcpy(shard_staging.data(), table_bytes.data() + row0 * row_bytes,
                     static_cast<size_t>(bytes));
         auto buf = device.create_buffer<uint32_t>(static_cast<size_t>(words));
         if (!buf) {
             return Result<Ptr>::failure(StatusCode::out_of_memory,
                                         "PLE shard buffer allocation failed", "shards");
         }
-        stream << buf.copy_from(luisa::span<const uint32_t>{hv});
+        stream << buf.copy_from(luisa::span<const uint32_t>{shard_staging})
+               << compute::synchronize();
         p->_device_table_bytes += words * 4u;
         p->_shards.emplace_back(std::move(buf));
     }
@@ -1057,7 +1075,7 @@ Result<Qwen4PleNgramProvider::Ptr> Qwen4PleNgramProvider::_create(
         return Result<Ptr>::failure(StatusCode::out_of_memory,
                                     "PLE triple buffer allocation failed", "triples");
     }
-    p->_triple_pack.resize(static_cast<size_t>(max_tokens_per_call) * 6u);
+    luisa::vector_resize(p->_triple_pack, static_cast<size_t>(max_tokens_per_call) * 6u);
     p->_lookup_shader = device.compile(make_qwen4_ple_ngram_lookup_kernel());
     if (!p->_lookup_shader) {
         return Result<Ptr>::failure(StatusCode::internal_error,
@@ -1092,12 +1110,11 @@ Status Qwen4PleNgramProvider::_resolve_batch(luisa::span<const uint32_t> tokens,
                                              Qwen4PleTokenHistory &history_out) noexcept {
     const auto t_begin = std::chrono::steady_clock::now();
     const uint32_t T = static_cast<uint32_t>(tokens.size());
-    _job.tokens.assign(tokens.begin(), tokens.end());
-    _job.triples.resize(3u * T);
+    luisa::vector_resize(_job.triples, 3u * T);
     qwen4_ple_resolve_triples(tokens, _params, history_in, _job.triples, history_out);
     if (_mode == Qwen4NgramMode::host_fiber) {
         const uint32_t N = T * _num_heads;
-        _job.row_ids.resize(N);
+        luisa::vector_resize(_job.row_ids, N);
         for (uint32_t i = 0u; i < T; ++i) {
             const int64_t t0 = _job.triples[3u * i + 0u];
             const int64_t t1 = _job.triples[3u * i + 1u];
@@ -1124,7 +1141,7 @@ Status Qwen4PleNgramProvider::_resolve_batch(luisa::span<const uint32_t> tokens,
         _job.unique_begin.clear();
         _job.sorted_items.clear();
         if (_job.dedup) {
-            _job.sorted_items.resize(N);
+            luisa::vector_resize(_job.sorted_items, N);
             std::iota(_job.sorted_items.begin(), _job.sorted_items.end(), 0u);
             const auto &row_ids = _job.row_ids;
             std::sort(_job.sorted_items.begin(), _job.sorted_items.end(),
@@ -1153,19 +1170,27 @@ Status Qwen4PleNgramProvider::_resolve_batch(luisa::span<const uint32_t> tokens,
         _job.bucket_items.clear();
         _job.bucket_begin.clear();
         if (_cache_partitions > 0u) {
-            luisa::vector<uint32_t> counts(_cache_partitions, 0u);
+            // Reused bucket scratch: sized once, then re-filled in place.
+            auto &counts = _job.bucket_counts;
+            luisa::vector_resize(counts, static_cast<size_t>(_cache_partitions));
+            std::fill(counts.begin(), counts.end(), 0u);
             const auto item_row = [this](uint32_t item) noexcept -> uint64_t {
                 return _job.dedup ? _job.unique_rows[item] : _job.row_ids[item];
             };
             for (uint32_t item = 0u; item < _job.work_items; ++item) {
                 ++counts[static_cast<uint32_t>(item_row(item) % _cache_partitions)];
             }
-            _job.bucket_begin.push_back(0u);
+            luisa::vector_resize(_job.bucket_begin,
+                                 static_cast<size_t>(_cache_partitions) + 1u);
+            _job.bucket_begin[0] = 0u;
             for (uint32_t b = 0u; b < _cache_partitions; ++b) {
-                _job.bucket_begin.push_back(_job.bucket_begin.back() + counts[b]);
+                _job.bucket_begin[b + 1u] = _job.bucket_begin[b] + counts[b];
             }
-            _job.bucket_items.resize(_job.work_items);
-            luisa::vector<uint32_t> cursor = _job.bucket_begin;
+            luisa::vector_resize(_job.bucket_items, _job.work_items);
+            auto &cursor = _job.bucket_cursor;
+            luisa::vector_resize(cursor, static_cast<size_t>(_cache_partitions));
+            std::memcpy(cursor.data(), _job.bucket_begin.data(),
+                        static_cast<size_t>(_cache_partitions) * sizeof(uint32_t));
             for (uint32_t item = 0u; item < _job.work_items; ++item) {
                 const uint32_t b =
                     static_cast<uint32_t>(item_row(item) % _cache_partitions);

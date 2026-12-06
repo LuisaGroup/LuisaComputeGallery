@@ -91,8 +91,11 @@ struct MatrixPackTarget {
             return Status::error(StatusCode::invalid_argument,
                                  "chunked packing requires a word-aligned K", "k");
         }
-        words.assign(static_cast<size_t>(packed_words(elements, format)), 0u);
-        scales.assign(static_cast<size_t>(scale_floats(k, n, format, group)), 0.0f);
+        // Every word/scale of the target is rewritten by add_chunk() before it
+        // is read (the chunk offsets tile the whole matrix), so the zero fill of
+        // assign() is pure overhead.
+        luisa::vector_resize(words, static_cast<size_t>(packed_words(elements, format)));
+        luisa::vector_resize(scales, static_cast<size_t>(scale_floats(k, n, format, group)));
         return Status::success();
     }
 
@@ -142,7 +145,8 @@ template<typename F>
     uint64_t chunk_rows = kChunkBytes / (k * 4u);
     if (chunk_rows == 0u) { chunk_rows = 1u; }
     if (chunk_rows > n) { chunk_rows = n; }
-    luisa::vector<float> buf(static_cast<size_t>(chunk_rows * k));
+    luisa::vector<float> buf;
+    luisa::vector_resize(buf, static_cast<size_t>(chunk_rows * k));
     luisa::vector<std::byte> raw;
     const auto f32 = static_cast<uint32_t>(luisa::qwen::GgufTensorType::f32);
     const auto bf16 = static_cast<uint32_t>(luisa::qwen::GgufTensorType::bf16);
@@ -163,7 +167,7 @@ template<typename F>
                 return s;
             }
         } else if (info.type == bf16) {
-            raw.resize(static_cast<size_t>(elems * 2u));
+            luisa::vector_resize(raw, static_cast<size_t>(elems * 2u));
             if (auto s = reader.read_tensor_bytes_at(info, row0 * k * 2u, raw); !s.ok()) {
                 return s;
             }
@@ -175,7 +179,7 @@ template<typename F>
             }
         } else if (info.type == q8_0) {
             const uint64_t row_bytes = (k / 32u) * luisa::qwen::kQ8_0BlockBytes;
-            raw.resize(static_cast<size_t>(rows * row_bytes));
+            luisa::vector_resize(raw, static_cast<size_t>(rows * row_bytes));
             if (auto s = reader.read_tensor_bytes_at(info, row0 * row_bytes, raw); !s.ok()) {
                 return s;
             }
@@ -207,7 +211,7 @@ template<typename F>
 [[nodiscard]] Status read_matrix_f32(luisa::qwen::GgufReader &reader,
                                      const luisa::qwen::GgufTensorInfo &info, uint64_t k,
                                      uint64_t n, luisa::vector<float> &out) noexcept {
-    out.assign(static_cast<size_t>(k * n), 0.0f);
+    luisa::vector_resize(out, static_cast<size_t>(k * n));
     return read_matrix_chunks(reader, info, k, n,
                               [&](uint64_t row0, uint64_t rows, luisa::span<const float> v) {
                                   std::memcpy(out.data() + row0 * k, v.data(), v.size_bytes());
@@ -239,13 +243,20 @@ struct PersistentBuild {
     if (auto s = target.add_chunk(0u, values); !s.ok()) { return s; }
     const uint64_t data_bytes = target.words.size() * 4u;
     const uint64_t scales_off = align_up_u64(data_bytes, kBlobAlignment);
+    const uint64_t scales_bytes = target.scales.size() * 4u;
     out.data_words = target.words.size();
     out.scales_word_offset = scales_off / 4u;
     out.scales_words = target.scales.size();
-    out.blob.assign(static_cast<size_t>(scales_off + target.scales.size() * 4u), std::byte{0});
+    // Every byte is either memcpy'd or explicitly zeroed below, so the result is
+    // bit-identical to the former `assign(total, 0)` without the extra multi-MB
+    // host-RAM pass.
+    luisa::vector_resize(out.blob, static_cast<size_t>(scales_off + scales_bytes));
     std::memcpy(out.blob.data(), target.words.data(), data_bytes);
-    if (!target.scales.empty()) {
-        std::memcpy(out.blob.data() + scales_off, target.scales.data(), target.scales.size() * 4u);
+    if (scales_off > data_bytes) {
+        std::memset(out.blob.data() + data_bytes, 0, static_cast<size_t>(scales_off - data_bytes));
+    }
+    if (scales_bytes != 0u) {
+        std::memcpy(out.blob.data() + scales_off, target.scales.data(), scales_bytes);
     }
     return Status::success();
 }
@@ -265,27 +276,50 @@ struct PersistentBuild {
     if (auto s = gate_t.add_chunk(0u, gate); !s.ok()) { return s; }
     if (auto s = up_t.add_chunk(0u, up); !s.ok()) { return s; }
     if (auto s = down_t.add_chunk(0u, down); !s.ok()) { return s; }
-    blob.assign(static_cast<size_t>(layout.total_bytes), std::byte{0});
-    const auto put = [&](uint64_t region_word_off, const void *src, size_t src_bytes,
-                         uint64_t dst_word_off) {
-        std::memcpy(blob.data() + (region_word_off + dst_word_off) * 4u, src, src_bytes);
+    luisa::vector_resize(blob, static_cast<size_t>(layout.total_bytes));
+    std::byte *const dst = blob.data();
+    // Zero ONLY the alignment gaps: every other byte is memcpy'd below, so the
+    // result is bit-identical to the former whole-blob zero fill.
+    const auto put = [dst](uint64_t dst_byte_off, const void *src, size_t src_bytes) {
+        std::memcpy(dst + dst_byte_off, src, src_bytes);
     };
+    const auto zero_gap = [dst](uint64_t begin, uint64_t end) {
+        if (end > begin) { std::memset(dst + begin, 0, static_cast<size_t>(end - begin)); }
+    };
+    const uint64_t gate_up_off = layout.gate_up_word_offset * 4u;
+    const uint64_t down_off = layout.down_word_offset * 4u;
+    const uint64_t scales_gate_up_off = layout.scales_gate_up_word_offset * 4u;
+    const uint64_t scales_down_off = layout.scales_down_word_offset * 4u;
+    const uint64_t gate_bytes = gate_t.words.size() * 4u;
+    const uint64_t up_bytes = up_t.words.size() * 4u;
+    const uint64_t down_bytes = down_t.words.size() * 4u;
+    const uint64_t gate_scale_bytes = gate_t.scales.size() * 4u;
+    const uint64_t up_scale_bytes = up_t.scales.size() * 4u;
+    const uint64_t down_scale_bytes = down_t.scales.size() * 4u;
     // gate_up = [gate rows | up rows] concatenated.
-    put(layout.gate_up_word_offset, gate_t.words.data(), gate_t.words.size() * 4u, 0u);
-    put(layout.gate_up_word_offset, up_t.words.data(), up_t.words.size() * 4u,
-        gate_t.words.size());
-    put(layout.down_word_offset, down_t.words.data(), down_t.words.size() * 4u, 0u);
-    if (!gate_t.scales.empty()) {
-        put(layout.scales_gate_up_word_offset, gate_t.scales.data(), gate_t.scales.size() * 4u, 0u);
-        put(layout.scales_gate_up_word_offset, up_t.scales.data(), up_t.scales.size() * 4u,
-            gate_t.scales.size());
-        put(layout.scales_down_word_offset, down_t.scales.data(), down_t.scales.size() * 4u, 0u);
+    put(gate_up_off, gate_t.words.data(), static_cast<size_t>(gate_bytes));
+    put(gate_up_off + gate_bytes, up_t.words.data(), static_cast<size_t>(up_bytes));
+    uint64_t filled = gate_up_off + gate_bytes + up_bytes;
+    zero_gap(filled, down_off);
+    put(down_off, down_t.words.data(), static_cast<size_t>(down_bytes));
+    filled = down_off + down_bytes;
+    zero_gap(filled, scales_gate_up_off);
+    if (gate_scale_bytes != 0u) {
+        put(scales_gate_up_off, gate_t.scales.data(), static_cast<size_t>(gate_scale_bytes));
+        put(scales_gate_up_off + gate_scale_bytes, up_t.scales.data(),
+            static_cast<size_t>(up_scale_bytes));
+        filled = scales_gate_up_off + gate_scale_bytes + up_scale_bytes;
+        zero_gap(filled, scales_down_off);
+        put(scales_down_off, down_t.scales.data(), static_cast<size_t>(down_scale_bytes));
+        filled = scales_down_off + down_scale_bytes;
     }
+    zero_gap(filled, layout.total_bytes);
     return Status::success();
 }
 
 [[nodiscard]] luisa::vector<std::byte> f32_blob(luisa::span<const float> values) {
-    luisa::vector<std::byte> out(values.size_bytes());
+    luisa::vector<std::byte> out;
+    luisa::vector_resize(out, values.size_bytes());
     std::memcpy(out.data(), values.data(), values.size_bytes());
     return out;
 }
@@ -297,12 +331,15 @@ struct StoreBuild {
 };
 
 void add_persistent_request(StoreBuild &build, PersistentBuild &&pb) {
+    // Measure the blob BEFORE moving it out: copying it into the request (the
+    // old behavior) held two full copies of every persistent tensor at once.
+    const uint64_t blob_bytes = pb.blob.size();
     ReadOnlyBufferRequest req;
     req.name = pb.name;
-    req.host_data = pb.blob;
+    req.host_data = std::move(pb.blob);
     req.type = ReadOnlyBufferType::Persistent;
     req.alignment = static_cast<uint32_t>(kBlobAlignment);
-    build.persistent_bytes += align_up_u64(pb.blob.size(), kBlobAlignment);
+    build.persistent_bytes += align_up_u64(blob_bytes, kBlobAlignment);
     build.requests.emplace_back(std::move(req));
     build.persistent.emplace_back(std::move(pb));
 }
@@ -514,7 +551,8 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry &geom, const Qwen4
         pb.cols = cols;
         pb.is_f32 = role_is_f32_kind(ref.role, cols);
         if (pb.is_f32) {
-            luisa::vector<float> values(static_cast<size_t>(info->element_count));
+            luisa::vector<float> values;
+            luisa::vector_resize(values, static_cast<size_t>(info->element_count));
             if (auto s = const_cast<luisa::qwen::GgufReader &>(gguf.primary())
                              .read_tensor_f32(*info, values);
                 !s.ok()) {
@@ -536,15 +574,21 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry &geom, const Qwen4
             }
             const uint64_t data_bytes = target.words.size() * 4u;
             const uint64_t scales_off = align_up_u64(data_bytes, kBlobAlignment);
+            const uint64_t scales_bytes = target.scales.size() * 4u;
             pb.data_words = target.words.size();
             pb.scales_word_offset = scales_off / 4u;
             pb.scales_words = target.scales.size();
-            pb.blob.assign(static_cast<size_t>(scales_off + target.scales.size() * 4u),
-                           std::byte{0});
+            // Every byte is either memcpy'd or explicitly zeroed below (the
+            // alignment gap between the words and the scales is the only one),
+            // so this is bit-identical to the former whole-blob zero fill.
+            luisa::vector_resize(pb.blob, static_cast<size_t>(scales_off + scales_bytes));
             std::memcpy(pb.blob.data(), target.words.data(), data_bytes);
-            if (!target.scales.empty()) {
-                std::memcpy(pb.blob.data() + scales_off, target.scales.data(),
-                            target.scales.size() * 4u);
+            if (scales_off > data_bytes) {
+                std::memset(pb.blob.data() + data_bytes, 0,
+                            static_cast<size_t>(scales_off - data_bytes));
+            }
+            if (scales_bytes != 0u) {
+                std::memcpy(pb.blob.data() + scales_off, target.scales.data(), scales_bytes);
             }
         }
         add_persistent_request(build, std::move(pb));
@@ -553,8 +597,10 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry &geom, const Qwen4
       const uint64_t trunk_experts = static_cast<uint64_t>(g.num_layers) * g.moe_num_experts;
       const uint64_t total_experts = trunk_experts + (include_mtp ? g.moe_num_experts : 0u);
     luisa::vector<luisa::string> expert_names(static_cast<size_t>(total_experts));
+    // Reused across all (layers x experts) packings: one allocation instead of
+    // three per expert (10,240+ experts on the canonical checkpoint).
+    luisa::vector<float> gate, up, down;
     const auto pack_expert = [&](uint32_t layer, bool is_mtp, uint32_t e) -> Status {
-        luisa::vector<float> gate, up, down;
         const uint64_t H = g.hidden_size;
         const uint64_t I = g.moe_intermediate_size;
         const auto load = [&](luisa::string_view part, luisa::vector<float> &dst, uint64_t k,
@@ -641,6 +687,8 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry &geom, const Qwen4
     }
     store->_persistent_bytes = store->_manager.stats().persistent_bytes;
     store->_offload_logical_bytes = layout.total_bytes * total_experts;
+    store->rebuild_persistent_index();
+    store->init_hot_scratch();
     return Result<Ptr>::success(std::move(store));
 }
 
@@ -742,6 +790,8 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry &geom, const Qwen4
     }
     store->_persistent_bytes = store->_manager.stats().persistent_bytes;
     store->_offload_logical_bytes = layout.total_bytes * total_experts;
+    store->rebuild_persistent_index();
+    store->init_hot_scratch();
     return Result<Ptr>::success(std::move(store));
 }
 
@@ -797,12 +847,53 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry &geom, const Qwen4
 // ---------------------------------------------------------------------------
 [[nodiscard]] const Qwen4PersistentTensor *
 Qwen4WeightStore::persistent(Qwen4TensorRole role, uint32_t layer) const noexcept {
-    for (size_t i = 0u; i < _persistent.size(); ++i) {
-        if (_persistent_roles[i] == role && _persistent_layers[i] == layer) {
-            return &_persistent[i];
-        }
+    const auto r = static_cast<uint32_t>(role);
+    if (r >= _persistent_role_count) { return nullptr; }
+    const uint32_t layer_slot = layer == kQwen4GlobalLayer ? _geometry.num_layers : layer;
+    if (layer_slot > _geometry.num_layers) { return nullptr; }
+    const size_t slot = static_cast<size_t>(layer_slot) * _persistent_role_count + r;
+    if (slot >= _persistent_index.size()) { return nullptr; }
+    const uint32_t idx = _persistent_index[slot];
+    return idx == UINT32_MAX ? nullptr : &_persistent[idx];
+}
+
+void Qwen4WeightStore::rebuild_persistent_index() noexcept {
+    // The role dimension adapts to the enum: one slot past the largest role the
+    // store actually registered (a new Qwen4TensorRole value just widens it).
+    uint32_t role_count = 0u;
+    for (const auto role : _persistent_roles) {
+        role_count = std::max(role_count, static_cast<uint32_t>(role) + 1u);
     }
-    return nullptr;
+    _persistent_role_count = role_count;
+    const size_t slots =
+        (static_cast<size_t>(_geometry.num_layers) + 1u) * static_cast<size_t>(role_count);
+    if (_persistent_index.size() != slots) { luisa::vector_resize(_persistent_index, slots); }
+    std::fill(_persistent_index.begin(), _persistent_index.end(), UINT32_MAX);
+    for (size_t i = 0u; i < _persistent_roles.size(); ++i) {
+        const uint32_t layer = i < _persistent_layers.size() ? _persistent_layers[i]
+                                                            : kQwen4GlobalLayer;
+        const uint32_t layer_slot = layer == kQwen4GlobalLayer ? _geometry.num_layers : layer;
+        if (layer_slot > _geometry.num_layers) { continue; }
+        auto &slot = _persistent_index[static_cast<size_t>(layer_slot) * role_count +
+                                       static_cast<uint32_t>(_persistent_roles[i])];
+        // First registration wins, exactly like the former linear scan.
+        if (slot == UINT32_MAX) { slot = static_cast<uint32_t>(i); }
+    }
+}
+
+void Qwen4WeightStore::init_hot_scratch() noexcept {
+    luisa::vector_resize(_wave_seen_stamp, static_cast<size_t>(_experts_per_layer));
+    std::fill(_wave_seen_stamp.begin(), _wave_seen_stamp.end(), 0u);
+    _wave_stamp = 0u;
+    _wave_unique_ids.clear();
+    _wave_names.clear();
+    luisa::vector_resize(_hit_stamp, static_cast<size_t>(_experts_per_layer));
+    std::fill(_hit_stamp.begin(), _hit_stamp.end(), 0u);
+    _hit_epoch = 0u;
+    // 1.0f matches ReadOnlyBufferRequest::importance, so an unchanged score never
+    // has to be pushed to the manager.
+    luisa::vector_resize(_expert_importance_last, static_cast<size_t>(_total_experts));
+    std::fill(_expert_importance_last.begin(), _expert_importance_last.end(), 1.0f);
 }
 
 [[nodiscard]] const luisa::string &Qwen4WeightStore::expert_name(uint32_t layer, bool is_mtp,
@@ -834,16 +925,24 @@ Qwen4WeightStore::persistent(Qwen4TensorRole role, uint32_t layer) const noexcep
         return Result<ExpertWaveGuard>::failure(StatusCode::invalid_argument,
                                                 "expert wave layer out of range", "layer");
     }
-    // Deduplicate, preserving first-seen order; validate ids.
-    luisa::vector<uint32_t> unique_ids;
-    luisa::vector<uint8_t> seen(_experts_per_layer, 0u);
+    // Deduplicate, preserving first-seen order; validate ids. The scratch is
+    // member state: one call stamp per expert instead of a fresh O(experts)
+    // zeroed array (and a fresh id/name list) on every wave.
+    auto &unique_ids = _wave_unique_ids;
+    unique_ids.clear();
+    ++_wave_stamp;
+    if (_wave_stamp == 0u) {// wrapped: restart the epoch from a clean stamp array
+        std::fill(_wave_seen_stamp.begin(), _wave_seen_stamp.end(), 0u);
+        _wave_stamp = 1u;
+    }
+    const uint32_t stamp = _wave_stamp;
     for (const uint32_t e : expert_ids) {
         if (e >= _experts_per_layer) {
             return Result<ExpertWaveGuard>::failure(StatusCode::invalid_argument,
                                                     "expert id out of range", "expert_ids");
         }
-        if (seen[e] == 0u) {
-            seen[e] = 1u;
+        if (_wave_seen_stamp[e] != stamp) {
+            _wave_seen_stamp[e] = stamp;
             unique_ids.emplace_back(e);
         }
     }
@@ -860,7 +959,8 @@ Qwen4WeightStore::persistent(Qwen4TensorRole role, uint32_t layer) const noexcep
     }
     const auto before = _manager.stats();
     uint64_t hits = 0u;
-    luisa::vector<luisa::string_view> names;
+    auto &names = _wave_names;
+    names.clear();
     names.reserve(unique_ids.size());
     for (const uint32_t e : unique_ids) {
         const auto &name = expert_name(layer, is_mtp, e);
@@ -926,14 +1026,25 @@ Qwen4WeightStore::persistent(Qwen4TensorRole role, uint32_t layer) const noexcep
     }
     const uint64_t trunk = static_cast<uint64_t>(_geometry.num_layers) * _experts_per_layer;
     const uint64_t base = is_mtp ? trunk : static_cast<uint64_t>(layer) * _experts_per_layer;
+    // O(K) hit marking with an epoch stamp (no O(experts * K) rescan and no
+    // per-call O(experts) clear of the scratch array).
+    ++_hit_epoch;
+    if (_hit_epoch == 0u) {// wrapped: restart the epoch from a clean stamp array
+        std::fill(_hit_stamp.begin(), _hit_stamp.end(), 0u);
+        _hit_epoch = 1u;
+    }
+    const uint32_t epoch = _hit_epoch;
+    for (const uint32_t id : expert_ids) {
+        if (id < _experts_per_layer) { _hit_stamp[id] = epoch; }
+    }
     for (uint32_t e = 0u; e < _experts_per_layer; ++e) {
-        bool hit = false;
-        for (const uint32_t id : expert_ids) {
-            if (id == e) { hit = true; break; }
-        }
+        const bool hit = _hit_stamp[e] == epoch;
         auto &ema = _expert_importance_ema[static_cast<size_t>(base + e)];
         ema = 0.95f * ema + 0.05f * (hit ? 1.0f : 0.0f);
         const float importance = std::min(10.0f, std::max(0.05f, ema));
+        auto &last = _expert_importance_last[static_cast<size_t>(base + e)];
+        if (importance == last) { continue; }// the manager already holds this score
+        last = importance;
         if (auto s = _manager.set_importance(expert_name(layer, is_mtp, e), importance); !s.ok()) {
             return s;
         }

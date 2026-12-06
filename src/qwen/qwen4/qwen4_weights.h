@@ -187,6 +187,16 @@ private:
                                        luisa::vector<luisa::qwen::ReadOnlyBufferRequest> &&requests,
                                        const Qwen4WeightConfig &config, uint64_t persistent_bytes,
                                        uint64_t expert_blob_bytes) noexcept;
+    // O(1) persistent() lookup: one slot per (layer slot, role). The layer slot
+    // is `layer`, with kQwen4GlobalLayer mapped to `num_layers`; the role count
+    // is derived from the roles actually registered, so a new Qwen4TensorRole
+    // value enlarges the index automatically. Called at the end of create() and
+    // create_from_mock(), after _persistent/_persistent_roles are populated.
+    void rebuild_persistent_index() noexcept;
+    // Sizes the reuse-only hot-path scratch (wave dedup stamps, router-hit
+    // stamps, last pushed importance). No allocation happens per wave or per
+    // router-hit update afterwards.
+    void init_hot_scratch() noexcept;
     [[nodiscard]] const luisa::string &expert_name(uint32_t layer, bool is_mtp,
                                                    uint32_t expert_id) const noexcept;
     [[nodiscard]] Qwen4ExpertViews resolve_expert_views(const luisa::string &name, uint32_t layer,
@@ -201,9 +211,25 @@ private:
     luisa::vector<Qwen4PersistentTensor> _persistent;
     luisa::vector<Qwen4TensorRole> _persistent_roles;
     luisa::vector<uint32_t> _persistent_layers;
+    // (layer_slot * _persistent_role_count + role) -> index into _persistent,
+    // UINT32_MAX when absent. layer_slot == num_layers holds the global/MTP set.
+    luisa::vector<uint32_t> _persistent_index;
+    uint32_t _persistent_role_count{0};
     // Expert names indexed by (is_mtp ? trunk_count + e : layer * experts + e).
     luisa::vector<luisa::string> _expert_names;
     luisa::vector<float> _expert_importance_ema;
+    // Reuse-only scratch of acquire_expert_wave (no per-wave heap traffic and
+    // no per-wave O(experts) clear: _wave_seen_stamp holds a call stamp).
+    luisa::vector<uint32_t> _wave_unique_ids;
+    luisa::vector<uint32_t> _wave_seen_stamp;
+    uint32_t _wave_stamp{0u};
+    luisa::vector<luisa::string_view> _wave_names;
+    // Reuse-only scratch of record_router_hits (epoch-stamped hit marks).
+    luisa::vector<uint32_t> _hit_stamp;
+    uint32_t _hit_epoch{0u};
+    // Last importance pushed to the manager per expert (1.0f == the request
+    // default), so unchanged scores skip the manager call entirely.
+    luisa::vector<float> _expert_importance_last;
     uint64_t _total_experts{0};
     uint64_t _persistent_bytes{0};
     uint64_t _offload_logical_bytes{0};

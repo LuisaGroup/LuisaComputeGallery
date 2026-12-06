@@ -243,68 +243,75 @@ private:
     Qwen4SequenceState::Ptr _state{};
 
     // ---- activation arena (all sized by _max_prefill_chunk) -------------------
-    compute::Buffer<uint32_t> _token_ids_dev{};
+    // ONE owning transient allocation. Every phase-disjoint scratch buffer
+    // below is a BufferView into it (256-byte aligned phase offsets, dead-stage
+    // reuse inside the GDN / QSA / MoE phases; see _allocate_arena()).
+    compute::Buffer<float> _scratch_arena{};
+    compute::BufferView<uint32_t> _token_ids_dev{}; // Phase E: [T]
     luisa::vector<uint32_t> _token_ids_host; // alive until the final submit+sync
-    compute::Buffer<float> _x_buf{};         // [T, C*H] residual stream
-    compute::Buffer<float> _norm_x_buf{};    // [T, C*H]
-    compute::Buffer<float> _hc_r_buf{};      // [T, B]
-    compute::Buffer<float> _hc_up_buf{};     // [T, C*H]
-    compute::Buffer<float> _hc_inj_raw_buf{};// [T, C]
-    compute::Buffer<float> _hc_inj_buf{};    // [T, C]
-    compute::Buffer<float> _block_in_buf{};  // [T, H]
-    compute::Buffer<float> _block_out_buf{}; // [T, H]
-    // PLE.
-    compute::Buffer<float> _ple_embed_buf{}; // [T, ple_embed_dim]
-    compute::Buffer<float> _ple_k_buf{};     // [T, C*H]
-    compute::Buffer<float> _ple_v_buf{};     // [T, H]
-    compute::Buffer<float> _ple_gv_buf{};    // [T, C*H]
-    // GDN.
-    compute::Buffer<float> _gdn_qkv_buf{};   // [T, qkv_dim]
-    compute::Buffer<float> _gdn_z_buf{};     // [T, v_dim]
-    compute::Buffer<float> _gdn_b_buf{};     // [T, v_heads]
-    compute::Buffer<float> _gdn_a_buf{};     // [T, v_heads]
-    compute::Buffer<float> _gdn_q_buf{};     // [T, q_dim]
-    compute::Buffer<float> _gdn_k_buf{};     // [T, k_dim]
-    compute::Buffer<float> _gdn_v_buf{};     // [T, v_dim]
-    compute::Buffer<float> _gdn_beta_buf{};  // [T, v_heads]
-    compute::Buffer<float> _gdn_g_buf{};     // [T, v_heads]
-    compute::Buffer<float> _gdn_attn_out{};  // [T, v_dim]
-    compute::Buffer<float> _gdn_normed{};    // [T, v_dim]
-    compute::Buffer<float> _gdn_ring_scratch{};  // [(K-1)*qkv_dim]
-    compute::Buffer<float> _gdn_w_scratch{};     // [T, v_dim] (chunk64)
-    compute::Buffer<float> _gdn_vnew_scratch{};  // [T, v_dim] (chunk64)
-    // QSA.
-    compute::Buffer<float> _qsa_q_gate_buf{};    // [T, 2*q_dim]
-    compute::Buffer<float> _qsa_k_raw_buf{};     // [T, kv_dim]
-    compute::Buffer<float> _qsa_v_in_buf{};      // [T, kv_dim]
-    compute::Buffer<float> _qsa_idx_qk_buf{};    // [T, idx_dim]
-    compute::Buffer<float> _qsa_q_buf{};         // [T, q_dim]
-    compute::Buffer<float> _qsa_gate_buf{};      // [T, q_dim]
-    compute::Buffer<float> _qsa_k_rot_buf{};     // [T, kv_dim]
-    compute::Buffer<float> _qsa_idx_q_buf{};     // [T, idx_q_heads*idx_head_dim]
-    compute::Buffer<float> _qsa_idx_raw_k_buf{}; // [T, idx_head_dim]
-    compute::Buffer<float> _qsa_scores_scratch{};// [T, score_stride]
-    compute::Buffer<int> _qsa_selected_buf{};    // [T, row_stride]
-    compute::Buffer<float> _qsa_attn_out{};      // [T, q_dim]
-    // MoE.
-    compute::Buffer<float> _router_logits{};     // [T, E]
-    compute::Buffer<uint32_t> _router_indices{}; // [T, K]
-    compute::Buffer<float> _router_weights{};    // [T, K]
-    compute::Buffer<float> _shared_gate_buf{};   // [T, Is]
-    compute::Buffer<float> _shared_up_buf{};     // [T, Is]
-    compute::Buffer<float> _shared_act_buf{};    // [T, Is]
-    compute::Buffer<float> _shared_out{};        // [T, H]
-    compute::Buffer<float> _shared_gate_logit{}; // [T, 1]
-    compute::Buffer<float> _moe_x_grouped{};     // [T*K, H]
-    compute::Buffer<float> _moe_y_grouped{};     // [T*K, H]
-    compute::Buffer<float> _moe_gate_up_scratch{};// [T, 2I]
-    compute::Buffer<float> _moe_act_scratch{};   // [T, I]
-    compute::Buffer<float> _moe_slot_outs{};     // [T, K, H]
-    compute::Buffer<uint32_t> _wave_token_perm_dev{}; // [T*K]
-    compute::Buffer<uint32_t> _wave_slot_ids_dev{};   // [T*K]
+    compute::Buffer<float> _x_buf{};         // [T, C*H] residual stream (persistent)
+    compute::BufferView<float> _norm_x_buf{};    // [T, C*H]  (phase A)
+    compute::BufferView<float> _hc_r_buf{};      // [T, B]    (phase A)
+    compute::BufferView<float> _hc_up_buf{};     // [T, C*H]  (phase A)
+    compute::BufferView<float> _hc_inj_raw_buf{};// [T, C]    (phase A)
+    compute::Buffer<float> _hc_inj_buf{};    // [T, C] (persistent)
+    compute::Buffer<float> _block_in_buf{};  // [T, H] (persistent)
+    compute::Buffer<float> _block_out_buf{}; // [T, H] (persistent)
+    // PLE (phase P).
+    compute::BufferView<float> _ple_embed_buf{}; // [T, ple_embed_dim]
+    compute::BufferView<float> _ple_k_buf{};     // [T, C*H]
+    compute::BufferView<float> _ple_v_buf{};     // [T, H]
+    compute::BufferView<float> _ple_gv_buf{};    // [T, C*H]
+    // GDN (phase G: persistent part + two dead-stage aliased stages).
+    compute::BufferView<float> _gdn_qkv_buf{};   // [T, qkv_dim]      stage G1
+    compute::BufferView<float> _gdn_z_buf{};     // [T, v_dim]        persistent G
+    compute::BufferView<float> _gdn_b_buf{};     // [T, v_heads]      stage G1
+    compute::BufferView<float> _gdn_a_buf{};     // [T, v_heads]      stage G1
+    compute::BufferView<float> _gdn_q_buf{};     // [T, q_dim]        persistent G
+    compute::BufferView<float> _gdn_k_buf{};     // [T, k_dim]        persistent G
+    compute::BufferView<float> _gdn_v_buf{};     // [T, v_dim]        persistent G
+    compute::BufferView<float> _gdn_beta_buf{};  // [T, v_heads]      persistent G
+    compute::BufferView<float> _gdn_g_buf{};     // [T, v_heads]      persistent G
+    compute::BufferView<float> _gdn_attn_out{};  // [T, v_dim]        persistent G
+    compute::BufferView<float> _gdn_normed{};    // [T, v_dim]        stage G2
+    compute::BufferView<float> _gdn_ring_scratch{};  // [(K-1)*qkv_dim] stage G1
+    compute::BufferView<float> _gdn_w_scratch{};     // [T, v_dim] (chunk64) stage G2
+    compute::BufferView<float> _gdn_vnew_scratch{};  // [T, v_dim] (chunk64) stage G2
+    // QSA (phase Q: persistent part + two dead-stage aliased stages).
+    compute::BufferView<float> _qsa_q_gate_buf{};    // [T, 2*q_dim]  stage Q1
+    compute::BufferView<float> _qsa_k_raw_buf{};     // [T, kv_dim]   stage Q1
+    compute::BufferView<float> _qsa_v_in_buf{};      // [T, kv_dim]   persistent Q
+    compute::BufferView<float> _qsa_idx_qk_buf{};    // [T, idx_dim]  stage Q1
+    compute::BufferView<float> _qsa_q_buf{};         // [T, q_dim]    persistent Q
+    compute::BufferView<float> _qsa_gate_buf{};      // [T, q_dim]    persistent Q
+    compute::BufferView<float> _qsa_k_rot_buf{};     // [T, kv_dim]   persistent Q
+    compute::BufferView<float> _qsa_idx_q_buf{};     // [T, idx_q_heads*idx_head_dim] persistent Q
+    compute::BufferView<float> _qsa_idx_raw_k_buf{}; // [T, idx_head_dim]            persistent Q
+    compute::BufferView<float> _qsa_scores_scratch{};// [qscore_rows, score_stride]  stage Q2
+    compute::BufferView<int> _qsa_selected_buf{};    // [T, row_stride]              stage Q2
+    compute::BufferView<float> _qsa_attn_out{};      // [T, q_dim]                   stage Q2
+    // MoE (phase M: persistent part + two dead-stage aliased stages).
+    compute::BufferView<float> _router_logits{};     // [T, E]           stage M1
+    compute::BufferView<uint32_t> _router_indices{}; // [T, K]           stage M1
+    compute::BufferView<float> _router_weights{};    // [T, K]           persistent M
+    compute::BufferView<float> _shared_gate_buf{};   // [T, Is]          stage M1
+    compute::BufferView<float> _shared_up_buf{};     // [T, Is]          stage M1
+    compute::BufferView<float> _shared_act_buf{};    // [T, Is]          stage M1
+    compute::BufferView<float> _shared_out{};        // [T, H]           persistent M
+    compute::BufferView<float> _shared_gate_logit{}; // [T, 1]           persistent M
+    compute::BufferView<float> _moe_x_grouped{};     // [T*K, H]         stage M2
+    compute::BufferView<float> _moe_y_grouped{};     // [T*K, H]         stage M2
+    compute::BufferView<float> _moe_gate_up_scratch{};// [T, 2I]         stage M2
+    compute::BufferView<float> _moe_act_scratch{};   // [T, I]           stage M2
+    compute::BufferView<float> _moe_slot_outs{};     // [T, K, H]        stage M2
+    compute::BufferView<uint32_t> _wave_token_perm_dev{}; // [T*K]        stage M2
+    compute::BufferView<uint32_t> _wave_slot_ids_dev{};   // [T*K]        stage M2
     // Final mixer / LM head.
-    compute::Buffer<float> _final_h_buf{};       // [T, H]
-    compute::Buffer<float> _logits_dev{};        // [T, vocab]
+    compute::BufferView<float> _final_h_buf{};   // [T, H] (phase A)
+    // [logits_dev_rows, vocab]: allocated for ONE row up front and grown on
+    // demand by forward_tokens (MTP verify needs all T rows).
+    compute::Buffer<float> _logits_dev{};
+    uint32_t _logits_dev_rows{1u}; // rows currently allocated in _logits_dev
     uint32_t _last_logits_rows{0};
     // 1-element float buffer bound wherever a kernel requires a valid scales
     // view but the format stores none (bf16).
@@ -317,6 +324,15 @@ private:
     luisa::vector<uint32_t> _host_router_indices; // [T*K]
     luisa::vector<uint32_t> _host_wave_token_perm;
     luisa::vector<uint32_t> _host_wave_slot_ids;
+    // Per-layer host expert grouping (counting sort, O(T*K) per layer instead
+    // of O(|views| * T * K)); pre-sized/reserved in _allocate_arena().
+    luisa::vector<uint32_t> _host_expert_counts;  // [E]    assignments per expert
+    luisa::vector<uint32_t> _host_expert_begin;   // [E+1]  bucket prefix sums
+    luisa::vector<uint32_t> _host_expert_cursor;  // [E]    scatter cursors
+    luisa::vector<uint32_t> _host_unique_experts; // <= E   resident-first wave order
+    luisa::vector<uint32_t> _host_expert_offset;  // <= E   per-wave view offsets
+    luisa::vector<uint32_t> _host_sorted_tokens;  // [T*K]  bucket-sorted token ids
+    luisa::vector<uint32_t> _host_sorted_slots;   // [T*K]  matching slot ids
 
     // Rule-5 benchmark context (1-byte NoopBenchContext when disabled).
     QWEN4_BENCH_DECLARE_CTX(_bench);

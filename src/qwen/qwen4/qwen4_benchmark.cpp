@@ -12,6 +12,7 @@
 #include "qwen4/qwen4_benchmark.h"
 
 #include <cstring>
+#include <type_traits>
 
 #if defined(_WIN32)
     #ifndef NOMINMAX
@@ -191,10 +192,15 @@ void for_each_ring(const luisa::vector<T> &ring, uint64_t written, F &&function)
 
 template <typename T>
 [[nodiscard]] luisa::vector<T> ring_copy(const luisa::vector<T> &ring, uint64_t written) {
+    // Every live slot holds a complete POD record, so the copy is one bulk
+    // allocation filled in place (no per-sample reallocation).
+    static_assert(std::is_trivially_copyable_v<T>);
     luisa::vector<T> out;
     const size_t     count = ring.empty() ? 0u : static_cast<size_t>(written < ring.size() ? written : ring.size());
-    out.reserve(count);
-    for_each_ring(ring, written, [&](const T &sample) { out.emplace_back(sample); });
+    if (count != 0u) {
+        auto *dst = static_cast<T *>(luisa::enlarge_by(out, count));
+        for_each_ring(ring, written, [&dst](const T &sample) { *dst++ = sample; });
+    }
     return out;
 }
 
@@ -451,13 +457,24 @@ void Qwen4BenchContext::init(Qwen4BenchTimingMode mode, Qwen4BenchCapacities cap
     _current_step   = 0u;
     _active_phase   = Qwen4PhaseSample{};
     _vram_peak_tracked = 0u;
-    _kernel_samples.assign(capacities.kernel_samples, Qwen4KernelSample{});
-    _host_samples.assign(capacities.host_samples, Qwen4HostSample{});
-    _phase_samples.assign(capacities.phase_samples, Qwen4PhaseSample{});
-    _mem_samples.assign(capacities.mem_samples, Qwen4MemSample{});
-    _offload_samples.assign(capacities.offload_samples, Qwen4OffloadSample{});
-    _fiber_samples.assign(capacities.fiber_samples, Qwen4FiberSample{});
-    _mtp_samples.assign(capacities.mtp_samples, Qwen4MtpSample{});
+    // The rings are reuse-only scratch: every slot is read exclusively through
+    // for_each_ring (which never touches more than the appended prefix) and every
+    // appended slot is fully overwritten by ring_append's `sample = T{}` plus the
+    // caller's field writes, so the capacity never needs a zero fill.
+    static_assert(std::is_trivially_copyable_v<Qwen4KernelSample>);
+    static_assert(std::is_trivially_copyable_v<Qwen4HostSample>);
+    static_assert(std::is_trivially_copyable_v<Qwen4PhaseSample>);
+    static_assert(std::is_trivially_copyable_v<Qwen4MemSample>);
+    static_assert(std::is_trivially_copyable_v<Qwen4OffloadSample>);
+    static_assert(std::is_trivially_copyable_v<Qwen4FiberSample>);
+    static_assert(std::is_trivially_copyable_v<Qwen4MtpSample>);
+    luisa::vector_resize(_kernel_samples, capacities.kernel_samples);
+    luisa::vector_resize(_host_samples, capacities.host_samples);
+    luisa::vector_resize(_phase_samples, capacities.phase_samples);
+    luisa::vector_resize(_mem_samples, capacities.mem_samples);
+    luisa::vector_resize(_offload_samples, capacities.offload_samples);
+    luisa::vector_resize(_fiber_samples, capacities.fiber_samples);
+    luisa::vector_resize(_mtp_samples, capacities.mtp_samples);
     _kernel_written  = 0u;
     _host_written    = 0u;
     _phase_written   = 0u;

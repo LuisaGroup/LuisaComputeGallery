@@ -125,7 +125,8 @@ Status ref_qwen4_hc_branch_rmsnorm(luisa::span<const float> X, luisa::span<const
     const uint64_t T = X.size() / sw;
     const bool one_plus = conv == Qwen4NormConvention::one_plus_w;
     const double eps64 = static_cast<double>(eps);
-    luisa::vector<double> row(H);
+    luisa::vector<double> row;// [H] scratch (fully overwritten before every read)
+    luisa::vector_resize(row, H);
     for (uint64_t t = 0u; t < T; ++t) {
         for (uint64_t c = 0u; c < C; ++c) {
             const uint64_t base = t * sw + c * H;
@@ -158,8 +159,12 @@ Status ref_qwen4_hc_pre_mix(luisa::span<const float> norm_X, luisa::span<const f
         return err_invalid_ops("HC pre-mix inject shape mismatch", "inject");
     }
     const double inv_c = 1.0 / static_cast<double>(C);
-    luisa::vector<double> r(B);
-    luisa::vector<double> g(sw);
+    // Both scratch rows are fully overwritten element by element before any
+    // read, so no zero-initialization is required.
+    luisa::vector<double> r;
+    luisa::vector<double> g;
+    luisa::vector_resize(r, B);
+    luisa::vector_resize(g, sw);
     for (uint64_t t = 0u; t < T; ++t) {
         const float *nx = norm_X.data() + t * sw;
         // r = SiLU((W_down * norm_X) / C)
@@ -255,7 +260,8 @@ Status ref_qwen4_gdn_conv4_silu_l2norm(luisa::span<const float> qkv_in,
     const double eps64 = static_cast<double>(eps);
     const double q_scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
     // conv + SiLU into a temporary, then per-head norms.
-    luisa::vector<double> conv_row(qkv);
+    luisa::vector<double> conv_row;// [qkv] fully overwritten per t
+    luisa::vector_resize(conv_row, qkv);
     auto sample_at = [&](int64_t tau, uint64_t ch) -> double {
         if (tau >= 0) {
             return static_cast<double>(qkv_in[static_cast<uint64_t>(tau) * qkv + ch]);
@@ -353,8 +359,10 @@ Status ref_qwen4_gdn_recurrent(luisa::span<const float> q, luisa::span<const flo
     }
     const uint32_t group = v_heads / qk_heads;
     const uint64_t D = head_dim;
-    luisa::vector<double> S(D * D);
-    luisa::vector<double> pred(D);
+    luisa::vector<double> S;// [D, D] state copy, fully loaded from `state`
+    luisa::vector<double> pred;// [D] fully overwritten per t
+    luisa::vector_resize(S, D * D);
+    luisa::vector_resize(pred, D);
     for (uint64_t h = 0u; h < v_heads; ++h) {
         // Qwen4 mapping: each Q/K head serves `group` CONSECUTIVE V heads.
         const uint32_t qkh = static_cast<uint32_t>(h) / group;
@@ -411,13 +419,23 @@ Status ref_qwen4_gdn_chunk64_wy_ut(luisa::span<const float> q, luisa::span<const
     constexpr uint64_t CHUNK = 64u;
     const uint32_t group = v_heads / qk_heads;
     const uint64_t D = head_dim;
-    // Per-head FP64 workspaces.
-    luisa::vector<double> A(CHUNK * CHUNK);   // strict-lower KKT, then its UT inverse
-    luisa::vector<double> sg(CHUNK);          // chunk-local cumulative log decay
-    luisa::vector<double> sb(CHUNK);          // chunk betas
-    luisa::vector<double> W(CHUNK * D);       // W = A_inv diag(beta exp(sg)) K
-    luisa::vector<double> v_new(CHUNK * D);   // v_new = U - W H_c
-    luisa::vector<double> H(D * D);           // chunk-start state (key-first [k][v])
+    // Per-head FP64 workspaces. Every entry that is ever read is written first
+    // ([0, count) for the chunk-sized ones, [0, i] for the UT stage), so the
+    // uninitialized resize is exact and skips the zero-fill.
+    luisa::vector<double> A;// [CHUNK, CHUNK] strict-lower KKT, then its UT inverse
+    luisa::vector<double> sg;// [CHUNK] chunk-local cumulative log decay
+    luisa::vector<double> sb;// [CHUNK] chunk betas
+    luisa::vector<double> W;// [CHUNK, D] W = A_inv diag(beta exp(sg)) K
+    luisa::vector<double> v_new;// [CHUNK, D] v_new = U - W H_c
+    luisa::vector<double> H;// [D, D] chunk-start state (key-first [k][v])
+    luisa::vector<double> stage;// [CHUNK] UT row staging (hoisted out of the t0 loop)
+    luisa::vector_resize(A, CHUNK * CHUNK);
+    luisa::vector_resize(sg, CHUNK);
+    luisa::vector_resize(sb, CHUNK);
+    luisa::vector_resize(W, CHUNK * D);
+    luisa::vector_resize(v_new, CHUNK * D);
+    luisa::vector_resize(H, D * D);
+    luisa::vector_resize(stage, CHUNK);
     for (uint64_t h = 0u; h < v_heads; ++h) {
         const uint32_t qkh = static_cast<uint32_t>(h) / group;
         float *state = state_inout.data() + h * D * D;
@@ -455,7 +473,8 @@ Status ref_qwen4_gdn_chunk64_wy_ut(luisa::span<const float> q, luisa::span<const
             // UT transform: A <- (I + strict_lower(A))^-1 by forward substitution.
             // Row i is staged before any element overwrites the still-needed
             // original row-i values (the same staging the GPU kernel does).
-            luisa::vector<double> stage(CHUNK);
+            // `stage` is hoisted above the t0 loop (its [0, i] entries are fully
+            // rewritten every iteration).
             for (uint64_t i = 0u; i < count; ++i) {
                 for (uint64_t j = 0u; j <= i; ++j) {
                     double value = (i == j) ? 1.0 : 0.0;
@@ -586,7 +605,8 @@ Status ref_qwen4_qsa_prepare_qkv_idx(
     const double eps64 = static_cast<double>(eps);
     const double theta = static_cast<double>(rope_theta);
     const uint32_t half = rope_dims / 2u;
-    luisa::vector<double> row(std::max<uint64_t>(head_dim, idx_head_dim));
+    luisa::vector<double> row;// [max(head_dim, idx_head_dim)] per-head scratch
+    luisa::vector_resize(row, std::max<uint64_t>(head_dim, idx_head_dim));
     for (uint64_t t = 0u; t < T; ++t) {
         const double pos = static_cast<double>(pos0 + t);
         // Q heads: per-head [Q | gate] split, norm + RoPE on Q only.
@@ -664,7 +684,8 @@ Status ref_qwen4_qsa_compress_groups(luisa::span<const float> idx_raw_k,
         }
         return static_cast<double>(idx_raw_k[(j - tail_len_inout) * idx_head_dim + d]);
     };
-    luisa::vector<double> mean(idx_head_dim);
+    luisa::vector<double> mean;// [idx_head_dim] mean-pooled row, fully overwritten
+    luisa::vector_resize(mean, idx_head_dim);
     for (uint64_t g = 0u; g < num_groups; ++g) {
         const uint64_t group_pos =
             static_cast<uint64_t>(group_start_pos_inout) + g * block_size;
@@ -737,8 +758,11 @@ Status ref_qwen4_qsa_select_topk(luisa::span<const float> idx_q,
         return err_invalid_ops("QSA select row_stride mismatch", "row_stride");
     }
     const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(idx_head_dim));
-    luisa::vector<double> scores(num_blocks);
-    luisa::vector<uint32_t> picked(top_k_blocks);
+    luisa::vector<double> scores;// [num_blocks] scored blocks (fully overwritten)
+    luisa::vector<uint32_t> picked;// [top_k_blocks] top blocks (fully overwritten)
+    luisa::vector<double> work;// [num_complete] selection copy (re-resized per t)
+    luisa::vector_resize(scores, num_blocks);
+    luisa::vector_resize(picked, top_k_blocks);
     for (uint64_t t = 0u; t < T; ++t) {
         const uint32_t pos_t = pos0 + static_cast<uint32_t>(t);
         const uint64_t num_complete = pos_t / block_size;
@@ -759,7 +783,7 @@ Status ref_qwen4_qsa_select_topk(luisa::span<const float> idx_q,
         // lower block index breaks ties. Selection order (descending score).
         const uint64_t count = std::min<uint64_t>(num_complete, top_k_blocks);
         // Mark selected blocks in a copy of the score array.
-        luisa::vector<double> work(num_complete);
+        luisa::vector_resize(work, num_complete);
         for (uint64_t b = 0u; b < num_complete; ++b) { work[b] = scores[b]; }
         for (uint64_t i = 0u; i < count; ++i) {
             uint64_t best = 0u;
@@ -811,7 +835,8 @@ Status ref_qwen4_qsa_sparse_attn(luisa::span<const float> q, luisa::span<const f
     }
     const uint32_t group = q_heads / kv_heads;
     const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
-    luisa::vector<double> acc(head_dim);
+    luisa::vector<double> acc;// [head_dim] online-softmax accumulator (explicitly zeroed)
+    luisa::vector_resize(acc, head_dim);
     for (uint64_t t = 0u; t < T; ++t) {
         const int32_t *row = selected_indices.data() + t * row_stride;
         const uint32_t valid_count = static_cast<uint32_t>(row[max_selected]);
@@ -875,7 +900,8 @@ Status ref_qwen4_dense_causal_gqa_attn(luisa::span<const float> q, luisa::span<c
     }
     const uint32_t group = q_heads / kv_heads;
     const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
-    luisa::vector<double> acc(head_dim);
+    luisa::vector<double> acc;// [head_dim] online-softmax accumulator (explicitly zeroed)
+    luisa::vector_resize(acc, head_dim);
     for (uint64_t t = 0u; t < T; ++t) {
         const uint64_t pos_t = static_cast<uint64_t>(pos0) + t;
         for (uint32_t qh = 0u; qh < q_heads; ++qh) {
@@ -923,8 +949,10 @@ Status ref_qwen4_moe_router_topk(luisa::span<const float> logits, uint32_t E, ui
         return err_invalid_ops("MoE router topk shape mismatch", "shapes");
     }
     const uint64_t T = logits.size() / E;
-    luisa::vector<double> probs(E);
-    luisa::vector<double> work(E);
+    luisa::vector<double> probs;// [E] softmax row (fully overwritten)
+    luisa::vector<double> work;// [E] selection copy (fully overwritten)
+    luisa::vector_resize(probs, E);
+    luisa::vector_resize(work, E);
     for (uint64_t t = 0u; t < T; ++t) {
         const float *row = logits.data() + t * E;
         double mx = -std::numeric_limits<double>::infinity();
@@ -1310,55 +1338,18 @@ Qwen4PackedGemvKernel make_qwen4_packed_gemv_kernel(Qwen4WeightFormat format) no
                 const auto w_base = warp * words;
                 Var<uint> scale_base = def(0u);
                 if (format != Qwen4WeightFormat::bf16) { scale_base = warp * gpr; }
-                $for (m, 0u, M, 1u) {
-                    Var<float> acc = def(0.0f);
-                    $for (wi, lane, words, 32u) {
-                        const auto word = w.read(w_base + wi);
-                        const auto ki = wi * pack;
-                        Var<float> scale = def(1.0f);
-                        if (format != Qwen4WeightFormat::bf16) {
-                            scale = scales.read(scale_base + wi / group_words);
-                        }
-                        Var<float> wv[8];
-                        qwen4_decode_word(format, word, scale, wv);
-                        for (uint32_t j = 0u; j < pack; ++j) {
-                            acc += x.read(m * K + ki + j) * wv[j];
-                        }
-                    };
-                    acc = warp_active_sum(acc);
-                    $if (lane == 0u) {
-                        Var<float> v = acc;
-                        $if (has_residual != 0u) { v += residual.read(m * N + warp); };
-                        y.write(m * N + warp, v);
-                    };
-                };
-            };
-        }};
-}
-
-// ---------------------------------------------------------------------------
-// 3. packed_gemm (one thread per output)
-// ---------------------------------------------------------------------------
-Qwen4PackedGemmKernel make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) noexcept {
-    return Qwen4PackedGemmKernel{
-        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales,
-                 BufferVar<float> residual, BufferVar<float> y, UInt M, UInt N, UInt K,
-                 UInt group, UInt has_residual, UInt padded_cols) noexcept {
-            set_block_size(128u, 1u, 1u);
-            set_name("qwen4_packed_gemm");
-            const uint32_t pack = qwen4_pack_of(format);
-            const auto linear = qwen4_linear_id();
-            const auto m = linear / padded_cols;
-            const auto n = linear % padded_cols;
-            $if (m < M & n < N & K > 0u) {
-                const auto words = K / pack;
-                const auto gpr = (K + group - 1u) / group;
-                const auto group_words = group / pack;
-                const auto w_base = n * words;
-                Var<uint> scale_base = def(0u);
-                if (format != Qwen4WeightFormat::bf16) { scale_base = n * gpr; }
-                Var<float> acc = def(0.0f);
-                $for (wi, 0u, words, 1u) {
+                // Inverted loop order: the weight column of this warp is loaded
+                // and decoded EXACTLY ONCE and reused for all M rows (the
+                // previous shape re-read and re-decoded the entire column once
+                // per row, i.e. M x the weight traffic). M <= 8 is guarded
+                // above, and every `m < M` test is uniform across the warp (m is
+                // a host constant, M a uniform kernel argument), so every
+                // warp_active_sum below stays 100% convergent. The per-(m, n)
+                // FP32 accumulation order is IDENTICAL to the previous shape:
+                // the same 32-lane strided wi walk feeding the same fold.
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for (wi, lane, words, 32u) {
                     const auto word = w.read(w_base + wi);
                     const auto ki = wi * pack;
                     Var<float> scale = def(1.0f);
@@ -1367,13 +1358,91 @@ Qwen4PackedGemmKernel make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) no
                     }
                     Var<float> wv[8];
                     qwen4_decode_word(format, word, scale, wv);
-                    for (uint32_t j = 0u; j < pack; ++j) {
-                        acc += x.read(m * K + ki + j) * wv[j];
+                    for (uint32_t m = 0u; m < 8u; ++m) {
+                        $if (m < M) {
+                            const auto x_base = m * K + ki;
+                            for (uint32_t j = 0u; j < pack; ++j) {
+                                acc[m] += x.read(x_base + j) * wv[j];
+                            }
+                        };
                     }
                 };
-                Var<float> v = acc;
-                $if (has_residual != 0u) { v += residual.read(m * N + n); };
-                y.write(m * N + n, v);
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    $if (m < M) {
+                        Var<float> sum = warp_active_sum(acc[m]);
+                        $if (lane == 0u) {
+                            $if (has_residual != 0u) { sum += residual.read(m * N + warp); };
+                            y.write(m * N + warp, sum);
+                        };
+                    };
+                };
+            };
+        }};
+}
+
+// ---------------------------------------------------------------------------
+// 3. packed_gemm (one warp per (m_tile, n) of up to BM = 8 rows)
+// ---------------------------------------------------------------------------
+Qwen4PackedGemmKernel make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) noexcept {
+    return Qwen4PackedGemmKernel{
+        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales,
+                 BufferVar<float> residual, BufferVar<float> y, UInt M, UInt N, UInt K,
+                 UInt group, UInt has_residual, UInt padded_cols) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_packed_gemm");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            // Coalesced warp-per-column kernel: warp -> (m_tile, n) with
+            // padded_cols == N (see Qwen4DslOps::packed_gemm). Each warp walks
+            // its weight column once (32-lane strided, coalesced) and reuses
+            // every decoded word for the up to BM = 8 rows of its m-tile, i.e.
+            // 8x fewer weight loads than the previous one-thread-per-(m, n)
+            // kernel whose consecutive threads read strided weight words.
+            const auto m_tile = warp / padded_cols;
+            const auto n = warp % padded_cols;
+            const auto m0 = m_tile * 8u;
+            $if (m0 < M & n < N & K > 0u) {
+                const auto words = K / pack;
+                const auto gpr = (K + group - 1u) / group;
+                const auto group_words = group / pack;
+                const auto w_base = n * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = n * gpr; }
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for (wi, lane, words, 32u) {
+                    const auto word = w.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16) {
+                        scale = scales.read(scale_base + wi / group_words);
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    // `m0 + dm < M` is uniform across the 32 lanes (m0 and M are
+                    // warp-uniform), so every warp_active_sum below is 100%
+                    // convergent.
+                    for (uint32_t dm = 0u; dm < 8u; ++dm) {
+                        $if (m0 + dm < M) {
+                            const auto x_base = (m0 + dm) * K + ki;
+                            for (uint32_t j = 0u; j < pack; ++j) {
+                                acc[dm] += x.read(x_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t dm = 0u; dm < 8u; ++dm) {
+                    $if (m0 + dm < M) {
+                        Var<float> sum = warp_active_sum(acc[dm]);
+                        $if (lane == 0u) {
+                            const auto out_index = (m0 + dm) * N + n;
+                            $if (has_residual != 0u) { sum += residual.read(out_index); };
+                            y.write(out_index, sum);
+                        };
+                    };
+                };
             };
         }};
 }
@@ -2200,17 +2269,24 @@ Qwen4QsaIdxCompressKernel make_qwen4_qsa_idx_compress_kernel() noexcept {
                 sync_block();
                 const auto total = part[0] + part[1] + part[2] + part[3];
                 const auto inv = rsqrt(total / cast<float>(idx_head_dim) + eps);
+                // Partial RoPE covers exactly [0, 2 * (rope_dims / 2)) ==
+                // [0, rope_dims) for the even rope_dims the reference requires.
+                const auto half = rope_dims / 2u;
                 // Phase 3: (1+w) RMSNorm, staged and written un-rotated.
+                // Only the NON-rotated tail is stored here: phase 4 immediately
+                // overwrites the rotated prefix [0, rope_dims) with the RoPE
+                // result, so storing it twice would be a redundant global
+                // write. Every thread still stages its normalized value (phase 4
+                // reads it back).
                 $for (d, tid, idx_head_dim, 128u) {
                     Var<float> we = idx_k_norm_w.read(d);
                     $if (one_plus_w != 0u) { we += 1.0f; };
                     const auto n = stage[d] * inv * we;
                     stage[d] = n;
-                    compressed_k.write(block * idx_head_dim + d, n);
+                    $if (d >= 2u * half) { compressed_k.write(block * idx_head_dim + d, n); };
                 };
                 sync_block();
                 // Phase 4: partial RoPE at the GROUP-START position.
-                const auto half = rope_dims / 2u;
                 $for (p, tid, half, 128u) {
                     const auto x0 = stage[p];
                     const auto x1 = stage[p + half];
@@ -2912,9 +2988,16 @@ Status Qwen4DslOps::packed_gemm(compute::CommandList &cmd, compute::BufferView<f
     if (_format == Qwen4WeightFormat::w4_a16 && K % _group != 0u) {
         return err_invalid_ops("w4 gemm requires K % group == 0", "K");
     }
-    auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(M) * N, 128u);
+    // One warp per (m_tile, n) output column of an up to 8-row m-tile: the
+    // decoded weight column is reused across the tile, cutting the weight
+    // traffic by up to 8x, and the 32 lanes of a warp read consecutive words of
+    // the column (coalesced) instead of strided ones.
+    const uint32_t m_tiles =
+        static_cast<uint32_t>((static_cast<uint64_t>(M) + 7u) / 8u);
+    auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(m_tiles) * N);
     if (!plan.ok()) { return plan.status; }
     const auto residual_view = has_res ? residual : _dummy.view();
+    // padded_cols == N: the flattening factor the warp kernel folds warp ids by.
     cmd << _gemm(x, w, scales, residual_view, y, M, N, K, _group, has_res ? 1u : 0u, N)
                .dispatch(plan.value->threads_x, plan.value->threads_y);
     return Status::success();
