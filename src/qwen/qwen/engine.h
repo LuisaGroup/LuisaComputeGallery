@@ -19,6 +19,7 @@
 
 #include "qwen/benchmark.h"
 #include "qwen/caps.h"
+#include "qwen/memory_report.h"
 #include "qwen/weights.h"
 
 namespace luisa::qwen {
@@ -84,6 +85,11 @@ struct QwenEngineInfo {
     // Carried here so a benchmark log is self-describing: "the accelerator did
     // not help" stays distinguishable from "the accelerator never engaged".
     QwenBackendCaps caps{};
+    // Memory accounting of this engine (opt_plan/10 section 3.6): host arena,
+    // device page, KV committed/spare heaps and the upload-path split. Filled at
+    // create from the allocator and the capability record; printed by
+    // example_qwen --memory-report.
+    QwenMemoryReport memory{};
 };
 
 class QwenEngine;

@@ -234,6 +234,55 @@ Sparse-cache validation: **78 allocator checks pass on each of CUDA, DX, and VK*
 
 Final optimized validation: **473 DSL operator checks pass on each of CUDA, DX, and VK**, and **36 MTP checks pass on each backend**. Host suites pass with 470 engine assertions, 367 speculative assertions, 223 GGUF assertions, and 3164 weight assertions; the offline self-test also passes. A real 33-token chat run produces identical IDs with `--decode-flight 0` and `4`. The final relinked BF16 executable reproduces 13.970 ms/token and 14.5–14.6 ms TTFT in the benchmark/smoke configuration.
 
+Memory
+
+The engine allocates in two layers, and both are inspectable.
+
+* **Host payloads are `luisa::Blob`s.** GGUF metadata strings (the tokenizer's
+  ~248 k pieces and ~85 k merges) live in one `QwenHostArena` slab chain instead
+  of one heap block per string; the tokenizer copies each piece exactly once;
+  the constructed `tokenizer.json` is a 64 B-aligned owned blob; and the upload
+  staging is four reusable blobs allocated once per load. A load that only copies
+  raw GGUF bytes allocates **zero** host staging.
+* **Device resources are page-multiple slabs.** `QwenDeviceArena` carves the 426
+  weight tensors out of `compute::ByteBuffer` slabs whose page is
+  `device.memory_granularity()` (64 KiB on DX/VK, 2 MiB on CUDA) and whose size is
+  a whole number of pages, capped at 1 GiB (clamped to
+  `max_storage_buffer_range` on Vulkan). Requests of 8 pages or more are page
+  aligned; smaller ones are packed with a 256 B quantum. The arena keeps a
+  `name -> slab/offset/bytes` table, which replaces the per-resource driver names
+  the old one-buffer-per-tensor layout had.
+* **Every host->device payload byte travels through `DStorageExt`.** There is no
+  second transport and no flag to select one: the loader opens the GGUF as a
+  direct-storage file, moves the tensors whose GGUF layout already *is* the device
+  ABI straight into the arena (Path A, zero host staging), and moves converted
+  payloads (BF16->F32 dense, FP8 quantisation) out of DMA-ready host blocks
+  (Path B). Batches are submitted unordered (arena slices are pairwise disjoint),
+  so DX sorts by source offset and coalesces adjacent reads; the queue is
+  throttled by `query_queue_status()`. A missing extension, a failed
+  `create_stream()` or a failed `allocate_host_memory()` is a recoverable
+  `unsupported`/`out_of_memory` failure naming the backend -- never a silent
+  `copy_from` fallback. `wait_ready()` (called by `upload()`) is the single
+  visibility barrier against the compute stream.
+* **KV heaps are reused across sessions.** `reset()` keeps the retired sparse
+  heaps in a spare list (after the unmap retired) and the next `ensure_capacity()`
+  takes from it, so a second session performs no `allocate_sparse_buffer_heap()`
+  call. `spare_heap_count()`/`heap_reuse_count()` report it.
+
+Measured on an RTX 4060 / driver 13030 with `data/Qwen3.5-4B-BF16.gguf`: 426
+tensors, 8 413 425 664 payload bytes, **444 direct-storage requests in 18 batches
+with a single `synchronize()`**, 285 slabs, 0.02 % padding+slack, and every tensor
+verified byte-identical through the compute stream. `--memory-report` prints the
+host arena, the weight arena, the KV counters and the upload-path split
+(`--ds-sidecar`, `--ds-chunk` and `--ds-staging` remain the transport knobs; the
+`.dsgk` sidecar itself is not implemented, see `opt_plan/10-memory-optimization.md`
+section 5).
+
+Environment note: on this machine the direct-storage layer itself is degraded (the
+pre-existing `example_dstorage` demo fails and crashes at process exit on all three
+backends), so load-time A/B gates could not be measured; see
+`opt_plan/10-memory-optimization.md` section 3.
+
 Known limitations
 
 - Text only: no vision tower. Sampling currently has temperature only, not top-k/top-p.

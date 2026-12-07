@@ -44,6 +44,7 @@
 #include "ocr/tokenizer.h"
 #include "qwen/common.h"
 #include "qwen/gguf.h"
+#include "qwen/host_arena.h"
 
 namespace luisa::qwen {
 
@@ -123,8 +124,17 @@ public:
     [[nodiscard]] Result<luisa::vector<uint32_t>> chat_prompt_ids(luisa::string_view user_prompt) const;
     [[nodiscard]] Result<luisa::string> chat_prompt_text(luisa::string_view user_prompt) const;
 
-    // The constructed HF tokenizer.json document (diagnostics / tooling).
-    [[nodiscard]] const luisa::string &hf_tokenizer_json() const noexcept { return _json; }
+    // The constructed HF tokenizer.json document (diagnostics / tooling). Held
+    // in one 64 B-aligned owned blob instead of a luisa::string (opt_plan/10 H5).
+    [[nodiscard]] luisa::string_view hf_tokenizer_json() const noexcept {
+        return luisa::string_view{reinterpret_cast<const char *>(_json.data()), _json.size()};
+    }
+
+    // Host-arena accounting of the vocab/merge text (one slab chain instead of
+    // ~580 k small string blocks).
+    [[nodiscard]] const QwenHostArenaStats &text_arena_stats() const noexcept {
+        return _text_arena.stats();
+    }
 
     // Exact Qwen3.5 pre-tokenization of one NORMAL (special-token-free) text
     // chunk into byte spans. Exposed for tests; mirrors llama.cpp
@@ -146,20 +156,39 @@ public:
 
 private:
     QwenTokenizer() noexcept = default;
+    // Concatenate two views into `_merge_key` (with an optional '\0' separator)
+    // and return the scratch view. No heap traffic once the blob has grown.
+    [[nodiscard]] luisa::string_view _scratch_concat(luisa::string_view a,
+                                                     luisa::string_view b,
+                                                     bool nul_separator) const noexcept;
 
+    // Hash map over arena-backed views: keys are stable for the tokenizer's
+    // lifetime, so the map never owns a copy of a piece or a rank key.
+    using PieceMap = luisa::unordered_map<luisa::string_view, uint32_t,
+                                         luisa::hash<luisa::string_view>>;
+
+    // R5: the text arena is declared BEFORE everything that borrows from it.
+    // `_text_arena` owns the single copy of the token pieces and merge keys; the
+    // reader's arena is not borrowed (the tokenizer must not depend on the
+    // reader's lifetime).
+    QwenHostArena _text_arena;
+    QwenStagingBlob _json;
+    // Encode-time "a\0b" / "a"+"b" scratch: reused across lookups so the BPE loop
+    // performs no heap allocation per symbol pair.
+    mutable QwenStagingBlob _merge_key;
     QwenTokenizerInfo _info;
-    luisa::string _json;
     luisa::unique_ptr<ocr::Tokenizer, ocr::TokenizerDeleter> _base;
     // Exact vocab tables (indexed by id) for the qwen35 encode path.
-    luisa::vector<luisa::string> _pieces;
-    luisa::unordered_map<luisa::string, uint32_t> _piece_to_id;
-    // Merge ranks keyed "a\0b" (same convention as the OCR BPE engine).
-    luisa::unordered_map<luisa::string, uint32_t> _ranks;
+    luisa::vector<luisa::string_view> _pieces;
+    PieceMap _piece_to_id;
+    // Merge ranks keyed "a\0b" (same convention as the OCR BPE engine); the key
+    // bytes live in `_text_arena`.
+    PieceMap _ranks;
     // Single-byte base token ids, indexed by raw byte value.
     uint32_t _byte_tokens[256]{};
     struct SpecialEntry {
         uint32_t id;
-        luisa::string content;
+        luisa::string_view content;
     };
     luisa::vector<SpecialEntry> _specials;// longest-first, stable by id
     luisa::vector<bool> _is_special;      // indexed by id (CONTROL/USER_DEFINED)

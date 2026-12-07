@@ -2,6 +2,7 @@
 // One tensor at a time, bounded host staging, recoverable failures only.
 #include "qwen/weights.h"
 
+#include "qwen/ds_sidecar.h"
 #include "qwen/mtp.h"
 
 #include <algorithm>
@@ -205,26 +206,59 @@ constexpr uint64_t kMaxChunkBytes = 64ull * 1024ull * 1024ull;
     return Status::success();
 }
 
-// ---------------------------------------------------------------------------
 // Device upload
 // ---------------------------------------------------------------------------
+namespace {
+
+// One tensor's upload plan: the classification, the exact device byte ranges and
+// which of the two transport paths moves the payload (opt_plan/10 section 3b.3).
+struct TensorPlan {
+    const QwenTensorRef *ref{nullptr};
+    WeightStorage storage{WeightStorage::f32_dense};
+    uint64_t element_count{0};
+    uint64_t words{0};          // packed uint32 words (bf16/fp8)
+    uint64_t groups_per_row{0}; // fp8 only
+    uint64_t scale_count{0};    // fp8 only
+    uint64_t f32_bytes{0};
+    uint64_t packed_bytes{0};
+    uint64_t scales_bytes{0};
+    uint64_t total_bytes{0};
+    bool direct_from_file{false};
+    // Arena placement.
+    compute::BufferView<float> f32;
+    compute::BufferView<uint32_t> packed;
+    compute::BufferView<float> scales;
+};
+
+[[nodiscard]] bool is_f32_type(uint32_t type) noexcept {
+    return type == static_cast<uint32_t>(GgufTensorType::f32);
+}
+
+[[nodiscard]] uint64_t device_page_of(compute::Device &device) noexcept {
+    const auto granularity = static_cast<uint64_t>(device.memory_granularity());
+    if (granularity != 0u && (granularity & (granularity - 1u)) == 0u) { return granularity; }
+    return 64ull * 1024ull;
+}
+
+// Max batch entries before the pipeline is flushed. DX coalesces a homogeneous
+// unordered batch, so a handful of large batches beats a thousand tiny ones; the
+// limit only keeps the builder (and the native queue) bounded.
+constexpr uint64_t kMaxBatchEntries = 2048u;
+
+// Host staging blocks for Path B (a small ring, opt_plan/10 section 3b.7): a
+// block is reused only after the pipeline has synchronized, so the ring size is
+// the number of chunks allowed in flight before that stall.
+constexpr uint32_t kHostBlocks = 16u;
+
+}// namespace
+
 [[nodiscard]] Result<QwenDeviceWeights> QwenDeviceWeights::upload_refs(
     compute::Device &device, compute::Stream &stream,
     const GgufReader &reader, luisa::span<const QwenTensorRef> refs,
     const QwenWeightUploadOptions &options,
     QwenWeightUploadReport *report) {
+    using R = Result<QwenDeviceWeights>;
     QwenDeviceWeights weights;
-    // Declared AFTER weights: on any early failure return this guard is
-    // destroyed FIRST and quiesces borrowed staging copies before the partial
-    // device tensors are released. Successful uploads retain the caller-sync
-    // contract and pay no extra full-stream wait here.
-    struct FailureSync {
-        compute::Stream &stream;
-        bool completed{false};
-        ~FailureSync() noexcept {
-            if (!completed) { stream.synchronize(); }
-        }
-    } failure_sync{stream};
     QwenWeightUploadReport local_report;
     auto &rep = report != nullptr ? *report : local_report;
     rep = QwenWeightUploadReport{};
@@ -233,138 +267,408 @@ constexpr uint64_t kMaxChunkBytes = 64ull * 1024ull * 1024ull;
     // non-const reader because FILE* positioning is internal state.
     auto &mutable_reader = const_cast<GgufReader &>(reader);
 
+    // ---- the only transport: the DStorageExt pipeline --------------------
+    QwenDSUploadOptions ds_options;
+    ds_options.wait = options.upload.wait;
+    ds_options.sidecar = options.upload.sidecar;
+    ds_options.ds_chunk_bytes = options.upload.ds_chunk_bytes;
+    ds_options.ds_inflight_bytes = options.upload.ds_inflight_bytes;
+    ds_options.ds_priority = options.upload.ds_priority;
+    QwenDStorageCaps ds_caps;
+    auto pipeline_result = QwenDStoragePipeline::create(device, ds_options, &ds_caps);
+    if (!pipeline_result.ok()) {
+        return R::failure(std::move(pipeline_result.status));
+    }
+    auto pipeline = std::move(*pipeline_result.value);
+    if (auto s = pipeline->open_source_file(reader.path().string()); !s.ok()) {
+        return R::failure(std::move(s));
+    }
+    const uint64_t direct_chunk = pipeline->chunk_bytes();
+
+    // ---- pass 1: classify every tensor and compute its exact byte ranges ---
+    luisa::vector<TensorPlan> plans;
+    plans.reserve(refs.size());
+    uint64_t payload_bytes = 0;
     for (const auto &ref : refs) {
         const auto &info = *ref.info;
         auto storage = classify_weight_storage(info.name, info.type, info.dims, options.fp8);
-        if (!storage.ok()) { return Result<QwenDeviceWeights>::failure(std::move(storage.status)); }
-        QwenDeviceTensor t;
-        t.role = ref.role;
-        t.layer = ref.layer;
-        t.name = info.name;
-        t.storage = *storage.value;
-        t.dims = info.dims;
-        t.element_count = info.element_count;
-
-        if (t.storage == WeightStorage::f32_dense) {
-            t.f32 = device.create_buffer<float>(static_cast<size_t>(info.element_count));
-            if (!t.f32) {
-                return Result<QwenDeviceWeights>::failure(StatusCode::out_of_memory,
-                                                          "device buffer allocation failed", t.name);
+        if (!storage.ok()) { return R::failure(std::move(storage.status)); }
+        TensorPlan plan;
+        plan.ref = &ref;
+        plan.storage = *storage.value;
+        plan.element_count = info.element_count;
+        const bool source_f32 = is_f32_type(info.type);
+        if (plan.storage == WeightStorage::f32_dense) {
+            if (static_cast<uint32_t>(GgufTensorType::f32) != info.type &&
+                static_cast<uint32_t>(GgufTensorType::bf16) != info.type) {
+                return R::failure(StatusCode::unsupported,
+                                  "dense F32 upload requires an F32/BF16 source "
+                                  "(Q8_0 needs explicit dequantization)",
+                                  info.name);
             }
-            t.f32.set_name(t.name.c_str());
-            luisa::vector<float> staging(static_cast<size_t>(
-                std::max<uint64_t>(1u, chunk_bytes / 4u)));
-            if (info.type != static_cast<uint32_t>(GgufTensorType::f32) &&
-                info.type != static_cast<uint32_t>(GgufTensorType::bf16)) {
-                return Result<QwenDeviceWeights>::failure(
-                    StatusCode::unsupported,
-                    "dense F32 upload requires an F32/BF16 source (Q8_0 needs explicit dequantization)",
-                    t.name);
-            }
-            if (auto s = upload_f32_stream(stream, t.f32, mutable_reader, info, staging); !s.ok()) {
-                return Result<QwenDeviceWeights>::failure(std::move(s));
-            }
-            rep.f32_count++;
-            rep.device_bytes += info.element_count * 4u;
-        } else if (t.storage == WeightStorage::bf16_packed) {
-            // Raw copy of the GGUF BF16 payload into the uint32 pair ABI.
-            const uint64_t words = (info.element_count + 1u) / 2u;
-            t.packed = device.create_buffer<uint32_t>(static_cast<size_t>(words));
-            if (!t.packed) {
-                return Result<QwenDeviceWeights>::failure(StatusCode::out_of_memory,
-                                                          "device buffer allocation failed", t.name);
-            }
-            t.packed.set_name(t.name.c_str());
-            luisa::vector<uint32_t> staging(static_cast<size_t>(
-                std::max<uint64_t>(1u, chunk_bytes / 4u)));
-            uint64_t done = 0;// elements
-            while (done < info.element_count) {
-                const uint64_t n = std::min<uint64_t>(staging.size() * 2u,
-                                                      info.element_count - done);
-                // Read raw bytes and pack endian-explicitly.
-                luisa::vector<std::byte> raw(static_cast<size_t>(n * 2u));
-                if (auto s = mutable_reader.read_tensor_bytes_at(info, done * 2u, raw); !s.ok()) {
-                    return Result<QwenDeviceWeights>::failure(std::move(s));
-                }
-                const uint64_t chunk_words = (n + 1u) / 2u;
-                if (auto s = pack_bf16_tensor(raw, n,
-                                              luisa::span<uint32_t>{staging.data(),
-                                                                    static_cast<size_t>(chunk_words)});
-                    !s.ok()) {
-                    return Result<QwenDeviceWeights>::failure(std::move(s));
-                }
-                const uint64_t word_off = done / 2u;
-                stream << t.packed.view(static_cast<size_t>(word_off), static_cast<size_t>(chunk_words))
-                              .copy_from(luisa::span<const uint32_t>{staging.data(),
-                                                                     static_cast<size_t>(chunk_words)});
-                done += n;
-            }
-            rep.bf16_count++;
-            rep.device_bytes += words * 4u;
+            plan.f32_bytes = info.element_count * 4u;
+            // F32 source: the GGUF bytes ARE the device bytes -> Path A.
+            // BF16 source: explicit BF16->F32 decode -> Path B.
+            plan.direct_from_file = source_f32;
+            plan.total_bytes = plan.f32_bytes;
+        } else if (plan.storage == WeightStorage::bf16_packed) {
+            // Raw copy of the GGUF BF16 payload into the uint32 pair ABI (the
+            // byte layout is identical on a little-endian host) -> Path A.
+            plan.words = (info.element_count + 1u) / 2u;
+            plan.packed_bytes = plan.words * 4u;
+            plan.direct_from_file = true;
+            plan.total_bytes = plan.packed_bytes;
         } else {
-            // FP8 E4M3: quantize from the BF16/F32 source at load time.
-            // Matrices only: dims [K, N].
             if (info.dims.size() != 2u) {
-                return Result<QwenDeviceWeights>::failure(
-                    StatusCode::internal_error,
-                    "fp8 storage selected for a non-matrix tensor", t.name);
+                return R::failure(StatusCode::internal_error,
+                                  "fp8 storage selected for a non-matrix tensor", info.name);
             }
             const uint64_t k = info.dims[0];
             const uint64_t n = info.dims[1];
-            const uint64_t words = (info.element_count + 3u) / 4u;
-            const uint64_t groups_per_row = fp8_group_count(k);
-            uint64_t scale_count = 0;
-            if (!checked_mul(groups_per_row, n, scale_count)) {
-                return Result<QwenDeviceWeights>::failure(StatusCode::invalid_argument,
-                                                          "fp8 scale count overflow", t.name);
+            plan.words = (info.element_count + 3u) / 4u;
+            plan.groups_per_row = fp8_group_count(k);
+            if (!checked_mul(plan.groups_per_row, n, plan.scale_count)) {
+                return R::failure(StatusCode::invalid_argument,
+                                  "fp8 scale count overflow", info.name);
             }
-            t.packed = device.create_buffer<uint32_t>(static_cast<size_t>(words));
-            t.scales = device.create_buffer<float>(static_cast<size_t>(scale_count));
-            if (!t.packed || !t.scales) {
-                return Result<QwenDeviceWeights>::failure(StatusCode::out_of_memory,
-                                                          "device buffer allocation failed", t.name);
+            if (k % 4u != 0u) {
+                return R::failure(StatusCode::unsupported,
+                                  "fp8 streaming requires K % 4 == 0 (row quad alignment)",
+                                  info.name);
             }
-            t.packed.set_name(t.name.c_str());
-            t.scales.set_name((t.name + ".scales").c_str());
-            t.groups_per_row = groups_per_row;
-            // Stream row-blocks: decode a bounded set of rows to FP32,
-            // quantize, upload packed words + scales. Rows are processed in
-            // order so the global quad stream stays deterministic.
+            plan.packed_bytes = plan.words * 4u;
+            plan.scales_bytes = plan.scale_count * 4u;
+            // Quantisation happens on the CPU at load time: Path B.
+            plan.direct_from_file = false;
+            plan.total_bytes = plan.packed_bytes + plan.scales_bytes;
+        }
+        payload_bytes += plan.total_bytes;
+        plans.emplace_back(std::move(plan));
+    }
+
+    // ---- arena(s) --------------------------------------------------------
+    QwenDeviceArenaOptions arena_options;
+    arena_options.slab_bytes_cap = options.slab_bytes;
+    const auto page_bytes = device_page_of(device);
+    // Size-desc/name-asc placement (opt_plan/10 section 3.2): the large,
+    // page-aligned slabs are carved first and the small tensors fill the tail.
+    luisa::vector<uint32_t> order(plans.size());
+    for (uint32_t i = 0; i < order.size(); ++i) { order[i] = i; }
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        if (plans[a].total_bytes != plans[b].total_bytes) {
+            return plans[a].total_bytes > plans[b].total_bytes;
+        }
+        return plans[a].ref->info->name < plans[b].ref->info->name;
+    });
+    if (options.gather) {
+        QwenDeviceArena arena;
+        if (auto s = arena.create(device, static_cast<uint32_t>(page_bytes), arena_options,
+                                  "weights");
+            !s.ok()) {
+            return R::failure(std::move(s));
+        }
+        weights._arenas.emplace_back(std::move(arena));
+    } else {
+        // One arena per tensor: the A/B switch for the layout, not for the
+        // transport (every byte still travels through dstorage).
+        weights._arenas.reserve(plans.size());
+        for (size_t i = 0; i < plans.size(); ++i) {
+            QwenDeviceArena arena;
+            if (auto s = arena.create(device, static_cast<uint32_t>(page_bytes), arena_options,
+                                      plans[i].ref->info->name);
+                !s.ok()) {
+                return R::failure(std::move(s));
+            }
+            weights._arenas.emplace_back(std::move(arena));
+        }
+    }
+    for (auto index : order) {
+        auto &plan = plans[index];
+        const auto &name = plan.ref->info->name;
+        auto &arena = options.gather ? weights._arenas.front() : weights._arenas[index];
+        // Tensors at or above the arena threshold are page aligned (relative
+        // waste <= page/size); smaller ones use the 256 B quantum.
+        const auto allocate = [&](uint64_t bytes, luisa::string_view tag)
+            -> Result<QwenDeviceArena::Allocation> {
+            return bytes >= page_bytes * 8u ?
+                       arena.allocate_page_aligned(bytes, tag) :
+                       arena.allocate(bytes, 256u, tag);
+        };
+        if (plan.f32_bytes != 0u) {
+            auto alloc = allocate(plan.f32_bytes, name);
+            if (!alloc.ok()) { return R::failure(std::move(alloc.status)); }
+            plan.f32 = alloc.value->bytes.as<float>();
+        }
+        if (plan.packed_bytes != 0u) {
+            auto alloc = allocate(plan.packed_bytes, luisa::string{name} + ".packed");
+            if (!alloc.ok()) { return R::failure(std::move(alloc.status)); }
+            plan.packed = alloc.value->bytes.as<uint32_t>();
+        }
+        if (plan.scales_bytes != 0u) {
+            auto alloc = allocate(plan.scales_bytes, luisa::string{name} + ".scales");
+            if (!alloc.ok()) { return R::failure(std::move(alloc.status)); }
+            plan.scales = alloc.value->bytes.as<float>();
+        }
+    }
+
+    // ---- the tensor list, in model order --------------------------------
+    weights._tensors.reserve(plans.size());
+    for (auto &plan : plans) {
+        const auto &info = *plan.ref->info;
+        QwenDeviceTensor t;
+        t.role = plan.ref->role;
+        t.layer = plan.ref->layer;
+        t.name = info.name;
+        t.storage = plan.storage;
+        t.dims = info.dims;
+        t.element_count = plan.element_count;
+        t.f32 = plan.f32;
+        t.packed = plan.packed;
+        t.scales = plan.scales;
+        t.groups_per_row = plan.groups_per_row;
+        weights._tensors.emplace_back(std::move(t));
+        switch (plan.storage) {
+            case WeightStorage::f32_dense: rep.f32_count++; break;
+            case WeightStorage::bf16_packed: rep.bf16_count++; break;
+            case WeightStorage::fp8_packed: rep.fp8_count++; break;
+        }
+        rep.device_bytes += plan.total_bytes;
+        rep.tensor_count++;
+    }
+
+    // ---- Path C: the optional compressed sidecar -------------------------
+    // Validated against the GGUF before a single request is issued; a stale or
+    // truncated container is `invalid_argument`, never a silent raw read.
+    QwenDsSidecar sidecar;
+    bool use_sidecar = false;
+    if (options.upload.sidecar) {
+        const auto sidecar_path = qwen_ds_sidecar_path(reader.path());
+        std::error_code ec;
+        if (std::filesystem::exists(sidecar_path, ec)) {
+            auto opened = QwenDsSidecar::open(sidecar_path);
+            if (!opened.ok()) { return R::failure(std::move(opened.status)); }
+            if (auto s = opened.value->validate_against(reader, refs); !s.ok()) {
+                return R::failure(std::move(s));
+            }
+            if (auto s = pipeline->open_sidecar_file(sidecar_path.string()); !s.ok()) {
+                return R::failure(std::move(s));
+            }
+            sidecar = std::move(*opened.value);
+            use_sidecar = true;
+        }
+    }
+
+    // ---- Path A: direct file -> device, one batch per source object -------
+    {
+        uint64_t tag = 1u;
+        uint64_t entries = 0u;
+        pipeline->begin_batch(tag, /*unordered=*/true);
+        for (auto &plan : plans) {
+            if (!plan.direct_from_file) { continue; }
+            const auto &info = *plan.ref->info;
+            // A Path C entry replaces the raw reads of this tensor chunk by chunk
+            // (the chunk table was validated to tile the destination exactly).
+            const QwenDsSidecarEntry *compressed = nullptr;
+            if (use_sidecar) {
+                const auto ordinal = static_cast<uint32_t>(plan.ref->info - reader.tensors().data());
+                for (const auto &entry : sidecar.entries()) {
+                    if (entry.ordinal == ordinal) {
+                        compressed = &entry;
+                        break;
+                    }
+                }
+                if (compressed != nullptr && compressed->uncompressed_bytes != plan.total_bytes) {
+                    return R::failure(StatusCode::invalid_argument,
+                                      ".dsgk entry size does not match the tensor", info.name);
+                }
+            }
+            if (compressed != nullptr) {
+                for (const auto &chunk : compressed->chunks) {
+                    compute::ByteBufferView range = plan.f32_bytes != 0u ?
+                                                        compute::ByteBufferView{
+                                                            plan.f32.subview(
+                                                                static_cast<size_t>(chunk.dst_offset / 4u),
+                                                                static_cast<size_t>(chunk.uncompressed_bytes / 4u))} :
+                                                        compute::ByteBufferView{
+                                                            plan.packed.subview(
+                                                                static_cast<size_t>(chunk.dst_offset / 4u),
+                                                                static_cast<size_t>((chunk.uncompressed_bytes + 3u) / 4u))};
+                    auto s = pipeline->add_sidecar(chunk.compressed_offset,
+                                                   chunk.compressed_bytes, range);
+                    if (!s.ok()) { return R::failure(std::move(s)); }
+                    entries++;
+                    if (entries >= kMaxBatchEntries ||
+                        pipeline->batch_bytes() + chunk.compressed_bytes >
+                            pipeline->inflight_bytes()) {
+                        if (auto sub = pipeline->submit_batch(); !sub.ok()) {
+                            return R::failure(std::move(sub));
+                        }
+                        pipeline->begin_batch(++tag, true);
+                        entries = 0u;
+                    }
+                }
+                continue;
+            }
+            const uint64_t bytes_per_element = is_f32_type(info.type) ? 4u : 2u;
+            const uint64_t total_bytes = plan.total_bytes;
+            for (uint64_t offset = 0; offset < total_bytes; offset += direct_chunk) {
+                const uint64_t bytes = std::min(direct_chunk, total_bytes - offset);
+                compute::ByteBufferView dst = plan.f32_bytes != 0u ?
+                                                  compute::ByteBufferView{plan.f32} :
+                                                  compute::ByteBufferView{plan.packed};
+                // Byte sub-range of the destination arena slice.
+                const auto element_offset = offset / bytes_per_element;
+                const auto element_count = bytes / bytes_per_element;
+                compute::ByteBufferView range = plan.f32_bytes != 0u ?
+                                                    compute::ByteBufferView{
+                                                        plan.f32.subview(static_cast<size_t>(element_offset),
+                                                                         static_cast<size_t>(element_count))} :
+                                                    compute::ByteBufferView{
+                                                        plan.packed.subview(static_cast<size_t>(element_offset / 2u),
+                                                                            static_cast<size_t>((element_count + 1u) / 2u))};
+                auto s = pipeline->add_file(info.data_offset + offset, bytes, range);
+                if (!s.ok()) { return R::failure(std::move(s)); }
+                static_cast<void>(dst);
+                entries++;
+                // Flow control (section 3b.4): never hand the native queue more
+                // than the in-flight watermark at once, otherwise one 8 GiB batch
+                // overflows it.
+                if (entries >= kMaxBatchEntries ||
+                    pipeline->batch_bytes() + direct_chunk > pipeline->inflight_bytes()) {
+                    if (auto sub = pipeline->submit_batch(); !sub.ok()) {
+                        return R::failure(std::move(sub));
+                    }
+                    pipeline->begin_batch(++tag, true);
+                    entries = 0u;
+                }
+            }
+        }
+        if (auto s = pipeline->submit_batch(); !s.ok()) { return R::failure(std::move(s)); }
+    }
+
+    // ---- Path B: host staging block -> device ----------------------------
+    {
+        // Exact size of the largest Path B transfer: a dense tensor moves at most
+        // `chunk_bytes`, an FP8 chunk moves its packed words plus its per-row
+        // scales. Sizing the block ring once avoids a mid-load reallocation (and
+        // makes an undersized block a real bug rather than a routine case).
+        uint64_t staging_block_bytes = chunk_bytes;
+        for (const auto &plan : plans) {
+            if (plan.direct_from_file || plan.storage != WeightStorage::fp8_packed) { continue; }
+            const uint64_t k = plan.ref->info->dims[0];
+            const uint64_t rows = std::max<uint64_t>(1u, chunk_bytes / (4u * std::max<uint64_t>(k, 1u)));
+            const uint64_t elems = rows * k;
+            const uint64_t packed = ((elems + 3u) / 4u) * 4u;
+            const uint64_t scales = rows * plan.groups_per_row * 4u;
+            staging_block_bytes = std::max(staging_block_bytes, packed + scales);
+        }
+        QwenUploadStaging staging;
+        bool configured = false;
+        luisa::vector<uint32_t> blocks;
+        uint32_t next_block = 0u;
+        uint32_t in_flight = 0u;
+        uint64_t tag = 1000u;
+        const auto host_block = [&](uint64_t bytes) -> Result<uint32_t> {
+            if (blocks.empty()) {
+                const auto block_bytes = std::max(bytes, staging_block_bytes);
+                for (uint32_t i = 0; i < kHostBlocks; ++i) {
+                    auto b = pipeline->allocate_host_block(block_bytes);
+                    if (!b.ok()) { return b; }
+                    blocks.emplace_back(*b.value);
+                }
+            } else if (pipeline->host_block_bytes(blocks.front()) < bytes) {
+                return Result<uint32_t>::failure(
+                    StatusCode::internal_error,
+                    "host staging block is smaller than the requested chunk", "dstorage");
+            }
+            if (in_flight == kHostBlocks) {
+                // The oldest block is still being DMA'd: this is the ONLY place
+                // the loader needs back-pressure bookkeeping (section 3b.7).
+                if (auto s = pipeline->synchronize(); !s.ok()) { return Result<uint32_t>::failure(std::move(s)); }
+                in_flight = 0u;
+            }
+            const auto block = blocks[next_block];
+            next_block = (next_block + 1u) % kHostBlocks;
+            in_flight++;
+            return Result<uint32_t>::success(block);
+        };
+
+        for (auto &plan : plans) {
+            if (plan.direct_from_file) { continue; }
+            // The staging set is sized ONCE, before the first converted tensor
+            // needs it (a pure Path A load therefore allocates none of it).
+            if (!configured) {
+                staging.configure(chunk_bytes);
+                configured = true;
+            }
+            const auto &info = *plan.ref->info;
+            if (plan.storage == WeightStorage::f32_dense) {
+                // BF16 -> F32 explicit decode, written into host memory.
+                const uint64_t elems_per_chunk = chunk_bytes / 4u;
+                for (uint64_t done = 0; done < info.element_count; done += elems_per_chunk) {
+                    const uint64_t n = std::min(elems_per_chunk, info.element_count - done);
+                    if (n * 2u > staging.u16_view.capacity()) {
+                        return R::failure(StatusCode::internal_error,
+                                          "staging buffer is smaller than the chunk", info.name);
+                    }
+                    staging.u16_view.resize(static_cast<size_t>(n * 2u));
+                    if (auto s = mutable_reader.read_tensor_bytes_at(
+                            info, done * 2u, staging.u16_view.span());
+                        !s.ok()) {
+                        return R::failure(std::move(s));
+                    }
+                    staging.f32_view.resize(static_cast<size_t>(n * 4u));
+                    auto f32_out = staging.f32_view.as_span<float>();
+                    const auto raw = staging.u16_view.as_span<uint16_t>();
+                    for (uint64_t i = 0; i < n; ++i) { f32_out[i] = bf16_to_f32(raw[i]); }
+                    auto block = host_block(n * 4u);
+                    if (!block.ok()) { return R::failure(std::move(block.status)); }
+                    auto dst = pipeline->host_block(*block.value);
+                    std::memcpy(dst.data(), f32_out.data(), static_cast<size_t>(n * 4u));
+                    pipeline->begin_batch(++tag, true);
+                    auto add = pipeline->add_host(
+                        *block.value, 0u, n * 4u,
+                        compute::ByteBufferView{
+                            plan.f32.subview(static_cast<size_t>(done), static_cast<size_t>(n))});
+                    if (!add.ok()) { return R::failure(std::move(add)); }
+                    if (auto s = pipeline->submit_batch(); !s.ok()) { return R::failure(std::move(s)); }
+                }
+                continue;
+            }
+            // FP8 E4M3: decode a bounded set of rows, quantize, pack.
+            const uint64_t k = info.dims[0];
+            const uint64_t n = info.dims[1];
+            const uint64_t groups_per_row = plan.groups_per_row;
             const uint64_t rows_per_chunk = std::max<uint64_t>(1u, chunk_bytes / (4u * std::max<uint64_t>(k, 1u)));
-            luisa::vector<float> row_values;
-            luisa::vector<uint32_t> packed_staging;
-            luisa::vector<float> scale_staging;
-            uint64_t row = 0;
-            while (row < n) {
-                const uint64_t rows = std::min<uint64_t>(rows_per_chunk, n - row);
+            for (uint64_t row = 0; row < n; row += rows_per_chunk) {
+                const uint64_t rows = std::min(rows_per_chunk, n - row);
                 const uint64_t elems = rows * k;
-                row_values.resize(static_cast<size_t>(elems));
-                // Decode the row block from the GGUF (BF16 or F32 source).
+                staging.f32_view.resize(static_cast<size_t>(elems * 4u));
+                auto row_values = staging.f32_view.as_span<float>();
                 const uint64_t elem_off = row * k;
-                if (info.type == static_cast<uint32_t>(GgufTensorType::f32)) {
+                if (is_f32_type(info.type)) {
                     if (auto s = mutable_reader.read_tensor_bytes_at(
                             info, elem_off * 4u,
                             luisa::span<std::byte>{reinterpret_cast<std::byte *>(row_values.data()),
                                                    static_cast<size_t>(elems * 4u)});
                         !s.ok()) {
-                        return Result<QwenDeviceWeights>::failure(std::move(s));
+                        return R::failure(std::move(s));
                     }
                 } else {
-                    luisa::vector<uint16_t> raw(static_cast<size_t>(elems));
+                    staging.u16_view.resize(static_cast<size_t>(elems * 2u));
                     if (auto s = mutable_reader.read_tensor_bytes_at(
-                            info, elem_off * 2u,
-                            luisa::span<std::byte>{reinterpret_cast<std::byte *>(raw.data()),
-                                                   static_cast<size_t>(elems * 2u)});
+                            info, elem_off * 2u, staging.u16_view.span());
                         !s.ok()) {
-                        return Result<QwenDeviceWeights>::failure(std::move(s));
+                        return R::failure(std::move(s));
                     }
+                    const auto raw = staging.u16_view.as_span<uint16_t>();
                     for (uint64_t i = 0; i < elems; ++i) { row_values[i] = bf16_to_f32(raw[i]); }
                 }
-                // Quantize row by row into a contiguous code block, then
-                // pack the whole block (row boundaries are element-order
-                // concatenation, matching quantize_fp8_matrix).
-                luisa::vector<uint8_t> block_codes(static_cast<size_t>(elems));
-                scale_staging.resize(static_cast<size_t>(rows * groups_per_row));
+                // Quantize row by row into a contiguous code block, then pack.
+                staging.bytes.resize(static_cast<size_t>(elems));
+                auto block_codes = staging.bytes.as_span<uint8_t>();
+                staging.u32_view.resize(static_cast<size_t>(rows * groups_per_row * 4u));
+                auto scale_staging = staging.u32_view.as_span<float>();
                 for (uint64_t r = 0; r < rows; ++r) {
                     if (auto s = quantize_fp8_row(
                             luisa::span<const float>{row_values.data() + r * k, static_cast<size_t>(k)},
@@ -372,56 +676,85 @@ constexpr uint64_t kMaxChunkBytes = 64ull * 1024ull * 1024ull;
                             luisa::span<float>{scale_staging.data() + r * groups_per_row,
                                                static_cast<size_t>(groups_per_row)});
                         !s.ok()) {
-                        return Result<QwenDeviceWeights>::failure(std::move(s));
+                        return R::failure(std::move(s));
                     }
                 }
-                // The block starts at element row*k; quad alignment of the
-                // block start is (row*k) % 4. For this model K is a multiple
-                // of 4, so blocks are quad-aligned; handle the general case
-                // by packing into a scratch quad span with the same global
-                // offsets.
                 const uint64_t global_begin = row * k;
-                const uint64_t global_end = global_begin + elems;
                 const uint64_t word_begin = global_begin / 4u;
-                const uint64_t word_end = (global_end + 3u) / 4u;
-                packed_staging.assign(static_cast<size_t>(word_end - word_begin), 0u);
-                // Preserve partial-word bytes at the block edges: for K % 4
-                // != 0 the first/last word may share bytes with neighboring
-                // blocks. Read-modify-write is avoided by requiring quad-
-                // aligned row starts (true for every Qwen3.5 matrix).
-                if (global_begin % 4u != 0u) {
-                    return Result<QwenDeviceWeights>::failure(
-                        StatusCode::unsupported,
-                        "fp8 streaming requires K % 4 == 0 (row quad alignment)", t.name);
-                }
+                const uint64_t words = (elems + 3u) / 4u;
+                const uint64_t packed_bytes = words * 4u;
+                const uint64_t scales_bytes = rows * groups_per_row * 4u;
+                // Both ranges come out of the SAME host block: packed words
+                // first, scales after them (still disjoint destinations).
+                const uint64_t scales_offset = packed_bytes;
+                auto block = host_block(scales_offset + scales_bytes);
+                if (!block.ok()) { return R::failure(std::move(block.status)); }
+                auto dst = pipeline->host_block(*block.value);
+                auto *packed_out = reinterpret_cast<uint32_t *>(dst.data());
+                auto *scales_out = reinterpret_cast<float *>(dst.data() + scales_offset);
+                std::memset(packed_out, 0, static_cast<size_t>(packed_bytes));
                 for (uint64_t i = 0; i < elems; ++i) {
                     const uint64_t global = global_begin + i;
-                    packed_staging[static_cast<size_t>(global / 4u - word_begin)] |=
+                    packed_out[global / 4u - word_begin] |=
                         static_cast<uint32_t>(block_codes[i]) << (8u * (global % 4u));
                 }
-                stream << t.packed.view(static_cast<size_t>(word_begin),
-                                        static_cast<size_t>(word_end - word_begin))
-                              .copy_from(luisa::span<const uint32_t>{packed_staging.data(),
-                                                                     packed_staging.size()});
-                stream << t.scales.view(static_cast<size_t>(row * groups_per_row),
-                                        static_cast<size_t>(rows * groups_per_row))
-                              .copy_from(luisa::span<const float>{scale_staging.data(),
-                                                                  scale_staging.size()});
-                row += rows;
+                std::memcpy(scales_out, scale_staging.data(), static_cast<size_t>(scales_bytes));
+                pipeline->begin_batch(++tag, true);
+                if (auto s = pipeline->add_host(
+                        *block.value, 0u, packed_bytes,
+                        compute::ByteBufferView{plan.packed.subview(static_cast<size_t>(word_begin),
+                                                                   static_cast<size_t>(words))});
+                    !s.ok()) {
+                    return R::failure(std::move(s));
+                }
+                if (auto s = pipeline->add_host(
+                        *block.value, scales_offset, scales_bytes,
+                        compute::ByteBufferView{plan.scales.subview(static_cast<size_t>(row * groups_per_row),
+                                                                   static_cast<size_t>(rows * groups_per_row))});
+                    !s.ok()) {
+                    return R::failure(std::move(s));
+                }
+                if (auto s = pipeline->submit_batch(); !s.ok()) { return R::failure(std::move(s)); }
             }
-            rep.fp8_count++;
-            rep.device_bytes += words * 4u + scale_count * 4u;
             rep.diagnostics.emplace_back(Diagnostic{
                 DiagnosticSeverity::info, "fp8_quantized",
                 "matrix quantized from " + luisa::string{gguf_tensor_type_name(info.type)} +
-                    " to FP8 E4M3 at load time (per-row groups of 64, FP32 scales): " + t.name});
+                    " to FP8 E4M3 at load time (per-row groups of 64, FP32 scales): " +
+                    plan.ref->info->name});
         }
-        rep.tensor_count++;
-        weights._tensors.emplace_back(std::move(t));
+        rep.host_staging_bytes = staging.f32_view.capacity() + staging.u32_view.capacity() +
+                                 staging.u16_view.capacity() + staging.bytes.capacity();
+        rep.host_staging_allocations = configured ? 4u : 0u;
     }
-    failure_sync.completed = true;
-    return Result<QwenDeviceWeights>::success(std::move(weights));
+
+    // ---- barrier ---------------------------------------------------------
+    weights._pipeline = std::move(pipeline);
+    if (options.upload.wait) {
+        if (auto s = weights.wait_ready(); !s.ok()) { return R::failure(std::move(s)); }
+    } else {
+        weights._ready = false;
+    }
+
+    // ---- report ----------------------------------------------------------
+    rep.paths = weights._pipeline->paths();
+    if (options.gather) {
+        const auto &stats = weights._arenas.front().stats();
+        rep.arena_bytes = stats.resolved_bytes;
+        rep.arena_slabs = stats.slab_count;
+        rep.padding_bytes = stats.padding_bytes;
+        rep.slack_bytes = stats.slack_bytes;
+    } else {
+        for (const auto &arena : weights._arenas) {
+            rep.arena_bytes += arena.stats().resolved_bytes;
+            rep.arena_slabs += arena.stats().slab_count;
+            rep.padding_bytes += arena.stats().padding_bytes;
+            rep.slack_bytes += arena.stats().slack_bytes;
+        }
+    }
+    static_cast<void>(payload_bytes);
+    return R::success(std::move(weights));
 }
+
 
 [[nodiscard]] Result<QwenDeviceWeights> QwenDeviceWeights::upload(
     compute::Device &device, compute::Stream &stream, const GgufReader &reader,
@@ -477,6 +810,31 @@ constexpr uint64_t kMaxChunkBytes = 64ull * 1024ull * 1024ull;
         refs.emplace_back(QwenTensorRef{spec.role, kMtpDraftBlockIndex, info});
     }
     return upload_refs(device, stream, reader, luisa::span<const QwenTensorRef>{refs}, options, report);
+}
+
+void QwenUploadStaging::configure(uint64_t chunk) noexcept {
+    if (configured) { return; }
+    chunk_bytes = chunk;
+    // reserve(), not resize(): rule R2 -- the live size is set per chunk by the
+    // conversion code, the allocation happens exactly once here.
+    f32_view.reserve(static_cast<size_t>(chunk));
+    u32_view.reserve(static_cast<size_t>(chunk));
+    u16_view.reserve(static_cast<size_t>(chunk));
+    bytes.reserve(static_cast<size_t>(chunk));
+    configured = true;
+    allocations = 4u;
+}
+
+
+[[nodiscard]] Status QwenDeviceWeights::wait_ready() {
+    if (_ready) { return Status::success(); }
+    if (_pipeline != nullptr) {
+        if (auto s = _pipeline->wait_ready(); !s.ok()) { return s; }
+    }
+    // Views are final from here on: nothing else may be carved out of the slabs.
+    for (auto &arena : _arenas) { arena.seal(); }
+    _ready = true;
+    return Status::success();
 }
 
 [[nodiscard]] const QwenDeviceTensor *QwenDeviceWeights::find(luisa::string_view name) const noexcept {

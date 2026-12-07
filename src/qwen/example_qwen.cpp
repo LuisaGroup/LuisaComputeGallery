@@ -46,6 +46,7 @@
 
 #include "qwen/dsl_ops.h"
 #include "qwen/engine.h"
+#include "qwen/ds_sidecar.h"
 #include "qwen/gguf.h"
 #include "qwen/model.h"
 #include "qwen/mtp.h"
@@ -94,6 +95,13 @@ struct CliArgs {
     bool list_versions{false};
     bool self_test{false};
     bool headless{false};
+    bool memory_report{false};
+    // Direct-storage sidecar policy: 0 auto (use it when present), 1 on
+    // (require it), 2 off. `--ds-sidecar`.
+    int ds_sidecar_policy{0};
+    uint64_t ds_chunk_bytes{64ull << 20u};
+    // `--pack-ds <gguf>`: build the .dsgk sidecar for that GGUF and exit.
+    bool pack_ds{false};
     bool chat{false};
     bool gdn_recurrent{false};
     bool benchmark{false};
@@ -267,7 +275,28 @@ void print_versions() {
         } else if (a == "--headless" || a == "--offline") {
             args.headless = true;
         } else if (a == "--chat") {
+            } else if (a == "--memory-report") {
+                args.memory_report = true;
             args.chat = true;
+                } else if (a == "--ds-sidecar") {
+                    luisa::string_view v;
+                    if (!next(v)) { return false; }
+                    if (v == "auto") {
+                        args.ds_sidecar_policy = 0;
+                    } else if (v == "on") {
+                        args.ds_sidecar_policy = 1;
+                    } else if (v == "off") {
+                        args.ds_sidecar_policy = 2;
+                    } else {
+                        std::fprintf(stderr, "example_qwen: --ds-sidecar expects auto|on|off\n");
+                        return false;
+                    }
+                } else if (a == "--ds-chunk") {
+                    luisa::string_view v;
+                    if (!next(v)) { return false; }
+                    args.ds_chunk_bytes = static_cast<uint64_t>(std::strtoull(luisa::string{v}.c_str(), nullptr, 10));
+                    } else if (a == "--pack-ds") {
+                        args.pack_ds = true;
         } else if (a == "--gdn-recurrent") {
             args.gdn_recurrent = true;
         } else if (a == "--benchmark") {
@@ -645,6 +674,36 @@ const char *&argv0_holder() {
         return 2;
     }
     auto stream = device.create_stream();
+
+        // --- `--pack-ds`: build the optional GDeflate sidecar and exit --------------
+        if (args.pack_ds) {
+            auto compressor = qwen_make_dstorage_compressor(device);
+            if (!compressor.ok()) {
+                std::fprintf(stderr, "example_qwen: no GDeflate codec: %s (%s)\n",
+                             compressor.status.message.c_str(),
+                             compressor.status.detail.c_str());
+                return 2;
+            }
+            luisa::vector<QwenTensorRef> refs;
+            refs.reserve((**reader.value).tensors().size());
+            for (const auto &info : (**reader.value).tensors()) {
+                refs.emplace_back(QwenTensorRef{QwenTensorRole::token_embd, UINT64_MAX, &info});
+            }
+            const auto out_path = qwen_ds_sidecar_path(model_path);
+            QwenDsSidecarWriteOptions write_options;
+            if (args.ds_chunk_bytes != 0u) { write_options.chunk_bytes = args.ds_chunk_bytes; }
+            uint64_t payload = 0u;
+            auto packed = qwen_write_ds_sidecar(out_path, **reader.value, refs,
+                                                **compressor.value, write_options, &payload);
+            if (!packed.ok()) {
+                std::fprintf(stderr, "example_qwen: cannot pack the sidecar: %s (%s)\n",
+                             packed.message.c_str(), packed.detail.c_str());
+                return 2;
+            }
+            std::printf("dsgk: wrote %s (%llu compressed bytes)\n",
+                        out_path.string().c_str(), static_cast<unsigned long long>(payload));
+            return 0;
+        }
     if (!stream) {
         std::fprintf(stderr, "example_qwen: cannot create stream\n");
         return 2;
@@ -655,6 +714,10 @@ const char *&argv0_holder() {
         const auto t_upload = std::chrono::steady_clock::now();
         QwenWeightUploadOptions up;
         up.fp8 = spec->fp8;
+        // opt_plan/10 section 3b: the sidecar is an additive accelerator beside the
+        // authoritative GGUF, never a replacement. `on` requires it to exist.
+        up.upload.sidecar = args.ds_sidecar_policy != 2;
+        if (args.ds_chunk_bytes != 0u) { up.upload.ds_chunk_bytes = args.ds_chunk_bytes; }
         QwenWeightUploadReport report;
         auto weights = QwenDeviceWeights::upload(device, stream, **reader.value, *model.value, up, &report);
         if (!weights.ok()) {
@@ -745,6 +808,7 @@ const char *&argv0_holder() {
                         info.caps.kv_pages_per_region, info.caps.kv_heap_slots,
                         info.caps.sparse_tile_bytes, info.caps.sparse_buffer ? "yes" : "no");
             qwen_log_backend_caps(info.caps);
+            if (args.memory_report) { qwen_log_memory_report(info.memory); }
             std::printf("variant status: %s\n", luisa::string{spec->status}.c_str());
         }
 

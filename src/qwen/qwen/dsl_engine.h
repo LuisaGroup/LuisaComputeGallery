@@ -72,6 +72,7 @@
 #include "qwen/engine.h"
 #include "qwen/kv_cache_allocator.h"
 #include "qwen/model.h"
+#include "qwen/device_arena.h"
 #include "qwen/weights.h"
 
 namespace luisa::qwen {
@@ -189,15 +190,21 @@ private:
     // K/V views per full layer and physical tiles committed on demand.
     QwenKvCacheAllocator _kv_cache;
     // GDN: one recurrent state and one conv ring per GDN layer.
-    luisa::vector<compute::Buffer<float>> _gdn_states;// [gdn_layers]
-    luisa::vector<compute::Buffer<float>> _gdn_rings;
+    luisa::vector<compute::BufferView<float>> _gdn_states;// [gdn_layers]
+    luisa::vector<compute::BufferView<float>> _gdn_rings;
     // Map layer index -> cache/state slot (UINT32_MAX when not applicable).
     luisa::vector<uint32_t> _full_slot;
     luisa::vector<uint32_t> _gdn_slot;
 
     // ---- activation workspace (reused across layers/chunks) ---------------
-    compute::Buffer<uint32_t> _ids;       // [chunk] token ids
-    compute::Buffer<uint32_t> _ids_host;  // [chunk] device-side staging for ids
+    // Workspace + KV/state buffers are carved out of these two page-multiple
+    // arenas (opt_plan/10 Phase 5, D2/D3) instead of one driver resource each.
+    // Declared BEFORE the views below (R5): the slabs must outlive them.
+    QwenDeviceArena _workspace_arena;
+    // GDN state + conv rings (one resource per GDN layer today, opt_plan/10 D3).
+    QwenDeviceArena _state_arena;
+    compute::BufferView<uint32_t> _ids;       // [chunk] token ids
+    compute::BufferView<uint32_t> _ids_host;  // [chunk] device-side staging for ids
     // Persistent host staging for scalar uploads. copy_from(span) borrows the
     // host pointer until the command encoder commits, so this storage must
     // outlive queued commands; ids are then copied with a device-side kernel.
@@ -207,45 +214,45 @@ private:
     // the engine specialization derives its contiguous ramp from pos0 + row.
     luisa::vector<uint32_t> _host_ids;
     uint32_t _staged{0};// next unused staging slot within the current call
-    compute::Buffer<float> _hidden;       // [chunk, hidden] current activation
-    compute::Buffer<float> _normed;       // [chunk, hidden] norm output
-    compute::Buffer<float> _residual;     // [chunk, hidden] residual stream
-    compute::Buffer<float> _proj_a;       // [chunk, max_proj_n] projection scratch
-    compute::Buffer<float> _proj_b;       // [chunk, max_proj_n] projection scratch
-    compute::Buffer<float> _proj_c;       // [chunk, max_proj_n] projection scratch
-    compute::Buffer<float> _ffn_gate;     // [chunk, ffn]
-    compute::Buffer<float> _ffn_up;       // [chunk, ffn]
-    compute::Buffer<float> _ffn_act;      // [chunk, ffn] swiglu output
+    compute::BufferView<float> _hidden;       // [chunk, hidden] current activation
+    compute::BufferView<float> _normed;       // [chunk, hidden] norm output
+    compute::BufferView<float> _residual;     // [chunk, hidden] residual stream
+    compute::BufferView<float> _proj_a;       // [chunk, max_proj_n] projection scratch
+    compute::BufferView<float> _proj_b;       // [chunk, max_proj_n] projection scratch
+    compute::BufferView<float> _proj_c;       // [chunk, max_proj_n] projection scratch
+    compute::BufferView<float> _ffn_gate;     // [chunk, ffn]
+    compute::BufferView<float> _ffn_up;       // [chunk, ffn]
+    compute::BufferView<float> _ffn_act;      // [chunk, ffn] swiglu output
     // attention scratch
-    compute::Buffer<float> _attn_q;       // [chunk, q_heads, hd]
-    compute::Buffer<float> _attn_gate;    // [chunk, q_heads, hd]
-    compute::Buffer<float> _attn_k;       // [chunk, kv_heads, hd]
-    compute::Buffer<float> _attn_v;       // [chunk, kv_heads, hd]
-    compute::Buffer<float> _attn_out;     // [chunk, q_heads, hd]
-    compute::Buffer<float> _attn_proj_q;  // dedicated q proj scratch
-    compute::Buffer<float> _attn_proj_k;  // dedicated k proj scratch
-    compute::Buffer<float> _attn_proj_v;  // dedicated v proj scratch
+    compute::BufferView<float> _attn_q;       // [chunk, q_heads, hd]
+    compute::BufferView<float> _attn_gate;    // [chunk, q_heads, hd]
+    compute::BufferView<float> _attn_k;       // [chunk, kv_heads, hd]
+    compute::BufferView<float> _attn_v;       // [chunk, kv_heads, hd]
+    compute::BufferView<float> _attn_out;     // [chunk, q_heads, hd]
+    compute::BufferView<float> _attn_proj_q;  // dedicated q proj scratch
+    compute::BufferView<float> _attn_proj_k;  // dedicated k proj scratch
+    compute::BufferView<float> _attn_proj_v;  // dedicated v proj scratch
     // GDN scratch
-    compute::Buffer<float> _gdn_conv;     // [chunk, qkv_channels]
-    compute::Buffer<float> _gdn_q;        // [chunk, qk_heads, hd]
-    compute::Buffer<float> _gdn_k;        // [chunk, qk_heads, hd]
-    compute::Buffer<float> _gdn_beta;     // [chunk, v_heads]
-    compute::Buffer<float> _gdn_g;        // [chunk, v_heads]
-    compute::Buffer<float> _gdn_alpha;    // [chunk, v_heads] raw a projection
-    compute::Buffer<float> _gdn_out;      // [chunk, v_heads, hd]
-    compute::Buffer<float> _gdn_w;        // WY scratch [chunk, v_heads, hd]
-    compute::Buffer<float> _gdn_vnew;     // unscaled WY v_new [chunk, v_heads, hd]
-    compute::Buffer<float> _gdn_normed;   // [chunk, v_heads, hd]
+    compute::BufferView<float> _gdn_conv;     // [chunk, qkv_channels]
+    compute::BufferView<float> _gdn_q;        // [chunk, qk_heads, hd]
+    compute::BufferView<float> _gdn_k;        // [chunk, qk_heads, hd]
+    compute::BufferView<float> _gdn_beta;     // [chunk, v_heads]
+    compute::BufferView<float> _gdn_g;        // [chunk, v_heads]
+    compute::BufferView<float> _gdn_alpha;    // [chunk, v_heads] raw a projection
+    compute::BufferView<float> _gdn_out;      // [chunk, v_heads, hd]
+    compute::BufferView<float> _gdn_w;        // WY scratch [chunk, v_heads, hd]
+    compute::BufferView<float> _gdn_vnew;     // unscaled WY v_new [chunk, v_heads, hd]
+    compute::BufferView<float> _gdn_normed;   // [chunk, v_heads, hd]
     // LM head
-    compute::Buffer<float> _last_normed;  // [hidden] last-position norm
-    compute::Buffer<float> _logits;       // [vocab]
-    compute::Buffer<uint32_t> _greedy_history;// [max_context] device-selected tokens
-    compute::Buffer<float> _greedy_values;   // [256] partial argmax candidates
-    compute::Buffer<uint32_t> _greedy_indices;// [256]
-    compute::Buffer<uint32_t> _greedy_invalid;// [256] NaN flags
+    compute::BufferView<float> _last_normed;  // [hidden] last-position norm
+    compute::BufferView<float> _logits;       // [vocab]
+    compute::BufferView<uint32_t> _greedy_history;// [max_context] device-selected tokens
+    compute::BufferView<float> _greedy_values;   // [256] partial argmax candidates
+    compute::BufferView<uint32_t> _greedy_indices;// [256]
+    compute::BufferView<uint32_t> _greedy_invalid;// [256] NaN flags
     bool _greedy_next_valid{false};   // previous in-flight step produced _ids[0]
-    compute::Buffer<float> _dummy_f;      // 1-element dummy for unused args
-    compute::Buffer<uint32_t> _dummy_u;
+    compute::BufferView<float> _dummy_f;      // 1-element dummy for unused args
+    compute::BufferView<uint32_t> _dummy_u;
 
     // ---- compiled shaders (one per variant; shapes are static) ------------
     // Kernel signatures come from dsl_ops.h; the Shader args mirror them.
@@ -355,9 +362,9 @@ private:
     // epilogue (y may alias the residual buffer; only idx is read per write).
     // `label` is a short projection name; the annotation is label + w.name.
     [[nodiscard]] Status project(QwenCommandBatch &batch,
-                                 const compute::Buffer<float> &x, const QwenDeviceTensor &w,
-                                 const compute::Buffer<float> &y, uint32_t rows,
-                                 const compute::Buffer<float> *residual,
+                                 const compute::BufferView<float> &x, const QwenDeviceTensor &w,
+                                 const compute::BufferView<float> &y, uint32_t rows,
+                                 const compute::BufferView<float> *residual,
                                  luisa::string_view label);
     // Stage token ids into a distinct _host_ids span and copy device-side into
     // _ids (see the staging-lifetime note on _host_ids).

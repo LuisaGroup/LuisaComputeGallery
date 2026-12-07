@@ -377,7 +377,7 @@ private:
                                  const compute::Buffer<float> &y, uint32_t rows,
                                  const compute::Buffer<float> *residual, luisa::string_view name);
     [[nodiscard]] Status rmsnorm(compute::Device &device, QwenCommandBatch &cl,
-                                 const compute::BufferView<float> &x, const compute::Buffer<float> &w,
+                                 const compute::BufferView<float> &x, const compute::BufferView<float> &w,
                                  const compute::BufferView<float> &y, uint32_t rows, uint32_t dim,
                                  luisa::string_view name);
     [[nodiscard]] Status full_attention_block(compute::Device &device, compute::Stream &stream, QwenCommandBatch &cl,

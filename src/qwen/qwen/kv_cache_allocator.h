@@ -175,6 +175,16 @@ public:
         return static_cast<uint64_t>(_mapped_heap_count) * _page_size_bytes;
     }
     [[nodiscard]] uint32_t mapped_heap_count() const noexcept { return _mapped_heap_count; }
+    // Heaps kept alive by reset() for the next session instead of being
+    // destroyed (opt_plan/10 section 3.5).
+    [[nodiscard]] uint32_t spare_heap_count() const noexcept {
+        return static_cast<uint32_t>(_spare_heaps.size());
+    }
+    // How many heap allocations ensure_capacity() served from the spare list
+    // instead of calling allocate_sparse_buffer_heap() again. The Phase-6 gate is
+    // "a second ensure_capacity() after reset() performs 0 allocations and a
+    // non-zero heap_reuse_count()".
+    [[nodiscard]] uint64_t heap_reuse_count() const noexcept { return _heap_reuse_count; }
     // High-water token request covered by the current committed pages. The
     // final physical page may cover additional positions beyond this watermark
     // (up to a whole page, i.e. 512 tokens per region at the default geometry).
@@ -226,6 +236,11 @@ private:
     uint32_t _pages_per_region{0};
     uint32_t _total_tiles{0};
     uint32_t _region_count{0};
+    // Declared before _heaps: a spare heap is a fully retired heap waiting to be
+    // mapped again. A heap is either in `_heaps` (mapped or about to be) or in
+    // this list -- never both (the one-heap-one-mapping invariant).
+    luisa::vector<compute::SparseBufferHeap> _spare_heaps;
+    uint64_t _heap_reuse_count{0};
     uint32_t _mapped_heap_count{0};
     uint32_t _committed_tokens{0};
 };

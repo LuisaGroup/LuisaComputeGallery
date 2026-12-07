@@ -361,57 +361,72 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         }
     }
     _workspace_bytes = 0;
-    const auto mk_f = [&](uint64_t n) -> Buffer<float> {
-        auto b = device.create_buffer<float>(static_cast<size_t>(n));
-        if (b) { _workspace_bytes += n * 4u; }
-        return b;
+    // One arena, one slab chain: the 36 workspace buffers below become a handful
+    // of page-multiple slabs (opt_plan/10 D2). The arena hands out views, which a
+    // kernel argument declared Buffer<T> accepts unchanged.
+    const auto page = qwen_device_page_bytes(_caps);
+    QwenDeviceArenaOptions arena_options;
+    if (auto s = _workspace_arena.create(device, page, arena_options, "dsl.workspace");
+        !s.ok()) {
+        return err(s.code, s.message);
+    }
+    const auto mk_f = [&](uint64_t n, luisa::string_view tag) -> BufferView<float> {
+        auto alloc = _workspace_arena.allocate_page_aligned(n * 4u, tag);
+        if (!alloc.ok()) {
+            return BufferView<float>{};
+        }
+        _workspace_bytes += n * 4u;
+        return alloc.value->bytes.as<float>();
     };
-    const auto mk_u = [&](uint64_t n) -> Buffer<uint32_t> {
-        auto b = device.create_buffer<uint32_t>(static_cast<size_t>(n));
-        if (b) { _workspace_bytes += n * 4u; }
-        return b;
+    const auto mk_u = [&](uint64_t n, luisa::string_view tag) -> BufferView<uint32_t> {
+        auto alloc = _workspace_arena.allocate_page_aligned(n * 4u, tag);
+        if (!alloc.ok()) {
+            return BufferView<uint32_t>{};
+        }
+        _workspace_bytes += n * 4u;
+        return alloc.value->bytes.as<uint32_t>();
     };
-    _ids = mk_u(C);
-    _ids_host = mk_u(C);
+    _ids = mk_u(C, "ids");
+    _ids_host = mk_u(C, "ids_host");
     // Host staging spans the FULL context: prefill records every chunk into
     // one command list, so each chunk's borrowed span must stay distinct and
     // unmodified until the single commit.
     _host_ids.resize(_max_context);
-    _hidden = mk_f(C * hidden);
-    _normed = mk_f(C * hidden);
-    _residual = mk_f(C * hidden);
-    _proj_a = mk_f(C * max_proj);
-    _proj_b = mk_f(C * max_proj);
-    _proj_c = mk_f(C * max_proj);
-    _ffn_gate = mk_f(C * ffn);
-    _ffn_up = mk_f(C * ffn);
-    _ffn_act = mk_f(C * ffn);
-    _attn_q = mk_f(q_elems);
-    _attn_gate = mk_f(q_elems);
-    _attn_k = mk_f(kv_elems);
-    _attn_v = mk_f(kv_elems);
-    _attn_out = mk_f(q_elems);
-    _attn_proj_q = mk_f(C * _cfg.attn_q_proj_n());
-    _attn_proj_k = mk_f(C * _cfg.attn_kv_n());
-    _attn_proj_v = mk_f(C * _cfg.attn_kv_n());
-    _gdn_conv = mk_f(gdn_conv);
-    _gdn_q = mk_f(gdn_qk);
-    _gdn_k = mk_f(gdn_qk);
-    _gdn_beta = mk_f(gdn_gate);
-    _gdn_g = mk_f(gdn_gate);
-    _gdn_alpha = mk_f(gdn_gate);
-    _gdn_out = mk_f(gdn_v);
-    _gdn_w = mk_f(gdn_v);
-    _gdn_vnew = mk_f(gdn_v);
-    _gdn_normed = mk_f(gdn_v);
-    _last_normed = mk_f(hidden);
-    _logits = mk_f(vocab);
-    _greedy_history = mk_u(_max_context);
-    _greedy_values = mk_f(d::qwen_greedy_argmax_blocks);
-    _greedy_indices = mk_u(d::qwen_greedy_argmax_blocks);
-    _greedy_invalid = mk_u(d::qwen_greedy_argmax_blocks);
-    _dummy_f = mk_f(1u);
-    _dummy_u = mk_u(1u);
+    _hidden = mk_f(C * hidden, "hidden");
+    _normed = mk_f(C * hidden, "normed");
+    _residual = mk_f(C * hidden, "residual");
+    _proj_a = mk_f(C * max_proj, "proj_a");
+    _proj_b = mk_f(C * max_proj, "proj_b");
+    _proj_c = mk_f(C * max_proj, "proj_c");
+    _ffn_gate = mk_f(C * ffn, "ffn_gate");
+    _ffn_up = mk_f(C * ffn, "ffn_up");
+    _ffn_act = mk_f(C * ffn, "ffn_act");
+    _attn_q = mk_f(q_elems, "attn_q");
+    _attn_gate = mk_f(q_elems, "attn_gate");
+    _attn_k = mk_f(kv_elems, "attn_k");
+    _attn_v = mk_f(kv_elems, "attn_v");
+    _attn_out = mk_f(q_elems, "attn_out");
+    _attn_proj_q = mk_f(C * _cfg.attn_q_proj_n(), "attn_proj_q");
+    _attn_proj_k = mk_f(C * _cfg.attn_kv_n(), "attn_proj_k");
+    _attn_proj_v = mk_f(C * _cfg.attn_kv_n(), "attn_proj_v");
+    _gdn_conv = mk_f(gdn_conv, "gdn_conv");
+    _gdn_q = mk_f(gdn_qk, "gdn_q");
+    _gdn_k = mk_f(gdn_qk, "gdn_k");
+    _gdn_beta = mk_f(gdn_gate, "gdn_beta");
+    _gdn_g = mk_f(gdn_gate, "gdn_g");
+    _gdn_alpha = mk_f(gdn_gate, "gdn_alpha");
+    _gdn_out = mk_f(gdn_v, "gdn_out");
+    _gdn_w = mk_f(gdn_v, "gdn_w");
+    _gdn_vnew = mk_f(gdn_v, "gdn_vnew");
+    _gdn_normed = mk_f(gdn_v, "gdn_normed");
+    _last_normed = mk_f(hidden, "last_normed");
+    _logits = mk_f(vocab, "logits");
+    _greedy_history = mk_u(_max_context, "greedy_history");
+    _greedy_values = mk_f(d::qwen_greedy_argmax_blocks, "greedy_values");
+    _greedy_indices = mk_u(d::qwen_greedy_argmax_blocks, "greedy_indices");
+    _greedy_invalid = mk_u(d::qwen_greedy_argmax_blocks, "greedy_invalid");
+    _dummy_f = mk_f(1u, "dummy_f");
+    _dummy_u = mk_u(1u, "dummy_u");
     if (!_ids || !_ids_host || !_hidden || !_normed || !_residual || !_proj_a || !_proj_b ||
         !_proj_c || !_ffn_gate || !_ffn_up || !_ffn_act || !_attn_q || !_attn_gate || !_attn_k ||
         !_attn_v || !_attn_out || !_gdn_conv || !_gdn_q || !_gdn_k || !_gdn_beta || !_gdn_g ||
@@ -504,14 +519,14 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
                                   QwenBenchmarkPhase::reset, 0u, 0u};
     size_t name_i = 0;
-    const auto zero = [&](Buffer<float> &buf) -> Status {
+    const auto zero = [&](BufferView<float> buf) -> Status {
         const auto n = u32(buf.size(), "reset buffer size");
         if (!n.ok()) { return n.status; }
         auto plan = d::plan_qwen_threads(buf.size());
         if (!plan.ok()) { return plan.status; }
         if (!plan.value->empty()) {
             batch.annotate(_reset_names[name_i++]);
-            batch << _zero_fill(buf.view(), *n.value).dispatch(d::qwen_dispatch_threads(*plan.value));
+            batch << _zero_fill(buf, *n.value).dispatch(d::qwen_dispatch_threads(*plan.value));
         }
         return Status::success();
     };
@@ -536,15 +551,15 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     return s;
 }
 
-[[nodiscard]] Status QwenDslEngine::project(QwenCommandBatch &batch, const Buffer<float> &x,
-                                            const QwenDeviceTensor &w, const Buffer<float> &y,
-                                            uint32_t rows, const Buffer<float> *residual,
-                                            luisa::string_view label) {
+[[nodiscard]] Status QwenDslEngine::project(QwenCommandBatch &batch, const BufferView<float> &x, const QwenDeviceTensor &w,
+                                                  const BufferView<float> &y, uint32_t rows,
+                                                  const BufferView<float> *residual,
+                                                  luisa::string_view label) {
     const uint32_t k = static_cast<uint32_t>(w.dims[0]);
     const uint32_t n = static_cast<uint32_t>(w.dims[1]);
     const uint32_t group = _cfg.fp8_group;
-    const auto scales = w.scales ? w.scales.view() : _dummy_f.view();
-    const auto res = residual != nullptr ? residual->view() : _dummy_f.view();
+    const auto scales = w.scales ? w.scales : _dummy_f;
+    const auto res = residual != nullptr ? *residual : _dummy_f;
     // One annotation per projection: <label>.<GGUF weight name> (includes the
     // layer). Build it only for profiling; normal recording performs no string
     // allocation. The local outlives the immediately following annotate call.
@@ -560,10 +575,10 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         if (!plan.ok()) { return plan.status; }
         if (plan.value->empty()) { return Status::success(); }
         if (residual != nullptr) {
-            batch << _gemv_residual(x.view(), w.packed.view(), scales, res, y.view(), 1u, n, k, group)
+            batch << _gemv_residual(x, w.packed, scales, res, y, 1u, n, k, group)
                          .dispatch(d::qwen_dispatch_threads(*plan.value));
         } else {
-            batch << _gemv(x.view(), w.packed.view(), scales, res, y.view(), 1u, n, k, group)
+            batch << _gemv(x, w.packed, scales, res, y, 1u, n, k, group)
                          .dispatch(d::qwen_dispatch_threads(*plan.value));
         }
     } else {
@@ -571,11 +586,11 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         if (!plan.ok()) { return plan.status; }
         if (plan.value->empty()) { return Status::success(); }
         if (residual != nullptr) {
-            batch << _gemm_residual(x.view(), w.packed.view(), scales, res, y.view(), rows, n, k, group,
+            batch << _gemm_residual(x, w.packed, scales, res, y, rows, n, k, group,
                                     plan.value->padded_cols)
                          .dispatch(plan.value->total_x, plan.value->total_y);
         } else {
-            batch << _gemm(x.view(), w.packed.view(), scales, res, y.view(), rows, n, k, group,
+            batch << _gemm(x, w.packed, scales, res, y, rows, n, k, group,
                            plan.value->padded_cols)
                          .dispatch(plan.value->total_x, plan.value->total_y);
         }
@@ -596,12 +611,12 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     const uint32_t base = _staged;
     for (uint32_t t = 0; t < rows; t++) { _host_ids[base + t] = ids[t]; }
     batch.annotate("ids_upload");
-    batch << _ids_host.view(0, rows).copy_from(luisa::span<const uint32_t>{_host_ids.data() + base, rows});
+    batch << _ids_host.subview(0, rows).copy_from(luisa::span<const uint32_t>{_host_ids.data() + base, rows});
     auto plan = d::plan_qwen_threads(rows);
     if (!plan.ok()) { return plan.status; }
     if (!plan.value->empty()) {
         batch.annotate("ids_copy");
-        batch << _copy_u(_ids_host.view(), _ids.view(), rows).dispatch(d::qwen_dispatch_threads(*plan.value));
+        batch << _copy_u(_ids_host, _ids, rows).dispatch(d::qwen_dispatch_threads(*plan.value));
     }
     _staged += rows;
     return Status::success();
@@ -632,9 +647,9 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         auto plan = d::plan_qwen_attn_prepare_dispatch(rows, _cfg);
         if (!plan.ok()) { return plan.status; }
         const uint32_t q_rows = rows * qh, k_rows = rows * kvh, v_rows = rows * kvh;
-        batch << _attn_prepare(_attn_proj_q.view(), _attn_proj_k.view(), _attn_proj_v.view(),
-                            lw.attn_q_norm->f32.view(), lw.attn_k_norm->f32.view(), _ids_host.view().as<int32_t>(),
-                            _attn_q.view(), _attn_gate.view(), _attn_k.view(), _attn_v.view(),
+        batch << _attn_prepare(_attn_proj_q, _attn_proj_k, _attn_proj_v,
+                            lw.attn_q_norm->f32, lw.attn_k_norm->f32, _ids_host.as<int32_t>(),
+                            _attn_q, _attn_gate, _attn_k, _attn_v,
                             kc, vc,
                             rows, qh, kvh, hd, _cfg.rope_dim, _cfg.rope_theta, _cfg.norm_eps,
                             pos0, _max_context, q_rows, k_rows, v_rows)
@@ -647,7 +662,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         auto plan = d::plan_qwen_attn_decode_dispatch(qh);
         if (!plan.ok()) { return plan.status; }
         batch.annotate(lw.p_attn_core);
-        batch << _attn_decode(_attn_q.view(), _attn_gate.view(), kc, vc, _attn_out.view(),
+        batch << _attn_decode(_attn_q, _attn_gate, kc, vc, _attn_out,
                            qh, kvh, hd, _cfg.attn_scale(), kv_len, _max_context)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     } else {
@@ -655,7 +670,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         auto plan = d::plan_qwen_attn_prefill_dispatch(rows, qh);
         if (!plan.ok()) { return plan.status; }
         batch.annotate(lw.p_attn_core);
-        batch << _attn_prefill(_attn_q.view(), _attn_gate.view(), kc, vc, _attn_out.view(),
+        batch << _attn_prefill(_attn_q, _attn_gate, kc, vc, _attn_out,
                             rows, qh, kvh, hd, _cfg.attn_scale(), pos0, kv_len)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
@@ -688,12 +703,12 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         batch.annotate(lw.p_gates);
         auto plan = d::plan_qwen_gdn_decode_gates_dispatch(vh, _cfg.hidden, _format, _cfg.fp8_group);
         if (!plan.ok()) { return plan.status; }
-        const auto as = lw.gdn_alpha->scales ? lw.gdn_alpha->scales.view() : _dummy_f.view();
-        const auto bs = lw.gdn_beta->scales ? lw.gdn_beta->scales.view() : _dummy_f.view();
-        batch << _gdn_decode_gates_sh(_normed.view(), lw.gdn_alpha->packed.view(), as,
-                                      lw.gdn_beta->packed.view(), bs,
-                                      lw.gdn_a->f32.view(), lw.gdn_dt_bias->f32.view(),
-                                      _gdn_beta.view(), _gdn_g.view(),
+        const auto as = lw.gdn_alpha->scales ? lw.gdn_alpha->scales : _dummy_f;
+        const auto bs = lw.gdn_beta->scales ? lw.gdn_beta->scales : _dummy_f;
+        batch << _gdn_decode_gates_sh(_normed, lw.gdn_alpha->packed, as,
+                                      lw.gdn_beta->packed, bs,
+                                      lw.gdn_a->f32, lw.gdn_dt_bias->f32,
+                                      _gdn_beta, _gdn_g,
                                       _cfg.hidden, vh, _cfg.fp8_group, _cfg.softplus_threshold)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     } else {
@@ -706,7 +721,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     {
         auto plan = d::plan_qwen_gdn_conv_dispatch(qkv_n);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_conv_sh(_proj_a.view(), lw.gdn_conv1d->f32.view(), ring.view(), _gdn_conv.view(),
+        batch << _gdn_conv_sh(_proj_a, lw.gdn_conv1d->f32, ring, _gdn_conv,
                         rows, qkv_n, _cfg.conv_kernel, pos0)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
@@ -715,8 +730,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         batch.annotate(lw.p_gates);
         auto plan = d::plan_qwen_gdn_gates_dispatch(rows, vh);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_gates_sh(_gdn_alpha.view(), _proj_c.view(), lw.gdn_a->f32.view(), lw.gdn_dt_bias->f32.view(),
-                               _gdn_beta.view(), _gdn_g.view(), rows, vh, _cfg.softplus_threshold)
+        batch << _gdn_gates_sh(_gdn_alpha, _proj_c, lw.gdn_a->f32, lw.gdn_dt_bias->f32,
+                               _gdn_beta, _gdn_g, rows, vh, _cfg.softplus_threshold)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
     // QK L2 norm + Q scale (reads conv output, writes _gdn_q/_gdn_k).
@@ -724,7 +739,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     {
         auto plan = d::plan_qwen_gdn_qk_norm_dispatch(rows, qkh);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_qk_norm_sh(_gdn_conv.view(), _gdn_q.view(), _gdn_k.view(),
+        batch << _gdn_qk_norm_sh(_gdn_conv, _gdn_q, _gdn_k,
                            rows, qkh, hd, v_n, _cfg.l2_eps, _cfg.gdn_q_scale(), rows * qkh)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
@@ -735,8 +750,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         batch.annotate(lw.p_recurrent);
         auto plan = d::plan_qwen35_gdn_decode4_dispatch(vh);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_decode4_sh(_gdn_q.view(), _gdn_k.view(), _gdn_conv.view(),
-                                 _gdn_beta.view(), _gdn_g.view(), state.view(), _gdn_out.view(),
+        batch << _gdn_decode4_sh(_gdn_q, _gdn_k, _gdn_conv,
+                                 _gdn_beta, _gdn_g, state, _gdn_out,
                                  rows, vh, hd, qkh, v_offset)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     } else if (rows > 1u && _gdn_wy_ut) {
@@ -747,9 +762,9 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         batch.annotate(lw.p_chunk);
         auto plan = d::plan_qwen_gdn_chunk_dispatch(vh);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_chunk_sh(_gdn_q.view(), _gdn_k.view(), _gdn_conv.view(),
-                               _gdn_beta.view(), _gdn_g.view(), state.view(),
-                               _gdn_w.view(), _gdn_vnew.view(), _gdn_out.view(),
+        batch << _gdn_chunk_sh(_gdn_q, _gdn_k, _gdn_conv,
+                               _gdn_beta, _gdn_g, state,
+                               _gdn_w, _gdn_vnew, _gdn_out,
                                rows, vh, hd, qkh, v_offset)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     } else {
@@ -758,8 +773,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         batch.annotate(lw.p_recurrent);
         auto plan = d::plan_qwen_gdn_recurrent_dispatch(vh);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_recurrent_sh(_gdn_q.view(), _gdn_k.view(), _gdn_conv.view(),
-                                   _gdn_beta.view(), _gdn_g.view(), state.view(), _gdn_out.view(),
+        batch << _gdn_recurrent_sh(_gdn_q, _gdn_k, _gdn_conv,
+                                   _gdn_beta, _gdn_g, state, _gdn_out,
                                    rows, vh, hd, qkh, v_offset)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
@@ -768,7 +783,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     {
         auto plan = d::plan_qwen_gdn_gated_norm_dispatch(rows, vh);
         if (!plan.ok()) { return plan.status; }
-        batch << _gdn_gated_norm_sh(_gdn_out.view(), _proj_b.view(), lw.gdn_norm->f32.view(), _gdn_normed.view(),
+        batch << _gdn_gated_norm_sh(_gdn_out, _proj_b, lw.gdn_norm->f32, _gdn_normed,
                               rows, vh, hd, _cfg.norm_eps)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
@@ -792,8 +807,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     {
         auto plan = d::plan_qwen35_rmsnorm_dispatch(rows, hidden, 256u);
         if (!plan.ok()) { return plan.status; }
-        batch << _rmsnorm_plain(_hidden.view(), lw.post_norm->f32.view(), _dummy_f.view(),
-                             _normed.view(), _dummy_f.view(), rows, hidden, _cfg.norm_eps)
+        batch << _rmsnorm_plain(_hidden, lw.post_norm->f32, _dummy_f,
+                             _normed, _dummy_f, rows, hidden, _cfg.norm_eps)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
     if (rows == 1u && _decode_specialized) {
@@ -802,10 +817,10 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         batch.annotate(lw.p_swiglu);
         auto plan = d::plan_qwen_ffn_decode_dispatch(ffn, hidden, _format, _cfg.fp8_group);
         if (!plan.ok()) { return plan.status; }
-        const auto gs = lw.ffn_gate->scales ? lw.ffn_gate->scales.view() : _dummy_f.view();
-        const auto us = lw.ffn_up->scales ? lw.ffn_up->scales.view() : _dummy_f.view();
-        batch << _ffn_decode(_normed.view(), lw.ffn_gate->packed.view(), gs,
-                             lw.ffn_up->packed.view(), us, _ffn_act.view(),
+        const auto gs = lw.ffn_gate->scales ? lw.ffn_gate->scales : _dummy_f;
+        const auto us = lw.ffn_up->scales ? lw.ffn_up->scales : _dummy_f;
+        batch << _ffn_decode(_normed, lw.ffn_gate->packed, gs,
+                             lw.ffn_up->packed, us, _ffn_act,
                              ffn, hidden, _cfg.fp8_group)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     } else {
@@ -816,7 +831,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         const uint32_t count = rows * ffn;
         auto plan = d::plan_qwen_swiglu_dispatch(count);
         if (!plan.ok()) { return plan.status; }
-        batch << _swiglu(_ffn_gate.view(), _ffn_up.view(), _ffn_act.view(), count)
+        batch << _swiglu(_ffn_gate, _ffn_up, _ffn_act, count)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
     // Down projection with residual: hidden = hidden + down(act).
@@ -847,8 +862,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     {
         auto plan = d::plan_qwen_embedding_dispatch(rows, hidden);
         if (!plan.ok()) { return plan.status; }
-        const auto scales = _token_embd->scales ? _token_embd->scales.view() : _dummy_f.view();
-        batch << _embedding(_ids.view(), _token_embd->packed.view(), scales, _hidden.view(),
+        const auto scales = _token_embd->scales ? _token_embd->scales : _dummy_f;
+        batch << _embedding(_ids, _token_embd->packed, scales, _hidden,
                          rows, hidden, _cfg.vocab, _cfg.fp8_group, plan.value->padded_cols)
                   .dispatch(plan.value->total_x, plan.value->total_y);
     }
@@ -862,8 +877,8 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         {
             auto plan = d::plan_qwen35_rmsnorm_dispatch(rows, hidden, 256u);
             if (!plan.ok()) { return plan.status; }
-            batch << _rmsnorm_snapshot(_hidden.view(), lw.attn_norm->f32.view(), _dummy_f.view(),
-                                       _normed.view(), _residual.view(), rows, hidden, _cfg.norm_eps)
+            batch << _rmsnorm_snapshot(_hidden, lw.attn_norm->f32, _dummy_f,
+                                       _normed, _residual, rows, hidden, _cfg.norm_eps)
                       .dispatch(d::qwen_dispatch_threads(*plan.value));
         }
         if (lw.full_attention) {
@@ -885,12 +900,12 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     batch.annotate("output_norm");
     // Copy the last position's hidden state into _last_normed input slot.
     // rmsnorm reads [rows=1, hidden] from _hidden at offset (rows-1)*hidden.
-    const auto last_hidden = _hidden.view(static_cast<size_t>(rows - 1u) * hidden, hidden);
+    const auto last_hidden = _hidden.subview(static_cast<size_t>(rows - 1u) * hidden, hidden);
     {
         auto plan = d::plan_qwen35_rmsnorm_dispatch(1u, hidden, 256u);
         if (!plan.ok()) { return plan.status; }
-        batch << _rmsnorm_plain(last_hidden, _output_norm->f32.view(), _dummy_f.view(),
-                             _last_normed.view(), _dummy_f.view(), 1u, hidden, _cfg.norm_eps)
+        batch << _rmsnorm_plain(last_hidden, _output_norm->f32, _dummy_f,
+                             _last_normed, _dummy_f, 1u, hidden, _cfg.norm_eps)
                   .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
     // Tied LM head: logits[vocab] = last_normed[hidden] @ token_embd^T.
@@ -952,7 +967,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     batch.layer(UINT32_MAX)
         .set_context(QwenBenchmarkPhase::prefill, total - 1u, 1u)
         .annotate("logits_download");
-    batch << _logits.view().copy_to(luisa::span<float>{logits_out});
+    batch << _logits.copy_to(luisa::span<float>{logits_out});
     batch.flush(true);
     _position = total;
     _has_session = true;
@@ -989,7 +1004,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     batch.flush(false);
     logits_out.resize(_cfg.vocab);
     batch.layer(UINT32_MAX).annotate("logits_download");
-    batch << _logits.view().copy_to(luisa::span<float>{logits_out});
+    batch << _logits.copy_to(luisa::span<float>{logits_out});
     batch.flush(true);
     _position = pos0 + 1u;
     _greedy_next_valid = false;
@@ -1081,12 +1096,12 @@ QwenDslEngine::~QwenDslEngine() noexcept {
         return finish_plan.status;
     }
     batch.layer(UINT32_MAX).annotate("greedy_argmax_partial");
-    batch << _greedy_argmax_partial(_logits.view(), _greedy_values.view(),
-                                    _greedy_indices.view(), _greedy_invalid.view(), _cfg.vocab)
+    batch << _greedy_argmax_partial(_logits, _greedy_values,
+                                    _greedy_indices, _greedy_invalid, _cfg.vocab)
                  .dispatch(d::qwen_dispatch_threads(*partial_plan.value));
     batch.layer(UINT32_MAX).annotate("greedy_argmax_finish");
-    batch << _greedy_argmax_finish(_greedy_values.view(), _greedy_indices.view(),
-                                   _greedy_invalid.view(), _ids.view(), _greedy_history.view(),
+    batch << _greedy_argmax_finish(_greedy_values, _greedy_indices,
+                                   _greedy_invalid, _ids, _greedy_history,
                                    _cfg.vocab, history_slot)
                  .dispatch(d::qwen_dispatch_threads(*finish_plan.value));
     // Do not synchronize: the next in-flight step reads _ids produced above.
@@ -1116,7 +1131,7 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     auto batch = QwenCommandBatch{stream, _benchmark ? &_report : nullptr,
                                   QwenBenchmarkPhase::decode, _position, 1u};
     batch.layer(UINT32_MAX).annotate("greedy_tokens_download");
-    batch << _greedy_history.view(first_slot, tokens_out.size()).copy_to(tokens_out);
+    batch << _greedy_history.subview(first_slot, tokens_out.size()).copy_to(tokens_out);
     batch.flush(true);
     for (auto token : tokens_out) {
         if (token >= _cfg.vocab) {
@@ -1146,6 +1161,16 @@ QwenDslEngine::~QwenDslEngine() noexcept {
     i.cuda_graph_updates = _cuda_graph_updates;
     i.gdn_wy_ut = _gdn_wy_ut;
     i.caps = _caps;
+
+    // Memory accounting (opt_plan/10 section 3.6): what this engine knows.
+    i.memory.device_page_bytes = qwen_device_page_bytes(_caps);
+    i.memory.kv_virtual_bytes = _kv_cache.reserved_bytes();
+    i.memory.kv_committed_bytes = _kv_cache.committed_bytes();
+    i.memory.kv_heap_slots = _kv_cache.heap_slot_count();
+    i.memory.kv_spare_heaps = _kv_cache.spare_heap_count();
+    i.memory.workspace_arena_bytes = _workspace_bytes;
+    i.memory.state_arena_bytes = _cache_bytes;
+    i.memory.device_bytes = i.memory.kv_virtual_bytes + _workspace_bytes + _cache_bytes;
     return i;
 }
 

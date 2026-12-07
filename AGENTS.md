@@ -123,6 +123,24 @@ only `gh` and 7-Zip, so they work on Windows, Linux and macOS.
 
 - C++23, `luisa::` containers in device-facing code, no RTTI/exceptions in
   library code.
+- Memory conventions (opt_plan/10-memory-optimization.md):
+  * binary host payloads, staging buffers and string arenas use `luisa::Blob` /
+    `QwenHostArena` (`qwen/host_arena.h`); `luisa::vector<T>` stays for
+    per-element semantic lists (ids, samples, weight refs);
+  * device sub-allocation goes through `QwenDeviceArena`
+    (`qwen/device_arena.h`): page = `device.memory_granularity()`, slab sizes are
+    whole pages, and tensors hold `BufferView<T>` views into those slabs;
+  * **every host->device payload upload goes through the `DStorageExt` pipeline
+    (`qwen/ds_upload.h`) on every backend. dstorage is assumed available and there
+    is no fallback transport**: no `copy_from(span)` upload loop, no
+    `pin_memory()` staging branch, no enable/disable flag. The only exception is
+    the <= 64 B per-step scalar bounce of the decode/prefill id staging, which
+    must stay on the compute stream;
+  * never pair `eastl::make_unique`/`luisa::make_unique` (EAStl allocator) with a
+    raw `delete` (C++ runtime): allocate and free through
+    `luisa::new_with_allocator`/`luisa::delete_with_allocator`, as `QwenTokenizer`
+    and `QwenDStoragePipelineDeleter` do.
+  A future `src/qwen4` inherits all of the above.
 - New shared example helpers go in `src/common/` and are included as
   `"common/<name>.h"`; include paths are set up by `scripts/gallery_build.lua`.
 - A new example: add a target to `scripts/gallery_targets.json`, run

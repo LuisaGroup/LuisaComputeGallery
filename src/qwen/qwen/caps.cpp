@@ -9,9 +9,11 @@
 #include "qwen/caps.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include <luisa/backends/ext/cuda/cuda_graph_ext.h>
 #include <luisa/backends/ext/cuda/cuda_pdl_ext.h>
+#include <luisa/backends/ext/dstorage_ext.hpp>
 #include <luisa/backends/ext/vk_extension_ext.h>
 #include <luisa/core/logging.h>
 #include <luisa/runtime/sparse_buffer.h>
@@ -26,6 +28,20 @@ namespace {
 // saturates instead of wrapping (no consumer compares against such a value).
 [[nodiscard]] uint32_t saturate_u32(uint64_t value) noexcept {
     return static_cast<uint32_t>(std::min<uint64_t>(value, 0xFFFFFFFFull));
+}
+
+// `Device::query()` answers a decimal string on backends that can answer at all
+// and an empty string otherwise; an unparseable answer is "not answered".
+[[nodiscard]] uint64_t parse_u64_or_zero(luisa::string_view text) noexcept {
+    if (text.empty()) { return 0u; }
+    uint64_t value = 0u;
+    for (const char c : text) {
+        if (c < '0' || c > '9') { return 0u; }
+        const auto digit = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10ull) { return 0u; }
+        value = value * 10ull + digit;
+    }
+    return value;
 }
 
 // Append one caveat without dropping the previous ones.
@@ -48,6 +64,15 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
     caps.warp_size = static_cast<uint32_t>(device.compute_warp_size());
     caps.max_shared_memory_bytes = saturate_u32(device.compute_max_shared_memory_size());
     caps.memory_granularity_bytes = saturate_u32(device.memory_granularity());
+    // The arena page (see qwen_device_page_bytes): memory granularity is the
+    // authoritative source; the sparse tile completes it when a backend reports
+    // a zero granularity. Filled below once the sparse probe has run, so this is
+    // only the preliminary value.
+    caps.device_page_bytes = caps.memory_granularity_bytes;
+    // Backend limits the device arena clamps its slab size against. VK answers
+    // both; DX/CUDA answer "" (the arena then uses its own 1 GiB default).
+    caps.max_storage_buffer_range = parse_u64_or_zero(device.query("max_storage_buffer_range"));
+    caps.max_memory_allocation_count = parse_u64_or_zero(device.query("max_memory_allocation_count"));
 
     // Sparse-buffer support and the mapping granularity. This is the same probe
     // QwenKvCacheAllocator::create() performs; doing it here as well keeps the
@@ -65,6 +90,13 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
         }
         probe = compute::SparseBuffer<float>{};
     }
+    // Page size: granularity, then sparse tile, then the 64 KiB floor. Done
+    // after the sparse probe so the fallback chain is complete.
+    caps.device_page_bytes = (caps.memory_granularity_bytes != 0u) ?
+                                 caps.memory_granularity_bytes :
+                                 (caps.sparse_tile_bytes != 0u ?
+                                      caps.sparse_tile_bytes :
+                                      64u * 1024u);
 
     // CUDA graph. device.extension<T>() returns nullptr when the running
     // backend does not implement the extension, so this single check is also the
@@ -123,6 +155,35 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
     return caps;
 }
 
+uint32_t qwen_device_page_bytes(const QwenBackendCaps &caps) noexcept {
+    if (caps.device_page_bytes != 0u) { return caps.device_page_bytes; }
+    if (caps.memory_granularity_bytes != 0u) { return caps.memory_granularity_bytes; }
+    if (caps.sparse_tile_bytes != 0u) { return caps.sparse_tile_bytes; }
+    return 64u * 1024u;
+}
+
+void qwen_probe_dstorage_caps(compute::Device &device, QwenDStorageCaps &ds) noexcept {
+    ds = QwenDStorageCaps{};
+    if (!device) { return; }
+    auto *ext = device.extension<compute::DStorageExt>();
+    if (ext == nullptr) {
+        // Reported, never worked around: the qwen loader fails closed with
+        // `unsupported` on this (opt_plan/10 section 3b). The record still says
+        // exactly what was missing.
+        ds.last_error_message = "device.extension<DStorageExt>() returned null";
+        return;
+    }
+    ds.available = true;
+    const auto caps = ext->query_capabilities();
+    ds.supported_compressions = caps.supported_compressions;
+    ds.staging_bytes = static_cast<uint64_t>(caps.effective_staging_buffer_size);
+    ds.max_compressed_request_bytes = static_cast<uint64_t>(caps.max_compressed_request_bytes);
+    ds.queue_capacity = static_cast<uint64_t>(caps.max_queue_capacity);
+    ds.hardware_direct_io = caps.hardware_direct_io;
+    ds.gpu_decompression = caps.gpu_decompression;
+    ds.supports_host_allocation = caps.supports_host_allocation;
+}
+
 void qwen_fill_kv_page_caps(QwenBackendCaps &caps,
                             const QwenKvCacheAllocator &kv) noexcept {
     caps.kv_page_bytes = kv.page_size_bytes();
@@ -133,21 +194,30 @@ void qwen_fill_kv_page_caps(QwenBackendCaps &caps,
 
 void qwen_log_backend_caps(const QwenBackendCaps &caps) noexcept {
     LUISA_INFO("Qwen backend caps:\n"
-               "  device: backend '{}', warp {}, max shared {} B, memory granularity {} B\n"
+               "  device: backend '{}', warp {}, max shared {} B, memory granularity {} B, "
+               "arena page {} B, max storage buffer range {}, max memory allocations {}\n"
                "  sparse: supported {}, tile {} B -> kv page {} B, {} tiles/page, "
                "{} pages/region, {} heap slots\n"
                "  cuda graph: available {}, conditional nodes {}, device launch {}, "
                "programmatic edges {}\n"
                "  accelerators: pdl {}, native async copy {}, split barrier {}, "
                "cooperative vector {}, cooperative matrix {}\n"
+               "  dstorage: available {}, host allocation {}, staging {} B, "
+               "compressions {:#x}, hardware direct io {}, gpu decompression {}, "
+               "max compressed request {} B\n"
                "  notes: {}",
                caps.backend_name, caps.warp_size, caps.max_shared_memory_bytes,
-               caps.memory_granularity_bytes, caps.sparse_buffer, caps.sparse_tile_bytes,
+               caps.memory_granularity_bytes, qwen_device_page_bytes(caps),
+               caps.max_storage_buffer_range, caps.max_memory_allocation_count,
+               caps.sparse_buffer, caps.sparse_tile_bytes,
                caps.kv_page_bytes, caps.kv_tiles_per_page, caps.kv_pages_per_region,
                caps.kv_heap_slots, caps.cuda_graph, caps.cuda_graph_conditional_nodes,
                caps.cuda_graph_device_launch, caps.cuda_graph_programmatic_edges, caps.pdl,
                caps.async_copy_native, caps.split_barrier, caps.cooperative_vector,
                caps.cooperative_matrix,
+               caps.ds.available, caps.ds.supports_host_allocation, caps.ds.staging_bytes,
+               caps.ds.supported_compressions, caps.ds.hardware_direct_io,
+               caps.ds.gpu_decompression, caps.ds.max_compressed_request_bytes,
                caps.notes.empty() ? luisa::string_view{"none"} : luisa::string_view{caps.notes});
 }
 

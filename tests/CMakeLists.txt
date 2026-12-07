@@ -247,7 +247,8 @@ foreach (_gallery_qwen_test IN ITEMS
         test_qwen_gguf
         test_qwen_weights
         test_qwen_engine
-        test_qwen_speculative)
+        test_qwen_speculative
+        test_qwen_ds_sidecar)
     gallery_test(${_gallery_qwen_test}
             SOURCES "unit/qwen/${_gallery_qwen_test}.cpp"
             DEPS lc-example-qwen
@@ -267,7 +268,10 @@ foreach (_gallery_qwen_device_test IN ITEMS
         test_qwen_kv_cache
         test_qwen_ops_dsl
         test_qwen_ops_tile
-        test_qwen_mtp)
+        test_qwen_mtp
+        test_qwen_device_arena
+        test_qwen_weights_device
+        test_qwen_dstorage)
     gallery_test(${_gallery_qwen_device_test} NO_CTEST
             SOURCES "integration/qwen/${_gallery_qwen_device_test}.cpp"
             DEPS lc-example-qwen

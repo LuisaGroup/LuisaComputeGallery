@@ -29,6 +29,7 @@
 #include <luisa/core/stl/vector.h>
 
 #include "qwen/common.h"
+#include "qwen/host_arena.h"
 
 namespace luisa::qwen {
 
@@ -98,6 +99,23 @@ inline constexpr uint64_t kGgufDefaultAlignment = 32u;
 inline constexpr uint32_t kQ8_0BlockSize = 32u;
 inline constexpr uint64_t kQ8_0BlockBytes = 34u;
 
+// One string of the metadata string arena (opt_plan/10 section 2.3).
+//
+// The bytes live in GgufReader's `QwenHostArena`, which never moves a fragment
+// (a `BlobArena` slab bump allocator), so a plain pointer + length is the stable
+// reference. `offset/size` would have required a contiguous store, which a
+// slab-based arena deliberately is not; the pointer is the honest form of the
+// same "one copy, no per-element heap block" contract, and the arena itself is
+// reported by `string_arena_stats()`.
+struct GgufStringRef {
+    const char *data{nullptr};
+    uint32_t size{0};
+    [[nodiscard]] bool empty() const noexcept { return size == 0u; }
+    [[nodiscard]] luisa::string_view view() const noexcept {
+        return luisa::string_view{data, static_cast<size_t>(size)};
+    }
+};
+
 struct GgufMetaValue {
     GgufMetaType type{GgufMetaType::u8};
     // Scalar payload (bool stored as 0/1 in u64; f32/f64 bit patterns in
@@ -109,6 +127,9 @@ struct GgufMetaValue {
     // Array payload; element_type is the (single) GGUF type of all elements.
     GgufMetaType element_type{GgufMetaType::u8};
     luisa::vector<GgufMetaValue> array;
+    // Array-of-string payload: one arena reference per element, in file order.
+    // `array` stays empty in that case (a string element owns no GgufMetaValue).
+    luisa::vector<GgufStringRef> str_refs;
 };
 
 struct GgufTensorInfo {
@@ -134,6 +155,10 @@ public:
     GgufReader &operator=(const GgufReader &) = delete;
 
     [[nodiscard]] uint32_t version() const noexcept { return _version; }
+    // The file this reader was opened from. The dstorage upload pipeline opens
+    // the SAME file as a direct-storage source (Path A), so the path has to be
+    // kept here rather than re-derived by every caller.
+    [[nodiscard]] const luisa::filesystem::path &path() const noexcept { return _path; }
     [[nodiscard]] uint64_t file_size() const noexcept { return _file_size; }
     [[nodiscard]] uint64_t alignment() const noexcept { return _alignment; }
     [[nodiscard]] uint64_t data_start() const noexcept { return _data_start; }
@@ -149,8 +174,19 @@ public:
     [[nodiscard]] luisa::optional<bool> meta_bool(luisa::string_view key) const noexcept;
     // Array of strings (tokenizer tokens/merges, tags, ...).
     [[nodiscard]] luisa::optional<luisa::span<const GgufMetaValue>> meta_array(luisa::string_view key) const noexcept;
-    // Convenience: copy a string array out as plain strings.
+    // Array of strings as arena references (the tokenizer path; zero per-element
+    // heap allocation). Empty optional when the key is absent or is not an array
+    // of strings.
+    [[nodiscard]] luisa::optional<luisa::span<const GgufStringRef>> meta_string_refs(
+        luisa::string_view key) const noexcept;
+    // View of one arena string; an out-of-range/never-set ref yields an empty view.
+    [[nodiscard]] luisa::string_view meta_string_at(GgufStringRef ref) const noexcept;
+    // Convenience: copy a string array out as plain strings (compatibility shim;
+    // the tokenizer no longer uses it).
     [[nodiscard]] Result<luisa::vector<luisa::string>> meta_string_array(luisa::string_view key) const;
+    // Host-arena accounting of the metadata strings (one chain of slabs instead
+    // of ~333 k small blocks).
+    [[nodiscard]] const QwenHostArenaStats &string_arena_stats() const noexcept { return _string_arena->stats(); }
     // All metadata keys in file order (for diagnostics / tooling).
     [[nodiscard]] luisa::span<const std::pair<luisa::string, GgufMetaValue>> metadata_entries() const noexcept {
         return _metadata_entries;
@@ -178,11 +214,15 @@ private:
     GgufReader() noexcept = default;
     [[nodiscard]] Status read_exact(uint64_t offset, luisa::span<std::byte> out);
 
+    luisa::filesystem::path _path;
     std::FILE *_file{nullptr};
     uint64_t _file_size{0};
     uint32_t _version{0};
     uint64_t _alignment{kGgufDefaultAlignment};
     uint64_t _data_start{0};
+    // Declared BEFORE the metadata containers (R5): every GgufStringRef into it
+    // must be destroyed before the arena goes away.
+    luisa::unique_ptr<QwenHostArena> _string_arena;
     luisa::vector<std::pair<luisa::string, GgufMetaValue>> _metadata_entries;
     luisa::unordered_map<luisa::string, size_t> _metadata_index;
     luisa::vector<GgufTensorInfo> _tensors;

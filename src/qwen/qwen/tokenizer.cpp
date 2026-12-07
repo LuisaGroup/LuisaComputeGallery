@@ -379,16 +379,24 @@ struct MutJson {
     }
 
     // --- tables ------------------------------------------------------------
-    auto tokens_r = reader.meta_string_array("tokenizer.ggml.tokens");
-    if (!tokens_r.ok()) { return R::failure(std::move(tokens_r.status)); }
-    auto merges_r = reader.meta_string_array("tokenizer.ggml.merges");
-    if (!merges_r.ok()) { return R::failure(std::move(merges_r.status)); }
+    // Arena references instead of copied strings: the pieces are copied exactly
+    // once, into this tokenizer's own arena (opt_plan/10 H3/H4).
+    auto tokens_r = reader.meta_string_refs("tokenizer.ggml.tokens");
+    if (!tokens_r.has_value()) {
+        return R::failure(invalid("tokenizer.ggml.tokens is not a string array",
+                                  "tokenizer.ggml.tokens"));
+    }
+    auto merges_r = reader.meta_string_refs("tokenizer.ggml.merges");
+    if (!merges_r.has_value()) {
+        return R::failure(invalid("tokenizer.ggml.merges is not a string array",
+                                  "tokenizer.ggml.merges"));
+    }
     const auto types_arr = reader.meta_array("tokenizer.ggml.token_type");
     if (!types_arr.has_value()) {
         return R::failure(StatusCode::not_found, "tokenizer.ggml.token_type missing", "tokenizer.ggml");
     }
-    auto &tokens = *tokens_r.value;
-    auto &merges = *merges_r.value;
+    const auto tokens = *tokens_r;
+    const auto merges = *merges_r;
     const uint64_t vocab = tokens.size();
     if (vocab == 0 || vocab > 1u << 20u) {
         return R::failure(invalid("tokenizer vocab size out of range", "tokenizer.ggml.tokens"));
@@ -407,7 +415,20 @@ struct MutJson {
     // Allocate through Luisa's allocator; the private ctor runs inside this
     // member function. The custom deleter frees through the same allocator.
     auto tok = Ptr{new (luisa::allocate_with_allocator<QwenTokenizer>()) QwenTokenizer{}};
-    tok->_pieces = std::move(tokens);
+    // The tokenizer keeps its OWN copy of the text (it must not depend on the
+    // reader's lifetime): 1x copy into one slab chain instead of the 4x copies
+    // the old per-element luisa::string path performed.
+    tok->_pieces.reserve(static_cast<size_t>(vocab));
+    for (const auto &ref : tokens) {
+        const auto bytes = luisa::span<const std::byte>{
+            reinterpret_cast<const std::byte *>(ref.data), static_cast<size_t>(ref.size)};
+        const auto copy = tok->_text_arena.copy_bytes(bytes);
+        if (ref.size != 0u && copy.empty()) {
+            return R::failure(StatusCode::out_of_memory,
+                              "tokenizer text arena is exhausted", "tokenizer.ggml.tokens");
+        }
+        tok->_pieces.emplace_back(reinterpret_cast<const char *>(copy.data()), copy.size());
+    }
     tok->_is_special.resize(vocab, false);
     tok->_piece_to_id.reserve(vocab);
 
@@ -491,7 +512,7 @@ struct MutJson {
     // --- merges: "a b", rank = list index, both sides known pieces ---------
     tok->_ranks.reserve(merges.size());
     for (uint64_t r = 0; r < merges.size(); r++) {
-        const auto &m = merges[r];
+        const auto m = merges[r].view();
         const auto space = m.find(' ');
         if (space == luisa::string_view::npos || space == 0 || space + 1 >= m.size()) {
             return R::failure(invalid("merge string must be 'a b'", "tokenizer.ggml.merges"));
@@ -501,12 +522,12 @@ struct MutJson {
         if (a.find(' ') != luisa::string_view::npos || b.find(' ') != luisa::string_view::npos) {
             return R::failure(invalid("merge pieces must be space-free", "tokenizer.ggml.merges"));
         }
-        const auto ia = tok->_piece_to_id.find(luisa::string{a});
-        const auto ib = tok->_piece_to_id.find(luisa::string{b});
+        const auto ia = tok->_piece_to_id.find(a);
+        const auto ib = tok->_piece_to_id.find(b);
         if (ia == tok->_piece_to_id.end() || ib == tok->_piece_to_id.end()) {
             return R::failure(invalid("merge references an unknown piece", "tokenizer.ggml.merges"));
         }
-        const auto joined = luisa::string{a} + luisa::string{b};
+        const auto joined = tok->_scratch_concat(a, b, false);
         const auto ij = tok->_piece_to_id.find(joined);
         if (ij == tok->_piece_to_id.end()) {
             return R::failure(invalid("merge result piece is not in the vocab", "tokenizer.ggml.merges"));
@@ -514,10 +535,18 @@ struct MutJson {
         if (ij->second < 256u) {
             return R::failure(invalid("merge result collides with a base byte token", "tokenizer.ggml.merges"));
         }
-        luisa::string key{a};
-        key.push_back('\0');
-        key.append(b);
-        if (!tok->_ranks.emplace(std::move(key), static_cast<uint32_t>(r)).second) {
+        // The rank key ("a\\0b") is the only copy the merge table needs, and it lives
+        // in the same arena as the pieces.
+        const auto key_bytes = tok->_scratch_concat(a, b, true);
+        const auto key_copy = tok->_text_arena.copy_bytes(luisa::span<const std::byte>{
+            reinterpret_cast<const std::byte *>(key_bytes.data()), key_bytes.size()});
+        if (key_copy.empty()) {
+            return R::failure(StatusCode::out_of_memory,
+                              "tokenizer text arena is exhausted", "tokenizer.ggml.merges");
+        }
+        const auto key = luisa::string_view{reinterpret_cast<const char *>(key_copy.data()),
+                                            key_copy.size()};
+        if (!tok->_ranks.emplace(key, static_cast<uint32_t>(r)).second) {
             return R::failure(invalid("duplicate merge pair", "tokenizer.ggml.merges"));
         }
     }
@@ -614,13 +643,17 @@ struct MutJson {
     yyjson_mut_obj_add(model_obj, yyjson_mut_str(doc, "byte_decoder"), byte_decoder);
     auto *vocab_obj = yyjson_mut_obj(doc);
     for (uint64_t id = 0; id < vocab; id++) {
-        const auto &piece = tok->_pieces[id];
-        if (!yyjson_mut_obj_add_uint(doc, vocab_obj, piece.c_str(), id)) {
+        const auto piece = tok->_pieces[id];
+        auto *piece_key = yyjson_mut_strncpy(doc, piece.data(), piece.size());
+        auto *piece_val = yyjson_mut_uint(doc, id);
+        if (piece_key == nullptr || piece_val == nullptr ||
+            !yyjson_mut_obj_add(vocab_obj, piece_key, piece_val)) {
                 }
     }
     yyjson_mut_obj_add(model_obj, yyjson_mut_str(doc, "vocab"), vocab_obj);
     auto *merges_arr = yyjson_mut_arr(doc);
-    for (const auto &m : merges) {
+    for (const auto &ref : merges) {
+        const auto m = ref.view();
         yyjson_mut_arr_add_strncpy(doc, merges_arr, m.data(), m.size());
     }
     yyjson_mut_obj_add(model_obj, yyjson_mut_str(doc, "merges"), merges_arr);
@@ -631,14 +664,15 @@ struct MutJson {
     if (json_text == nullptr) {
         return R::failure(StatusCode::out_of_memory, "cannot serialize tokenizer JSON");
     }
-    tok->_json.assign(json_text, json_len);
+    tok->_json.assign(luisa::span<const std::byte>{
+        reinterpret_cast<const std::byte *>(json_text), json_len});
     std::free(json_text);
 
     ocr::TokenizerConfig cfg;
     cfg.max_document_bytes = 256ull * 1024ull * 1024ull;
     cfg.max_vocab_entries = 1u << 20u;
     cfg.max_added_tokens = 4096u;
-    auto base = ocr::Tokenizer::parse(tok->_json, cfg);
+    auto base = ocr::Tokenizer::parse(tok->hf_tokenizer_json(), cfg);
     if (!base.ok()) { return R::failure(std::move(base.status)); }
     if ((*base.value)->vocab_size() != vocab) {
         return R::failure(Status::error(StatusCode::internal_error,
@@ -657,20 +691,34 @@ struct MutJson {
         "GGUF tokenizer validated; exact qwen35 pre-tokenizer + reused OCR byte-level BPE engine"});
     return R::success(std::move(tok));
 }
+[[nodiscard]] luisa::string_view QwenTokenizer::_scratch_concat(luisa::string_view a,
+                                                                luisa::string_view b,
+                                                                bool nul_separator) const noexcept {
+    const auto separator = nul_separator ? 1u : 0u;
+    const auto total = a.size() + separator + b.size();
+    if (total == 0u) { return {}; }
+    if (total > _merge_key.size()) { _merge_key.resize(total); }
+    auto *dst = reinterpret_cast<char *>(_merge_key.data());
+    if (!a.empty()) { std::memcpy(dst, a.data(), a.size()); }
+    if (nul_separator) { dst[a.size()] = '\0'; }
+    if (!b.empty()) { std::memcpy(dst + a.size() + separator, b.data(), b.size()); }
+    return luisa::string_view{dst, total};
+}
+
 
 // ---------------------------------------------------------------------------
 // Accessors
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] luisa::optional<uint32_t> QwenTokenizer::token_to_id(luisa::string_view piece) const noexcept {
-    const auto it = _piece_to_id.find(luisa::string{piece});
+    const auto it = _piece_to_id.find(piece);
     if (it == _piece_to_id.end()) { return luisa::nullopt; }
     return it->second;
 }
 
 [[nodiscard]] luisa::optional<luisa::string> QwenTokenizer::id_to_token(uint32_t id) const {
     if (id >= _pieces.size()) { return luisa::nullopt; }
-    return _pieces[id];
+    return luisa::string{_pieces[id]};
 }
 
 [[nodiscard]] bool QwenTokenizer::is_special(uint32_t id) const noexcept {
@@ -707,9 +755,8 @@ struct MutJson {
                 size_t best_index = 0;
                 bool found = false;
                 for (size_t i = 0; i + 1 < symbols.size(); i++) {
-                    luisa::string key = _pieces[symbols[i]];
-                    key.push_back('\0');
-                    key += _pieces[symbols[i + 1]];
+                    const auto key = _scratch_concat(_pieces[symbols[i]],
+                                                     _pieces[symbols[i + 1]], true);
                     const auto it = _ranks.find(key);
                     if (it != _ranks.end() && it->second < best_rank) {
                         best_rank = it->second;
@@ -719,7 +766,8 @@ struct MutJson {
                 }
                 if (!found) { break; }
                 // The merged piece must exist (validated at load).
-                const auto joined = _pieces[symbols[best_index]] + _pieces[symbols[best_index + 1]];
+                const auto joined = _scratch_concat(_pieces[symbols[best_index]],
+                                                    _pieces[symbols[best_index + 1]], false);
                 const auto jt = _piece_to_id.find(joined);
                 if (jt == _piece_to_id.end()) {
                     return Status::error(StatusCode::internal_error,

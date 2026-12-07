@@ -104,7 +104,7 @@ namespace {
     e._history = device.create_buffer<float>(static_cast<size_t>(history_elems));
     if (!e._history) { return R::failure(err(StatusCode::out_of_memory, "history allocation failed")); }
     // One D2D snapshot per target GDN recurrent state / conv ring.
-    const auto snap = [&](const luisa::vector<Buffer<float>> &src,
+    const auto snap = [&](const luisa::vector<compute::BufferView<float>> &src,
                           luisa::vector<Buffer<float>> &dst, const char *what) -> Status {
         dst.reserve(src.size());
         for (const auto &b : src) {
@@ -165,7 +165,7 @@ namespace {
         // order within the batch makes this read the just-written _hidden.
         batch.annotate("mtp.history");
         batch << _history.view(static_cast<size_t>(done) * hidden, static_cast<size_t>(rows) * hidden)
-                     .copy_from(t->_hidden.view(0u, static_cast<size_t>(rows) * hidden));
+                     .copy_from(t->_hidden.subview(0u, static_cast<size_t>(rows) * hidden));
         if (done + rows == total) {
             if (auto s = t->lm_head(batch, rows); !s.ok()) {
                 t->_has_session = false;
@@ -179,7 +179,7 @@ namespace {
     batch.layer(UINT32_MAX)
         .set_context(QwenBenchmarkPhase::prefill, total - 1u, 1u)
         .annotate("logits_download");
-    batch << t->_logits.view().copy_to(luisa::span<float>{logits_out});
+    batch << t->_logits.copy_to(luisa::span<float>{logits_out});
     batch.flush(true);// synchronizes: logits are host-readable
     t->_position = total;
     t->_has_session = true;
@@ -276,10 +276,10 @@ namespace {
                                   QwenBenchmarkPhase::mtp, pos0, k + 1u};
     batch.annotate("mtp.snapshot");
     for (size_t i = 0; i < t->_gdn_states.size(); i++) {
-        batch << _gdn_state_snaps[i].view().copy_from(t->_gdn_states[i].view());
+        batch << _gdn_state_snaps[i].view().copy_from(t->_gdn_states[i]);
     }
     for (size_t i = 0; i < t->_gdn_rings.size(); i++) {
-        batch << _gdn_ring_snaps[i].view().copy_from(t->_gdn_rings[i].view());
+        batch << _gdn_ring_snaps[i].view().copy_from(t->_gdn_rings[i]);
     }
     t->_staged = 0;// distinct spans for this batch's id staging
     if (auto s = t->stage_ids(batch, luisa::span<const uint32_t>{_verify_ids.data(), _verify_ids.size()}); !s.ok()) {
@@ -294,15 +294,15 @@ namespace {
     // rejected suffix with identical recomputed values when a < k).
     batch.annotate("mtp.history");
     batch << _history.view(static_cast<size_t>(pos0) * hidden, static_cast<size_t>(k + 1u) * hidden)
-                 .copy_from(t->_hidden.view(0u, static_cast<size_t>(k + 1u) * hidden));
+                 .copy_from(t->_hidden.subview(0u, static_cast<size_t>(k + 1u) * hidden));
     // LM logits for EVERY verify row: output_norm on all rows, then the tied
     // token_embd projection into the [(depth+1), vocab] verify buffer.
     batch.annotate("mtp.output_norm");
     {
         auto plan = d::plan_qwen35_rmsnorm_dispatch(k + 1u, hidden, 256u);
         if (!plan.ok()) { t->_has_session = false; return plan.status; }
-        batch << t->_rmsnorm_plain(t->_hidden.view(), t->_output_norm->f32.view(), t->_dummy_f.view(),
-                                   t->_normed.view(), t->_dummy_f.view(), k + 1u, hidden, t->_cfg.norm_eps)
+        batch << t->_rmsnorm_plain(t->_hidden, t->_output_norm->f32, t->_dummy_f,
+                                   t->_normed, t->_dummy_f, k + 1u, hidden, t->_cfg.norm_eps)
                      .dispatch(d::qwen_dispatch_threads(*plan.value));
     }
     if (auto s = t->project(batch, t->_normed, *t->_token_embd, _verify_logits, k + 1u,
@@ -355,10 +355,10 @@ namespace {
                                        QwenBenchmarkPhase::mtp, pos0, a + 1u};
         replay.annotate("mtp.restore");
         for (size_t i = 0; i < t->_gdn_states.size(); i++) {
-            replay << t->_gdn_states[i].view().copy_from(_gdn_state_snaps[i].view());
+            replay << t->_gdn_states[i].subview(0u, _gdn_state_snaps[i].size()).copy_from(_gdn_state_snaps[i].view());
         }
         for (size_t i = 0; i < t->_gdn_rings.size(); i++) {
-            replay << t->_gdn_rings[i].view().copy_from(_gdn_ring_snaps[i].view());
+            replay << t->_gdn_rings[i].subview(0u, _gdn_ring_snaps[i].size()).copy_from(_gdn_ring_snaps[i].view());
         }
         // The verify batch was fully submitted+synced above, so reusing the
         // first spans of the engine staging buffer is safe.
@@ -373,7 +373,7 @@ namespace {
         }
         replay.annotate("mtp.history");
         replay << _history.view(static_cast<size_t>(pos0) * hidden, static_cast<size_t>(a + 1u) * hidden)
-                      .copy_from(t->_hidden.view(0u, static_cast<size_t>(a + 1u) * hidden));
+                      .copy_from(t->_hidden.subview(0u, static_cast<size_t>(a + 1u) * hidden));
         replay.flush(false);
         // No host data depends on the replay, but the public contract
         // synchronizes before returning.

@@ -240,6 +240,7 @@ local qwen_host_tests = {
     "test_qwen_weights",
     "test_qwen_engine",
     "test_qwen_speculative",
+    "test_qwen_ds_sidecar",
 }
 for _, name in ipairs(qwen_host_tests) do
     gallery_test(name, {
@@ -260,6 +261,9 @@ local qwen_device_tests = {
     "test_qwen_ops_dsl",
     "test_qwen_ops_tile",
     "test_qwen_mtp",
+    "test_qwen_device_arena",
+    "test_qwen_weights_device",
+    "test_qwen_dstorage",
 }
 for _, name in ipairs(qwen_device_tests) do
     gallery_test(name, {

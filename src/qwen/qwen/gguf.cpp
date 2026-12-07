@@ -50,6 +50,11 @@ struct Cursor {
     std::FILE *file{nullptr};
     uint64_t file_size{0};
     uint64_t pos{0};
+    // Metadata strings are read straight into this arena (one allocation +
+    // one fread per string; no intermediate luisa::string). Null means "the
+    // caller did not set up the string arena", which then falls back to the
+    // owned-string path -- only used by the tensor-name table.
+    QwenHostArena *arena{nullptr};
 
     [[nodiscard]] Status read(luisa::span<std::byte> out) {
         uint64_t end = 0;
@@ -93,6 +98,39 @@ struct Cursor {
         }
         return Result<luisa::string>::success(std::move(s));
     }
+    // One metadata string, read into the string arena (one allocation, one
+    // fread, zero intermediate copies).
+    [[nodiscard]] Result<GgufStringRef> string_ref(uint64_t max_bytes) {
+        auto len = scalar<uint64_t>();
+        if (!len.ok()) { return Result<GgufStringRef>::failure(std::move(len.status)); }
+        if (*len.value > max_bytes || *len.value > 0xFFFFFFFFull) {
+            return Result<GgufStringRef>::failure(StatusCode::io_error,
+                                                  "GGUF string exceeds size limit", "string");
+        }
+        uint64_t end = 0;
+        if (!checked_add(pos, *len.value, end) || end > file_size) {
+            return Result<GgufStringRef>::failure(StatusCode::io_error,
+                                                  "GGUF string truncated", "string");
+        }
+        if (*len.value == 0u) { return Result<GgufStringRef>::success(GgufStringRef{}); }
+        if (arena == nullptr) {
+            return Result<GgufStringRef>::failure(StatusCode::internal_error,
+                                                  "GGUF string arena is not set up", "string");
+        }
+        auto *p = arena->allocate(static_cast<size_t>(*len.value), 16u);
+        if (p == nullptr) {
+            // R4: an explicit budget failure is recoverable, never a fatal assert.
+            return Result<GgufStringRef>::failure(StatusCode::out_of_memory,
+                                                  "GGUF string arena is exhausted", "string");
+        }
+        if (auto st = read(luisa::span<std::byte>{p, static_cast<size_t>(*len.value)});
+            !st.ok()) {
+            return Result<GgufStringRef>::failure(std::move(st));
+        }
+        return Result<GgufStringRef>::success(
+            GgufStringRef{reinterpret_cast<const char *>(p),
+                          static_cast<uint32_t>(*len.value)});
+    }
 };
 
 [[nodiscard]] bool meta_type_valid(uint32_t t) noexcept { return t <= 12u; }
@@ -119,6 +157,17 @@ struct Cursor {
     GgufMetaValue v;
     v.type = GgufMetaType::array;
     v.element_type = static_cast<GgufMetaType>(*elem_type.value);
+    if (v.element_type == GgufMetaType::string) {
+        // The 333 k-element tokenizer arrays: one arena reference per element and
+        // no GgufMetaValue at all (opt_plan/10 H1/H2).
+        v.str_refs.reserve(static_cast<size_t>(*count.value));
+        for (uint64_t i = 0; i < *count.value; ++i) {
+            auto elem = cur.string_ref(kGgufMaxStringBytes);
+            if (!elem.ok()) { return Result<GgufMetaValue>::failure(std::move(elem.status)); }
+            v.str_refs.emplace_back(*elem.value);
+        }
+        return Result<GgufMetaValue>::success(std::move(v));
+    }
     v.array.reserve(static_cast<size_t>(*count.value));
     for (uint64_t i = 0; i < *count.value; ++i) {
         auto elem = parse_meta_value(cur, *elem_type.value, depth + 1u);
@@ -325,10 +374,18 @@ GgufReader::open(const luisa::filesystem::path &path) {
         return Result<ReaderPtr>::failure(std::move(size.status));
     }
     ReaderPtr reader{new GgufReader{}};
+    reader->_path = path;
     reader->_file = file;
     reader->_file_size = *size.value;
+    // One arena for every metadata string. The budget is the metadata limit
+    // (which bound the file region these strings come from), so an absurd array
+    // count fails as `out_of_memory` instead of hitting the arena's fatal assert.
+    reader->_string_arena = luisa::make_unique<QwenHostArena>(
+        /*initial_block=*/64u * 1024u,
+        /*budget_bytes=*/kGgufMaxMetadataBytes);
 
     Cursor cur{file, *size.value, 0};
+    cur.arena = reader->_string_arena.get();
     // Magic "GGUF" + version.
     auto magic = cur.scalar<uint32_t>();
     if (!magic.ok()) { return Result<ReaderPtr>::failure(std::move(magic.status)); }
@@ -557,6 +614,23 @@ GgufReader::meta_array(luisa::string_view key) const noexcept {
     return luisa::span<const GgufMetaValue>{v->array};
 }
 
+[[nodiscard]] luisa::optional<luisa::span<const GgufStringRef>>
+GgufReader::meta_string_refs(luisa::string_view key) const noexcept {
+    const auto *v = metadata(key);
+    if (v == nullptr || v->type != GgufMetaType::array ||
+        v->element_type != GgufMetaType::string) {
+        return luisa::nullopt;
+    }
+    return luisa::span<const GgufStringRef>{v->str_refs};
+}
+
+[[nodiscard]] luisa::string_view GgufReader::meta_string_at(GgufStringRef ref) const noexcept {
+    // A ref can only have been produced by this reader's arena (the arena never
+    // moves a fragment), so the pointer stays valid for the reader's lifetime.
+    if (ref.data == nullptr || ref.size == 0u || _string_arena == nullptr) { return {}; }
+    return ref.view();
+}
+
 [[nodiscard]] Result<luisa::vector<luisa::string>>
 GgufReader::meta_string_array(luisa::string_view key) const {
     const auto *v = metadata(key);
@@ -566,6 +640,13 @@ GgufReader::meta_string_array(luisa::string_view key) const {
             StatusCode::not_found, "metadata key is not a string array", luisa::string{key});
     }
     luisa::vector<luisa::string> out;
+    if (!v->str_refs.empty()) {
+        // Arena-backed (the file-order path): one copy per element, no
+        // intermediate GgufMetaValue.
+        out.reserve(v->str_refs.size());
+        for (const auto &ref : v->str_refs) { out.emplace_back(ref.view()); }
+        return Result<luisa::vector<luisa::string>>::success(std::move(out));
+    }
     out.reserve(v->array.size());
     for (const auto &e : v->array) { out.emplace_back(e.str); }
     return Result<luisa::vector<luisa::string>>::success(std::move(out));
@@ -642,15 +723,19 @@ GgufReader::meta_string_array(luisa::string_view key) const {
         return Status::error(StatusCode::invalid_argument,
                              "GGUF tensor Q8_0 read size mismatch", tensor.name);
     }
-    // One block at a time: 2-byte FP16 scale + 32 int8 codes.
+    // One block at a time: 2-byte FP16 scale + 32 int8 codes. The block lives in
+    // inline storage (opt_plan/10 H16): the innermost loop performs no heap
+    // traffic at all, not even for a 34-byte scratch buffer.
     const uint64_t blocks = tensor.element_count / kQ8_0BlockSize;
-    std::byte block[kQ8_0BlockBytes];
+    luisa::Blob<luisa::BlobAllocatorType::Fixed, 64u, 16u> block_storage{
+        static_cast<size_t>(kQ8_0BlockBytes)};
+    const auto block = block_storage.span();
     for (uint64_t b = 0; b < blocks; ++b) {
         if (auto s = read_exact(tensor.data_offset + b * kQ8_0BlockBytes, block); !s.ok()) {
             return s;
         }
         uint16_t scale_bits;
-        std::memcpy(&scale_bits, block, sizeof(scale_bits));
+        std::memcpy(&scale_bits, block.data(), sizeof(scale_bits));
         // Explicit FP16 -> FP32 (bit-exact, no hardware rounding).
         const uint32_t sign = static_cast<uint32_t>(scale_bits & 0x8000u) << 16u;
         const uint32_t exp = (scale_bits >> 10u) & 0x1fu;

@@ -31,12 +31,53 @@ namespace luisa::qwen {
 
 class QwenKvCacheAllocator;
 
+// What the DStorageExt pipeline (qwen/ds_upload) actually negotiated, plus the
+// counters the loader updates. `available == false` is a hard failure for the
+// qwen loader -- there is no second transport (opt_plan/10 section 3b) -- but
+// the struct is still filled with zeros so the diagnostic can say what failed.
+struct QwenDStorageCaps {
+    bool available{false};        // device.extension<DStorageExt>() != nullptr
+    bool enabled{false};          // the loader created its stream
+    bool stream_created{false};   // create_stream() returned a valid Stream
+    uint32_t source{0};           // DStorageStreamSource of the created stream
+    uint64_t staging_bytes{0};    // the staging size the backend actually uses
+    uint32_t supported_compressions{0};// bitmask of DStorageCompression
+    bool hardware_direct_io{false};
+    bool gpu_decompression{false};
+    bool supports_host_allocation{false};
+    uint64_t max_compressed_request_bytes{0};// 0 = unbounded
+    uint64_t queue_capacity{0};    // 0 = no native queue
+    // ---- counters (updated by the loader) --------------------------------
+    uint64_t bytes_from_file{0};// Path A + sidecar payload bytes
+    uint64_t bytes_from_host{0};// Path B payload bytes
+    uint64_t requests{0};       // batch entries submitted
+    uint64_t batches{0};        // batch commands submitted
+    uint64_t coalesced_runs{0}; // requests merged by the backend (DX only)
+    uint64_t queue_stalls{0};   // throttle waits on query_queue_status()
+    uint64_t synchronize_count{0};
+    uint64_t retries{0};
+    uint64_t host_bounce_bytes{0};// the documented <=64 B per-step scalar bounce
+    // DStorageErrorCode value of the last asynchronous error (0 == Ok). Kept as
+    // a plain integer so this host-only header does not pull in a runtime one.
+    uint32_t last_error{0};
+    luisa::string last_error_message{};
+};
+
 struct QwenBackendCaps {
     // ---- device queries ----------------------------------------------------
     luisa::string backend_name{};          // device.backend_name() ("cuda"/"dx"/"vk")
     uint32_t warp_size{0};                 // device.compute_warp_size()
     uint32_t max_shared_memory_bytes{0};   // device.compute_max_shared_memory_size()
     uint32_t memory_granularity_bytes{0};  // device.memory_granularity()
+    // Allocation page for the device arena (qwen/device_arena.h): the memory
+    // granularity, falling back to the sparse tile and then to 64 KiB when a
+    // backend answers 0. Every slab size is a whole number of these.
+    uint32_t device_page_bytes{0};
+    // Backend limits the arena clamps against (0 = the backend does not answer).
+    uint64_t max_storage_buffer_range{0};   // VK descriptor range limit
+    uint64_t max_memory_allocation_count{0};// VK maxMemoryAllocationCount
+    // ---- direct-storage upload pipeline -----------------------------------
+    QwenDStorageCaps ds{};
     // ---- sparse KV backing -------------------------------------------------
     bool sparse_buffer{false};     // a probe SparseBuffer creation succeeded
     uint32_t sparse_tile_bytes{0}; // probe.tile_size_bytes() (mapping granularity)
@@ -76,6 +117,12 @@ struct QwenBackendCaps {
 // device-free or unsupported configuration yields the false/0 defaults.
 [[nodiscard]] QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept;
 
+// Effective device allocation page: `device_page_bytes` when the probe answered,
+// else the sparse tile, else the 64 KiB floor. Never 0, never a hard-coded
+// per-backend constant: every slab size in qwen/device_arena is a whole number
+// of these.
+[[nodiscard]] uint32_t qwen_device_page_bytes(const QwenBackendCaps &caps) noexcept;
+
 // Complete the kv_* geometry from a successfully created allocator. Kept here
 // (instead of open-coding four assignments at every engine create site) so the
 // reported page geometry can never drift from the allocator that actually backs
@@ -86,5 +133,12 @@ void qwen_fill_kv_page_caps(QwenBackendCaps &caps,
 // ONE Info-level multi-line block (no per-field logging: a benchmark log must
 // stay greppable and the values are only meaningful together).
 void qwen_log_backend_caps(const QwenBackendCaps &caps) noexcept;
+
+// Fill only the DStorageExt part of the caps (extension handle + capability
+// record). Called once at create; the loader updates the counters. Kept
+// separate from qwen_probe_backend_caps so the probe stays device-free in the
+// unit tests and a caller that only wants the dstorage record does not pay for
+// the sparse-buffer probe.
+void qwen_probe_dstorage_caps(compute::Device &device, QwenDStorageCaps &ds) noexcept;
 
 }// namespace luisa::qwen

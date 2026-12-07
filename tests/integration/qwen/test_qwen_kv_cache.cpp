@@ -525,7 +525,17 @@ int main(int argc, char **argv) {
 
     // Remap and reuse: fresh page heaps back the same views; a new pattern reads
     // back exactly (content after reset is undefined until rewritten).
-    check(alloc->ensure_capacity(stream, 4u).ok(), "remap after reset");
+      // opt_plan/10 D7: the remap reuses the heaps retired by reset() instead of
+      // allocating new ones. Exact bookkeeping: the reuse counter grows by the
+      // number of heaps the request needs and the spare list shrinks by exactly
+      // the same amount (no allocate_sparse_buffer_heap() call can hide in there).
+      const auto spare_before = alloc->spare_heap_count();
+      const auto reused_before = alloc->heap_reuse_count();
+      check(alloc->ensure_capacity(stream, 4u).ok(), "remap after reset");
+      check(alloc->heap_reuse_count() == reused_before + expected_heaps(4u) &&
+                alloc->spare_heap_count() + expected_heaps(4u) == spare_before,
+            "post-reset remap reuses the retired page heaps",
+            luisa::string{std::to_string(alloc->spare_heap_count()).c_str()});
     check(alloc->mapped_heap_count() == expected_heaps(4u) &&
               alloc->committed_pages_per_region() == expected_pages(4u) &&
               alloc->committed_tokens() == 4u,

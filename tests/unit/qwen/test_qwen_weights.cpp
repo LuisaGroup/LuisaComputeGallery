@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include <luisa/core/logging.h>
 #include <luisa/core/stl/filesystem.h>
 
 #include "qwen/common.h"
@@ -530,6 +531,7 @@ void test_device_upload() {
             return;
         }
         stream << luisa::compute::synchronize();
+        stream << luisa::compute::synchronize();
         const auto &weights = *up.value;
         expect(weights.tensors().size() == 426u);
         expect(report.tensor_count == 426u);
@@ -565,7 +567,7 @@ void test_device_upload() {
             expect(t->storage == want_storage);
             if (t->storage == WeightStorage::f32_dense) {
                 luisa::vector<float> back(static_cast<size_t>(count));
-                stream << t->f32.view().copy_to(luisa::span<float>{back});
+                stream << t->f32.copy_to(luisa::span<float>{back});
                 stream << luisa::compute::synchronize();
                 bool ok = true;
                 for (uint64_t i = 0; i < count && ok; ++i) { ok = back[i] == src[i]; }
@@ -574,7 +576,7 @@ void test_device_upload() {
             } else if (t->storage == WeightStorage::bf16_packed) {
                 const uint64_t words = (count + 1u) / 2u;
                 luisa::vector<uint32_t> back(static_cast<size_t>(words));
-                stream << t->packed.view().copy_to(luisa::span<uint32_t>{back});
+                stream << t->packed.copy_to(luisa::span<uint32_t>{back});
                 stream << luisa::compute::synchronize();
                 bool ok = true;
                 for (uint64_t i = 0; i < count && ok; ++i) {
@@ -590,8 +592,8 @@ void test_device_upload() {
                 expect(t->groups_per_row == gpr);
                 luisa::vector<uint32_t> back(static_cast<size_t>(words));
                 luisa::vector<float> bscales(static_cast<size_t>(n * gpr));
-                stream << t->packed.view().copy_to(luisa::span<uint32_t>{back});
-                stream << t->scales.view().copy_to(luisa::span<float>{bscales});
+                stream << t->packed.copy_to(luisa::span<uint32_t>{back});
+                stream << t->scales.copy_to(luisa::span<float>{bscales});
                 stream << luisa::compute::synchronize();
                 // Host reference quantization of the SAME source values.
                 luisa::vector<uint32_t> host(static_cast<size_t>(words));

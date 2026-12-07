@@ -526,7 +526,7 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
     const uint32_t k = static_cast<uint32_t>(w.dims[0]);
     const uint32_t n = static_cast<uint32_t>(w.dims[1]);
     const uint32_t group = _cfg.fp8_group;
-    const auto scales = w.scales ? w.scales.view() : _dummy_f.view();
+    const auto scales = w.scales ? w.scales : _dummy_f.view();
     const auto res = residual != nullptr ? residual->view() : _dummy_f.view();
     batch.annotate(label);
     if (rows == 1u) {
@@ -534,10 +534,10 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
         if (!plan.ok()) { return plan.status; }
         if (plan.value->empty()) { return Status::success(); }
         if (residual != nullptr) {
-            batch << _gemv_residual(x, w.packed.view(), scales, res, y, 1u, n, k, group)
+            batch << _gemv_residual(x, w.packed, scales, res, y, 1u, n, k, group)
                          .dispatch(d::qwen_dispatch_threads(*plan.value));
         } else {
-            batch << _gemv(x, w.packed.view(), scales, res, y, 1u, n, k, group)
+            batch << _gemv(x, w.packed, scales, res, y, 1u, n, k, group)
                          .dispatch(d::qwen_dispatch_threads(*plan.value));
         }
     } else {
@@ -545,11 +545,11 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
         if (!plan.ok()) { return plan.status; }
         if (plan.value->empty()) { return Status::success(); }
         if (residual != nullptr) {
-            batch << _gemm_residual(x, w.packed.view(), scales, res, y, rows, n, k, group,
+            batch << _gemm_residual(x, w.packed, scales, res, y, rows, n, k, group,
                                     plan.value->padded_cols)
                          .dispatch(plan.value->total_x, plan.value->total_y);
         } else {
-            batch << _gemm(x, w.packed.view(), scales, res, y, rows, n, k, group,
+            batch << _gemm(x, w.packed, scales, res, y, rows, n, k, group,
                            plan.value->padded_cols)
                          .dispatch(plan.value->total_x, plan.value->total_y);
         }
@@ -569,8 +569,8 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
     {
         auto plan = d::plan_qwen_embedding_dispatch(rows, hidden);
         if (!plan.ok()) { return plan.status; }
-        const auto scales = _embd->scales ? _embd->scales.view() : _dummy_f.view();
-        batch << _embedding(_ids.view(), _embd->packed.view(), scales, _emb.view(),
+        const auto scales = _embd->scales ? _embd->scales : _dummy_f.view();
+        batch << _embedding(_ids.view(), _embd->packed, scales, _emb.view(),
                             rows, hidden, vocab, _cfg.fp8_group, plan.value->padded_cols)
                   .dispatch(plan.value->total_x, plan.value->total_y);
     }
@@ -578,11 +578,11 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
     if (!np.ok()) { return np.status; }
     // enorm(emb) -> _emb_n ; hnorm(H) -> _h_n (direct pre-added GGUF weights).
     batch.annotate("nextn.enorm");
-    batch << _rmsnorm_plain(_emb.view(), _draft.enorm->f32.view(), _dummy_f.view(),
+    batch << _rmsnorm_plain(_emb.view(), _draft.enorm->f32, _dummy_f.view(),
                             _emb_n.view(), _dummy_f.view(), rows, hidden, _cfg.norm_eps)
               .dispatch(d::qwen_dispatch_threads(*np.value));
     batch.annotate("nextn.hnorm");
-    batch << _rmsnorm_plain(h, _draft.hnorm->f32.view(), _dummy_f.view(),
+    batch << _rmsnorm_plain(h, _draft.hnorm->f32, _dummy_f.view(),
                             _h_n.view(), _dummy_f.view(), rows, hidden, _cfg.norm_eps)
               .dispatch(d::qwen_dispatch_threads(*np.value));
     // concat([emb_n | h_n]) -> _fused [rows, 2*hidden]
@@ -610,7 +610,7 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
     auto np = d::plan_qwen_rmsnorm_dispatch(rows, hidden);
     if (!np.ok()) { return np.status; }
     batch.annotate("nextn.input_norm");
-    batch << _rmsnorm_snapshot(_hidden.view(), _draft.attn_norm->f32.view(), _dummy_f.view(),
+    batch << _rmsnorm_snapshot(_hidden.view(), _draft.attn_norm->f32, _dummy_f.view(),
                                _normed.view(), _residual.view(), rows, hidden, _cfg.norm_eps)
               .dispatch(d::qwen_dispatch_threads(*np.value));
     // q/k/v projections.
@@ -625,7 +625,7 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
         if (!plan.ok()) { return plan.status; }
         const uint32_t q_rows = rows * qh, k_rows = rows * kvh, v_rows = rows * kvh;
         batch << _attn_prepare(_attn_proj_q.view(), _attn_proj_k.view(), _attn_proj_v.view(),
-                               _draft.attn_q_norm->f32.view(), _draft.attn_k_norm->f32.view(), _positions.view(),
+                               _draft.attn_q_norm->f32, _draft.attn_k_norm->f32, _positions.view(),
                                _attn_q.view(), _attn_gate.view(), _attn_k.view(), _attn_v.view(),
                                kc, vc,
                                rows, qh, kvh, hd, _cfg.rope_dim, _cfg.rope_theta, _cfg.norm_eps,
@@ -654,7 +654,7 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
     if (auto s = project(batch, _attn_out.view(), *_draft.attn_output, _hidden.view(), rows, &_residual, "nextn.o_proj"); !s.ok()) { return s; }
     // Post-attention norm -> FFN.
     batch.annotate("nextn.post_norm");
-    batch << _rmsnorm_plain(_hidden.view(), _draft.post_norm->f32.view(), _dummy_f.view(),
+    batch << _rmsnorm_plain(_hidden.view(), _draft.post_norm->f32, _dummy_f.view(),
                             _normed.view(), _dummy_f.view(), rows, hidden, _cfg.norm_eps)
               .dispatch(d::qwen_dispatch_threads(*np.value));
     if (auto s = project(batch, _normed.view(), *_draft.ffn_gate, _ffn_gate.view(), rows, nullptr, "nextn.gate_proj"); !s.ok()) { return s; }
@@ -679,7 +679,7 @@ QwenNextnDraft::~QwenNextnDraft() noexcept {
     // feedback = rmsnorm(last block row, shared_head.norm) -> _feedback.
     const auto last = _hidden.view(static_cast<size_t>(rows - 1u) * hidden, hidden);
     batch.annotate("nextn.feedback_norm");
-    batch << _rmsnorm_plain(last, _draft.shared_head_norm->f32.view(), _dummy_f.view(),
+    batch << _rmsnorm_plain(last, _draft.shared_head_norm->f32, _dummy_f.view(),
                             _feedback.view(), _dummy_f.view(), 1u, hidden, _cfg.norm_eps)
               .dispatch(d::qwen_dispatch_threads(*plan.value));
     return Status::success();

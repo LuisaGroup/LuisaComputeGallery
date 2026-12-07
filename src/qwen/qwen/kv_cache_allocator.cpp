@@ -5,6 +5,7 @@
 #include "qwen/kv_cache_allocator.h"
 
 #include <algorithm>
+#include <iterator>
 
 #include <luisa/core/logging.h>
 #include <luisa/runtime/command_list.h>
@@ -276,13 +277,21 @@ Status QwenKvCacheAllocator::ensure_capacity(compute::Stream &stream, uint32_t t
             // leak the first and, on DX, alias two mappings onto one RangeStart.
             LUISA_ASSERT(!_heaps[slot],
                          "QwenKvCacheAllocator page slot {} is already mapped", slot);
-            _heaps[slot] = _device.allocate_sparse_buffer_heap(_page_size_bytes);
-            if (!_heaps[slot]) [[unlikely]] {
-                for (const auto idx : fresh) { _heaps[idx] = SparseBufferHeap{}; }
-                return Status::error(
-                    StatusCode::out_of_memory,
-                    "sparse heap allocation failed while growing the KV cache",
-                    "allocate_sparse_buffer_heap");
+            if (!_spare_heaps.empty()) {
+                // Reuse a heap retired by the previous session (the allocator page size
+                // is fixed, so a spare heap always matches the request).
+                _heaps[slot] = std::move(_spare_heaps.back());
+                _spare_heaps.pop_back();
+                _heap_reuse_count++;
+            } else {
+                _heaps[slot] = _device.allocate_sparse_buffer_heap(_page_size_bytes);
+                if (!_heaps[slot]) [[unlikely]] {
+                    for (const auto idx : fresh) { _spare_heaps.emplace_back(std::move(_heaps[idx])); }
+                    return Status::error(
+                        StatusCode::out_of_memory,
+                        "sparse heap allocation failed while growing the KV cache",
+                        "allocate_sparse_buffer_heap");
+                }
             }
             fresh.emplace_back(slot);
         }
@@ -335,22 +344,22 @@ Status QwenKvCacheAllocator::reset(compute::Stream &stream) noexcept {
     // after the unmap and all preceding stream work. The callback owns the
     // handles (never `this`), runs on the backend thread, and neither submits
     // nor synchronizes. The sparse buffer itself stays alive for reuse.
-    if (had_residency) {
-        luisa::vector<SparseBufferHeap> retired;
-        retired.swap(_heaps);
-        _heaps.resize(heap_slot_count());// fresh empty page slots for the next session
-        CommandList retire = CommandList::create(0u, 1u);
-        retire.add_callback([heaps = std::move(retired)]() mutable noexcept {
-            heaps.clear();// heap destruction, deferred to stream completion
-        });
-        stream << retire.commit();
-    }
+    // Keep the retired heaps instead of destroying them: the next session maps
+    // them again (opt_plan/10 section 3.5). Nothing below maps a heap while it
+    // sits in the spare list, so the one-heap-one-mapping invariant holds.
+    luisa::vector<SparseBufferHeap> retired;
+    retired.swap(_heaps);
+    _heaps.resize(heap_slot_count());// fresh empty page slots for the next session
     _mapped_heap_count = 0u;
     _committed_tokens = 0u;
-    // Match the public engine reset contract: unmapping and heap retirement
-    // are complete when this returns. With no prior residency, the entry drain
-    // is sufficient and no second empty-stream synchronization is needed.
+    // Match the public engine reset contract: unmapping is complete when this
+    // returns. With no prior residency, the entry drain is sufficient and no
+    // second empty-stream synchronization is needed.
     if (had_residency) { stream.synchronize(); }
+    // Only now -- after the unmap retired -- are the heaps free to be reused.
+    for (auto &heap : retired) {
+        if (heap) { _spare_heaps.emplace_back(std::move(heap)); }
+    }
     return Status::success();
 }
 
@@ -378,6 +387,10 @@ QwenKvCacheAllocator::~QwenKvCacheAllocator() noexcept {
     }
     auto buffer = std::move(_buffer);
     auto heaps = std::move(_heaps);
+    heaps.insert(heaps.end(),
+                 std::make_move_iterator(_spare_heaps.begin()),
+                 std::make_move_iterator(_spare_heaps.end()));
+    _spare_heaps.clear();
     _mapped_heap_count = 0u;
     _committed_tokens = 0u;
     CommandList retire = CommandList::create(0u, 1u);

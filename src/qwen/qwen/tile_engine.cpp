@@ -770,7 +770,7 @@ template<typename F>
         epi_name = luisa::string{name} + (epi != 0u ? ".residual" : ".store");
         copy_name = luisa::string{name} + ".store_copy";
     }
-    const auto scales = w.scales ? w.scales.view() : _dummy_f.view();
+    const auto scales = w.scales ? w.scales : _dummy_f.view();
     const t::Shader *sh = nullptr;
     to::TileGemmShape gs;
     gs.m = rows; gs.n = *n.value; gs.k = *k.value;
@@ -823,9 +823,9 @@ template<typename F>
                 // The M=1 GEMV shares the general five-argument ABI (the
                 // residual input is unused for a partial K segment). The
                 // general M>1 K-segment kernel retains its four-argument ABI.
-                cl << (*sh)(x.view(), w.packed.view(), scales, _dummy_f2.view(), _proj_c.view()).dispatch();
+                cl << (*sh)(x.view(), w.packed, scales, _dummy_f2.view(), _proj_c.view()).dispatch();
             } else {
-                cl << (*sh)(x.view(), w.packed.view(), scales, _proj_c.view()).dispatch();
+                cl << (*sh)(x.view(), w.packed, scales, _proj_c.view()).dispatch();
             }
             if (s == 0) {
                 // acc = partial (add with the zero operand; out != inputs).
@@ -864,15 +864,15 @@ template<typename F>
         }, &sh); !s.ok()) { return s; }
     cl.annotate(name);
     if (residual != nullptr) {
-        cl << (*sh)(x.view(), w.packed.view(), scales, residual->view(), y.view()).dispatch();
+        cl << (*sh)(x.view(), w.packed, scales, residual->view(), y.view()).dispatch();
     } else {
-        cl << (*sh)(x.view(), w.packed.view(), scales, _dummy_f2.view(), y.view()).dispatch();
+        cl << (*sh)(x.view(), w.packed, scales, _dummy_f2.view(), y.view()).dispatch();
     }
     return Status::success();
 }
 
 [[nodiscard]] Status QwenTileEngine::rmsnorm(Device &device, QwenCommandBatch &cl,
-                                             const BufferView<float> &x, const Buffer<float> &w,
+                                             const BufferView<float> &x, const BufferView<float> &w,
                                              const BufferView<float> &y, uint32_t rows, uint32_t dim,
                                              luisa::string_view name) {
     Key key; key.add("rms", 0).add("r", rows).add("d", dim).add("eps", _cfg.norm_eps);
@@ -880,7 +880,7 @@ template<typename F>
     if (auto s = shader_lazy(device, key.s, [&] {
             return to::capture_tile_rmsnorm(to::TileNormEpilogue::plain, rows, dim, _cfg.norm_eps);
         }, &sh); !s.ok()) { return s; }
-    cl.annotate(name) << (*sh)(x, w.view(), _dummy_f2.view(), y, _dummy_f2.view()).dispatch();
+    cl.annotate(name) << (*sh)(x, w, _dummy_f2.view(), y, _dummy_f2.view()).dispatch();
     return Status::success();
 }
 
@@ -909,14 +909,14 @@ template<typename F>
         Key key; key.add("prepq", rows).add("qh", qh).add("hd", hd);
         if (auto s = shader_lazy(device, key.s, [&] { return to::capture_tile_attn_prepare_q(_cfg, rows); }, &sh); !s.ok()) { return s; }
         cl.annotate("attn.prepare_q")
-          << (*sh)(_attn_proj_q.view(), lw.attn_q_norm->f32.view(),
+          << (*sh)(_attn_proj_q.view(), lw.attn_q_norm->f32,
                    _attn_q.view(), _attn_gate.view()).dispatch();
     }
     {
         Key key; key.add("prepk", rows).add("kvh", kvh).add("hd", hd);
         if (auto s = shader_lazy(device, key.s, [&] { return to::capture_tile_attn_prepare_k(_cfg, rows); }, &sh); !s.ok()) { return s; }
         cl.annotate("attn.prepare_k")
-          << (*sh)(_attn_proj_k.view(), lw.attn_k_norm->f32.view(), _attn_k.view()).dispatch();
+          << (*sh)(_attn_proj_k.view(), lw.attn_k_norm->f32, _attn_k.view()).dispatch();
     }
     {
         Key key; key.add("prepv", rows).add("kvh", kvh).add("hd", hd);
@@ -1071,7 +1071,7 @@ template<typename F>
             if (auto s = shader_lazy(device, key.s, [&] { return to::capture_tile_gdn_conv_silu_step(qkv_n, _cfg.conv_kernel, pm); }, &sh); !s.ok()) { return s; }
             // Whole-buffer bindings (offset 0, aligned sizes): valid storage
             // descriptors on every backend, including Vulkan's legacy HLSL.
-            cl << (*sh)(_conv_src.view(t * src_stride, src_stride), lw.gdn_conv1d->f32.view(),
+            cl << (*sh)(_conv_src.view(t * src_stride, src_stride), lw.gdn_conv1d->f32,
                         ring_in.view(), _conv_pos.view(t * pos_stride, pos_stride), ring_out.view(),
                         _conv_out.view(t * qkv_n, qkv_n)).dispatch();
         }
@@ -1089,7 +1089,7 @@ template<typename F>
         Key key; key.add("gdngates", rows).add("vh", vh).add("sp", _cfg.softplus_threshold);
         if (auto s = shader_lazy(device, key.s, [&] { return to::capture_tile_gdn_gates(rows, vh, _cfg.softplus_threshold); }, &sh); !s.ok()) { return s; }
         cl.annotate("gdn.gates")
-          << (*sh)(_proj_c.view(), _gdn_braw.view(), lw.gdn_a->f32.view(), lw.gdn_dt_bias->f32.view(),
+          << (*sh)(_proj_c.view(), _gdn_braw.view(), lw.gdn_a->f32, lw.gdn_dt_bias->f32,
                    _gdn_beta.view(), _gdn_g.view()).dispatch();
     }
     QWEN_TS();
@@ -1127,7 +1127,7 @@ template<typename F>
         Key key; key.add("gdngnorm", rows).add("vh", vh).add("hd", hd).add("eps", _cfg.norm_eps);
         if (auto s = shader_lazy(device, key.s, [&] { return to::capture_tile_gdn_gated_norm(rows, vh, hd, _cfg.norm_eps); }, &sh); !s.ok()) { return s; }
         cl.annotate("gdn.gated_norm")
-          << (*sh)(_gdn_out.view(), _proj_b.view(), lw.gdn_norm->f32.view(), _gdn_normed.view()).dispatch();
+          << (*sh)(_gdn_out.view(), _proj_b.view(), lw.gdn_norm->f32, _gdn_normed.view()).dispatch();
     }
     QWEN_TS();
     // Output projection with fused residual epilogue:
@@ -1205,9 +1205,9 @@ template<typename F>
     {
         Key key; key.add("emb", static_cast<uint64_t>(_format)).add("t", rows).add("h", hidden).add("v", _cfg.vocab);
         if (auto s = shader_lazy(device, key.s, [&] { return to::capture_tile_embedding(_format, rows, hidden, _cfg.vocab); }, &sh); !s.ok()) { return s; }
-        const auto scales = _token_embd->scales ? _token_embd->scales.view() : _dummy_f.view();
+        const auto scales = _token_embd->scales ? _token_embd->scales : _dummy_f.view();
         cl.annotate("embed.gather")
-          << (*sh)(_ids.view(), _token_embd->packed.view(), scales, _hidden.view()).dispatch();
+          << (*sh)(_ids.view(), _token_embd->packed, scales, _hidden.view()).dispatch();
     }
     for (uint32_t l = 0; l < _layers; l++) {
         cl.layer(l);
@@ -1369,6 +1369,16 @@ template<typename F>
     i.workspace_bytes = _workspace_bytes;
     i.compiled_shader_count = _shader_count;
     i.caps = _caps;
+
+    // Memory accounting (opt_plan/10 section 3.6): what this engine knows.
+    i.memory.device_page_bytes = qwen_device_page_bytes(_caps);
+    i.memory.kv_virtual_bytes = _kv_cache.reserved_bytes();
+    i.memory.kv_committed_bytes = _kv_cache.committed_bytes();
+    i.memory.kv_heap_slots = _kv_cache.heap_slot_count();
+    i.memory.kv_spare_heaps = _kv_cache.spare_heap_count();
+    i.memory.workspace_arena_bytes = _workspace_bytes;
+    i.memory.state_arena_bytes = _cache_bytes;
+    i.memory.device_bytes = i.memory.kv_virtual_bytes + _workspace_bytes + _cache_bytes;
     return i;
 }
 
