@@ -97,7 +97,82 @@
 #include "qwen4/qwen4_state.h"
 #include "qwen/engine.h"// QwenSampleOptions / qwen_sample / qwen_argmax
 
-namespace luisa::qwen4 {
+namespace luisa::qwen4
+{
+
+// ---------------------------------------------------------------------------
+// NextN/MTP FC input (nextn.eh_proj) -- the CHECKPOINT-EXACT dataflow.
+// ---------------------------------------------------------------------------
+// Ground truth: the llama.cpp checkout that produced our golden reference for
+// the shipped GGUFs, `origin/master` 5f44d5c8e3d3fb5ab9b20ca8cdfa7c8d78875686,
+// exported read-only at .kimix_cache/qwen4_golden/llama-src. Its graph_mtp:
+//   :329-330  nextn.hnorm = create_tensor(..., { hc_dim }, ...)   // [C*H], flat
+//   :642      h_norm = build_norm(h, nextn.hnorm, RMS)  // ONE RMS over the whole row
+//   :643      h_norm = reshape_3d(h_norm, n_embd, hc, nt)
+//   :646-647  e_norm = build_norm(tok_embd, nextn.enorm, RMS), repeated over hc
+//   :651-652  eh_in = concat(e_norm, h_norm, 0); res_hc = eh_proj @ reshape_2d(eh_in, 2H, hc*nt)
+// With nextn.eh_proj created as { 2*n_embd, n_embd } (:327) and the "one matmul
+// over all hc*n_tokens rows: a 3D input runs as n_tokens matmuls of hc columns
+// each" comment (:650), that is, for EVERY hyper-connection stream c:
+//   e_proj         = fc_embedding(H x H) @ e_norm              (identical for all c)
+//   h_proj[c]      = fc_hidden(H x H) @ h_norm[c]              (per stream)
+//   X_mtp[c*H + d] = h_proj[c*H + d] + e_proj[d]
+// where fc_embedding = eh_proj[:, 0:H] and fc_hidden = eh_proj[:, H:2H].
+// The pre-qwen4exp canonical manifest instead carried mtp_fc_hidden as
+// [H, C*H] ("project the whole flattened hidden once, then replicate the result
+// over the streams"). That is a DIFFERENT function whenever the C streams
+// differ, and it is what this change replaces.
+//
+// NOTE: the OLDER checkout at D:/llama_cpp_official (HEAD ab16df399, 2026-11-25)
+// has a different nextn.hnorm form ({ n_embd, hc } + reshape_3d before the RMS,
+// i.e. per stream). It is NOT what produced our golden and cannot load these
+// files (it predates the qwen4 pre-tokenizer), so it is only kept as the tested
+// alternate Qwen4MtpHiddenNorm::per_stream -- see qwen4_mtp_hidden_norm().
+//
+// ref_qwen4_mtp_fc_combine() below is the FP64 CPU twin of the whole step.
+[[nodiscard]] Status ref_qwen4_mtp_fc_combine(
+    const Qwen4Geometry& g, float eps, Qwen4NormConvention conv,
+    luisa::span<const float> hidden_sw, luisa::span<const float> emb,
+    luisa::span<const float> hnorm_w, luisa::span<const float> enorm_w,
+    luisa::span<const float> fc_embedding, luisa::span<const float> fc_hidden,
+    luisa::span<float> x_mtp_out
+) noexcept;
+
+// How nextn.hnorm normalizes the flat [C*H] trunk hidden state.
+//   * flat (DEFAULT, and what production uses): ONE RMS over the whole C*H row,
+//     scaled elementwise by the [C*H] gamma. This is the golden reference:
+//     .kimix_cache/qwen4_golden/llama-src/src/models/qwen4exp.cpp:329-330
+//     creates nextn.hnorm as { hc_dim } and :642-643 normalizes the flat
+//     [hc*n_embd, n_tokens] hidden BEFORE the per-stream eh_proj (the upstream
+//     comment says "one RMS over the whole hc*n_embd trunk residual, not per hc
+//     stream"). That checkout (origin/master 5f44d5c8e) produced the Q8 golden
+//     greedy tokens and the MTP A/B logs under .kimix_cache/qwen4_golden/.
+//   * per_stream: ONE RMS per hyper-connection stream over its H dims, scaled by
+//     that stream's own [H] slice of the [C*H] gamma. This is what the OLDER
+//     checkout (D:/llama_cpp_official HEAD ab16df399) does -- { n_embd, hc } at
+//     :322 plus reshape_3d before the RMS at :634 -- and what this engine did
+//     before the golden was available. It is NOT the golden's math; it stays
+//     implemented (kernel + oracle + tests) as a tested alternate so the choice
+//     can be flipped in ONE place.
+// Other HC mixer norms (hc_attn_norm, hc_ffn_norm, hc_head_norm, final_hc_norm)
+// are per-stream in BOTH revisions.
+enum class Qwen4MtpHiddenNorm : uint32_t
+{
+    per_stream = 0u,
+    flat       = 1u,
+};
+// The variant production uses (see above): flat, matching the golden reference.
+inline constexpr Qwen4MtpHiddenNorm        kQwen4MtpHiddenNorm = Qwen4MtpHiddenNorm::flat;
+[[nodiscard]] constexpr Qwen4MtpHiddenNorm qwen4_mtp_hidden_norm() noexcept
+{
+    return kQwen4MtpHiddenNorm;
+}
+
+// FP64 CPU twin of the MTP hidden norm for either mode:
+//   out[t, c*H + i] = X[t, c*H + i] * inv_rms * (1 + w[c*H + i])
+// with inv_rms per (t, c) for per_stream and per t over the whole row for flat.
+// w must be [C*H] (the checkpoint's nextn.hnorm); X/out are [T, C*H].
+[[nodiscard]] Status ref_qwen4_mtp_hidden_norm(const Qwen4Geometry& g, float eps, Qwen4NormConvention conv, Qwen4MtpHiddenNorm mode, luisa::span<const float> X, luisa::span<const float> w, luisa::span<float> out) noexcept;
 
 // ---------------------------------------------------------------------------
 // Configuration / statistics / per-round result.
@@ -122,14 +197,13 @@ struct Qwen4MtpStats {
     double total_draft_ms{0.0};
     double total_verify_ms{0.0};
     double total_rollback_ms{0.0};
-    [[nodiscard]] double acceptance_rate() const noexcept {
-        return total_drafted == 0u ? 0.0
-                                   : static_cast<double>(total_accepted) /
-                                         static_cast<double>(total_drafted);
+    [[nodiscard]] double acceptance_rate() const noexcept
+    {
+        return total_drafted == 0u ? 0.0 : static_cast<double>(total_accepted) / static_cast<double>(total_drafted);
     }
-    [[nodiscard]] double tokens_per_round() const noexcept {
-        return rounds == 0u ? 0.0
-                            : static_cast<double>(total_emitted) / static_cast<double>(rounds);
+    [[nodiscard]] double tokens_per_round() const noexcept
+    {
+        return rounds == 0u ? 0.0 : static_cast<double>(total_emitted) / static_cast<double>(rounds);
     }
 };
 
@@ -151,15 +225,15 @@ struct Qwen4MtpRoundResult {
 // `draft_token` and (in sampling mode) the `draft_logits` row the acceptance
 // engine will treat as the proposal distribution. Plain function pointer +
 // opaque context: zero <functional> overhead. nullptr disables the hook.
-using Qwen4MtpDraftOverrideFn = void (*)(void *ctx, uint32_t draft_step, uint32_t &draft_token,
-                                         luisa::span<float> draft_logits);
+using Qwen4MtpDraftOverrideFn = void (*)(void* ctx, uint32_t draft_step, uint32_t& draft_token, luisa::span<float> draft_logits);
 
 // ---------------------------------------------------------------------------
 // Qwen4MtpDraft: the one-layer MTP draft block. Borrows the engine (weights,
 // backend ops, device, stream); owns its 1-layer QSA cache, its QSA snapshot
 // and its compact T = 1 activation buffers.
 // ---------------------------------------------------------------------------
-class Qwen4MtpDraft {
+class Qwen4MtpDraft
+{
 public:
     struct Deleter {
         void operator()(Qwen4MtpDraft *p) const noexcept { luisa::delete_with_allocator(p); }
@@ -169,9 +243,9 @@ public:
     // Fail-closed: requires engine.info().enable_mtp AND every mtp.*
     // persistent tensor present in the weight store (StatusCode::not_found
     // otherwise). Creates the 1-layer Qwen4QsaCache with the engine's
-    // max_context and kv_dtype, its snapshot, the tiny add_replicate_c DSL
-    // shader (backend-agnostic: compiles on dx / vk / cuda in BOTH kernel
-    // modes) and every T = 1 working buffer.
+    // max_context and kv_dtype, its snapshot and every T = 1 working buffer; all
+    // math runs through Qwen4BackendOps (mtp_fc_combine included), so the draft
+    // runs identically in both Qwen4KernelMode realizations.
     [[nodiscard]] static Result<Ptr> create(Qwen4Engine &engine) noexcept;
     ~Qwen4MtpDraft() noexcept = default;
     Qwen4MtpDraft(const Qwen4MtpDraft &) = delete;
@@ -186,15 +260,12 @@ public:
     // (the next draft step's input); out_logits receives the [vocab] draft
     // distribution (final HC mixer + shared untied lm_head). Records into an
     // internal command list and synchronizes before returning.
-    [[nodiscard]] Status step_draft(uint32_t token_id, compute::BufferView<float> hidden_in_sw,
-                                    uint32_t pos, compute::BufferView<float> out_hidden_sw,
-                                    luisa::vector<float> &out_logits) noexcept;
+    [[nodiscard]] Status step_draft(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>& out_logits) noexcept;
     // Teacher-forced replay step: identical trunk/QSA/MoE pipeline but skips
     // the final HC mixer, the LM head and the logits download, and records no
     // out-hidden copy. Used by the executor to rebuild the draft QSA cache
     // over the accepted prefix with the TRUE target hidden states.
-    [[nodiscard]] Status step_replay(uint32_t token_id, compute::BufferView<float> hidden_in_sw,
-                                     uint32_t pos) noexcept;
+    [[nodiscard]] Status step_replay(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos) noexcept;
 
     // Transactional snapshot of the 1-layer QSA state (raw tail D2D + host
     // bookkeeping scalars). The caller submits `cmd` on the engine stream.
@@ -215,24 +286,23 @@ public:
 private:
     Qwen4MtpDraft() noexcept = default;
 
-    [[nodiscard]] Status _step(compute::CommandList &cmd, uint32_t token_id,
-                               compute::BufferView<float> hidden_in_sw, uint32_t pos,
-                               compute::BufferView<float> out_hidden_sw,
-                               luisa::vector<float> *out_logits) noexcept;
-    [[nodiscard]] Status _hc_pre_mix(compute::CommandList &cmd, Qwen4TensorRole norm_role,
-                                     Qwen4TensorRole down_role, Qwen4TensorRole up_role,
-                                     Qwen4TensorRole inject_role) noexcept;
+    [[nodiscard]] Status _step(compute::CommandList& cmd, uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>* out_logits) noexcept;
+    [[nodiscard]] Status _hc_pre_mix(compute::CommandList& cmd, Qwen4TensorRole norm_role, Qwen4TensorRole down_role, Qwen4TensorRole up_role, Qwen4TensorRole inject_role) noexcept;
     [[nodiscard]] Status _qsa_block(compute::CommandList &cmd, uint32_t pos) noexcept;
     [[nodiscard]] Status _moe_block(compute::CommandList &cmd) noexcept;
     // packed_gemv for the single-row (M == 1) draft projections.
-    [[nodiscard]] Status _project(compute::CommandList &cmd, compute::BufferView<float> x,
-                                  const Qwen4PersistentTensor &w, compute::BufferView<float> y,
-                                  uint32_t N, uint32_t K) noexcept;
+    // nextn.hnorm on the flat [C*H] trunk hidden in the production mode
+    // (qwen4_mtp_hidden_norm(): flat for the golden checkpoint) -- the same
+    // value ref_qwen4_mtp_hidden_norm() takes, so host and device agree.
+    [[nodiscard]] Status                     _hidden_norm(compute::CommandList& cmd, compute::BufferView<float> hidden_in_sw, const Qwen4PersistentTensor& w) noexcept;
+    [[nodiscard]] Status                     _project(compute::CommandList& cmd, compute::BufferView<float> x, const Qwen4PersistentTensor& w, compute::BufferView<float> y, uint32_t N, uint32_t K) noexcept;
     [[nodiscard]] Status _need(Qwen4TensorRole role, const Qwen4PersistentTensor *&out) const noexcept;
     [[nodiscard]] compute::BufferView<float> _scales_or_dummy(
-        const Qwen4PersistentTensor &t) const noexcept;
+        const Qwen4PersistentTensor& t
+    ) const noexcept;
     [[nodiscard]] compute::BufferView<float> _view_or_dummy(
-        compute::BufferView<float> v) const noexcept;
+        compute::BufferView<float> v
+    ) const noexcept;
 
     // ---- borrowed engine context ---------------------------------------------
     Qwen4Engine *_engine{nullptr};
@@ -246,10 +316,6 @@ private:
     // ---- owned state -----------------------------------------------------------
     Qwen4QsaCache::Ptr _qsa_cache{};
     Qwen4QsaSnapshot _qsa_snapshot{};
-    // out[c*H + h] = a[h] + b[h] (fc_hidden + fc_embedding combine + replicate).
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
-                      uint32_t, uint32_t>
-        _add_replicate_c{};
 
     // ---- T = 1 activation buffers ----------------------------------------------
     // Persistent-across-phase buffers each own their device storage; every
@@ -271,8 +337,8 @@ private:
     compute::BufferView<float> _emb_buf{};      // [1, H]
     compute::BufferView<float> _emb_norm_buf{}; // [1, H]
     compute::BufferView<float> _h_norm_buf{};   // [1, C*H]
-    compute::BufferView<float> _fc_h_buf{};     // [1, H]
-    compute::BufferView<float> _fc_e_buf{};     // [1, H]
+    compute::BufferView<float>    _fc_h_buf{};     // [1, C*H] (fc_hidden applied per stream)
+    compute::BufferView<float>    _fc_e_buf{};     // [1, H] (fc_embedding applied once, broadcast over the streams)
     // Phase A (HC pre-mix & final mixer).
     compute::BufferView<float> _norm_x_buf{};     // [1, C*H]
     compute::BufferView<float> _hc_r_buf{};       // [1, B]
@@ -332,7 +398,8 @@ private:
 // Qwen4MtpExecutor: owns the draft and the transactional snapshots, drives
 // the round lifecycle. Borrows the engine (must outlive the executor).
 // ---------------------------------------------------------------------------
-class Qwen4MtpExecutor {
+class Qwen4MtpExecutor
+{
 public:
     struct Deleter {
         void operator()(Qwen4MtpExecutor *p) const noexcept { luisa::delete_with_allocator(p); }
@@ -358,8 +425,7 @@ public:
     // is host-synchronized (it returns the prompt logits); the trailing
     // pending-hidden capture is a pure device-to-device copy that stays
     // enqueued on the in-order engine stream (no extra pipeline drain).
-    [[nodiscard]] Status prefill(luisa::span<const uint32_t> prompt_tokens,
-                                 uint32_t &first_token_out) noexcept;
+    [[nodiscard]] Status prefill(luisa::span<const uint32_t> prompt_tokens, uint32_t& first_token_out) noexcept;
     // One draft -> verify -> accept -> rollback round (see the file contract).
     // Fails closed (invalid_argument) without a live session -- including
     // after the session was poisoned -- and when the context is exhausted.
@@ -367,7 +433,8 @@ public:
 
     // Deterministic test hook (see Qwen4MtpDraftOverrideFn). Pass nullptr to
     // clear. Never called outside step_round()'s draft loop.
-    void set_draft_override(Qwen4MtpDraftOverrideFn fn, void *ctx) noexcept {
+    void set_draft_override(Qwen4MtpDraftOverrideFn fn, void* ctx) noexcept
+    {
         _override_fn = fn;
         _override_ctx = ctx;
     }
@@ -381,7 +448,10 @@ public:
     [[nodiscard]] const Qwen4MtpDraft *draft() const noexcept { return _draft.get(); }
 
 private:
-    Qwen4MtpExecutor(Qwen4Engine &engine) noexcept : _engine(engine) {}
+    Qwen4MtpExecutor(Qwen4Engine& engine) noexcept
+        : _engine(engine)
+    {
+    }
 
     // Clears _has_session and returns the error (the poisoning contract).
     [[nodiscard]] Status _poison(Status s) noexcept;

@@ -11,9 +11,10 @@
 //    copy once the initial upload completes. Suitable for dense weights
 //    (attention projections, norms, routers, embeddings, shared experts).
 //  - `ReadOnlyBufferType::Offload`: backed by sparse virtual arenas
-//    (`compute::SparseBuffer<uint32_t>`), retains its host copy for the whole
-//    schedule lifetime, and pages in/out on demand using LRU + heuristic
-//    importance eviction. Suitable for cold / MoE routed expert weights.
+//    (`compute::SparseBuffer<uint32_t>`), pages in/out on demand using LRU +
+//    heuristic importance eviction, and either retains its eager host copy for
+//    the whole schedule lifetime or holds a lazy factory whose bytes exist only
+//    while the entry is resident. Suitable for cold / MoE routed expert weights.
 //
 // The sparse offload path mirrors qwen/kv_cache_allocator.h (same sparse
 // backend contract), while the residency unit is a whole named buffer (or
@@ -89,6 +90,7 @@
 #include <cstdint>
 
 #include <luisa/core/stl/vector.h>
+#include <luisa/core/stl/functional.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/byte_buffer.h>
 #include <luisa/runtime/device.h>
@@ -99,7 +101,8 @@
 
 #include "qwen/common.h"
 
-namespace luisa::qwen {
+namespace luisa::qwen
+{
 
 // ---------------------------------------------------------------------------
 // Stage 1 inputs.
@@ -110,7 +113,8 @@ namespace luisa::qwen {
 // - Persistent: stored in dense device arenas; always resident in GPU memory,
 //   never offloaded or evicted, and releases its host upload bytes after the
 //   initial upload completes.
-enum class ReadOnlyBufferType : uint8_t {
+enum class ReadOnlyBufferType : uint8_t
+{
     Offload = 0u,
     Persistent = 1u,
 };
@@ -118,19 +122,30 @@ enum class ReadOnlyBufferType : uint8_t {
 // Sentinel `unit_index` for Persistent buffers (which have no sparse eviction unit).
 inline constexpr uint32_t kInvalidUnitIndex = ~0u;
 
+// Host payload producer for a LAZY Offload request. Invoked by the manager only
+// when the buffer must be uploaded (schedule pre-allocation or page-in); the
+// returned bytes must be exactly the request's `byte_size`. A failure is
+// propagated unchanged and the buffer is left nonresident.
+using ReadOnlyBufferHostDataFactory =
+    luisa::function<Result<luisa::vector<std::byte>>()>;
+
 // One named read-only tensor to host.
-// For `Offload` buffers, `host_data` is moved into the manager at schedule()
-// and retained for the whole schedule lifetime (eviction never frees it) so
-// the buffer can always be re-uploaded on demand. For `Persistent` buffers,
-// `host_data` is uploaded once during schedule() and released on stream
-// completion (they are always in device memory and never offloaded).
-// `alignment` is the required device-address alignment of the buffer base
-// (0 -> 256 B default); it must be a power of two (and <= one page for Offload).
-// `group_id` and `pinned` only affect `Offload` buffers (`group_id` controls
-// sub-page packing; `pinned` keeps an Offload unit resident in sparse memory).
+// Exactly one payload source must be provided:
+// - EAGER: `host_data` is moved into the manager at schedule(). For `Offload`
+//   it is retained for the whole schedule lifetime (eviction never frees it);
+//   for `Persistent` it is uploaded once and released on stream completion.
+// - LAZY: `host_data_factory` (Offload only) with an explicit `byte_size`. The
+//   manager retains the factory, calls it on every upload, validates the exact
+//   byte size, and releases the produced bytes when the entry is evicted. A
+//   later reload invokes the factory again. Host RAM is therefore bounded by
+//   the resident Offload set, not by every requested buffer.
 struct ReadOnlyBufferRequest {
     luisa::string name;
     luisa::vector<std::byte> host_data;
+    ReadOnlyBufferHostDataFactory host_data_factory;
+    // Logical payload size: required (> 0) with a factory; for an eager request
+    // 0 means host_data.size() and any other value must match it exactly.
+    uint64_t           byte_size{ 0u };
     ReadOnlyBufferType type{ReadOnlyBufferType::Offload};
     float importance{1.0f};
     uint32_t expected_access_frequency{1u};
@@ -277,7 +292,8 @@ struct ReadOnlyBufferSchedulePlan {
 // Deterministic: identical inputs and config produce an identical plan.
 [[nodiscard]] Result<ReadOnlyBufferSchedulePlan> plan_read_only_buffers(
     luisa::span<const ReadOnlyBufferPlanInput> inputs, uint32_t tile_size_bytes,
-    const ReadOnlyBufferScheduleConfig &config) noexcept;
+    const ReadOnlyBufferScheduleConfig& config
+) noexcept;
 
 // ---------------------------------------------------------------------------
 // Eviction scoring (pure host; used by the manager and directly testable).
@@ -306,7 +322,8 @@ struct EvictionCandidate {
 // that cannot free enough pages fail closed with out_of_memory and select nothing.
 [[nodiscard]] Result<luisa::vector<uint32_t>> select_eviction_victims(
     luisa::span<const EvictionCandidate> candidates, uint32_t pages_needed,
-    float lru_weight, float importance_weight) noexcept;
+    float lru_weight, float importance_weight
+) noexcept;
 
 // ---------------------------------------------------------------------------
 // Stage 2: the manager.
@@ -353,10 +370,12 @@ struct ReadOnlyBufferStats {
     uint64_t eviction_count{0u};   // units evicted (LRU, evict(), evict_all_unpinned())
     uint64_t reload_count{0u};     // units loaded again after an eviction
     uint64_t upload_bytes{0u};     // cumulative uploaded bytes (word padding included)
+    uint64_t lazy_host_bytes{ 0u };  // materialized factory bytes while resident
     uint64_t heap_alloc_count{0u}; // cumulative device heap allocations
 };
 
-class ReadOnlyBufferManager {
+class ReadOnlyBufferManager
+{
 public:
     ReadOnlyBufferManager() noexcept = default;
     // Full ordered teardown (see reset()); safe with in-flight work.
@@ -379,9 +398,7 @@ public:
     // SparseCommandList and upload their host copies on `stream`. Mapped
     // buffers start resident with last_access_tick = 1, access_count = 0.
     // All later operations must use this same stream.
-    [[nodiscard]] Status schedule(compute::Device &device, compute::Stream &stream,
-                                  luisa::vector<ReadOnlyBufferRequest> &&requests,
-                                  const ReadOnlyBufferScheduleConfig &config) noexcept;
+    [[nodiscard]] Status schedule(compute::Device& device, compute::Stream& stream, luisa::vector<ReadOnlyBufferRequest>&& requests, const ReadOnlyBufferScheduleConfig& config) noexcept;
 
     // Stage 2: typed view of one buffer, making it resident first (evicting
     // LRU/low-importance unpinned units when the budget requires it).
@@ -392,26 +409,29 @@ public:
     // do not hold it across calls that may evict.
     template<typename T = uint32_t>
         requires(!compute::is_custom_struct_v<T> && compute::is_valid_buffer_element_v<T>)
-    [[nodiscard]] Result<compute::BufferView<T>> get_buffer_view(luisa::string_view name) noexcept {
+    [[nodiscard]] Result<compute::BufferView<T>> get_buffer_view(luisa::string_view name) noexcept
+    {
         uint64_t byte_size = 0u;
         auto word_view = acquire_word_view(name, byte_size);
-        if (!word_view.ok()) {
+        if (!word_view.ok())
+        {
             return Result<compute::BufferView<T>>::failure(word_view.status);
         }
-        if (byte_size < sizeof(T) || byte_size % sizeof(T) != 0u) [[unlikely]] {
+        if (byte_size < sizeof(T) || byte_size % sizeof(T) != 0u) [[unlikely]]
+        {
             return Result<compute::BufferView<T>>::failure(
-                Status::error(StatusCode::invalid_argument,
-                              "buffer byte size is not a whole number of requested elements",
-                              "get_buffer_view"));
+                Status::error(StatusCode::invalid_argument, "buffer byte size is not a whole number of requested elements", "get_buffer_view")
+            );
         }
-        if (word_view.value->offset_bytes() % alignof(T) != 0u) [[unlikely]] {
+        if (word_view.value->offset_bytes() % alignof(T) != 0u) [[unlikely]]
+        {
             return Result<compute::BufferView<T>>::failure(
-                Status::error(StatusCode::invalid_argument,
-                              "buffer device offset does not satisfy the requested element alignment",
-                              "get_buffer_view"));
+                Status::error(StatusCode::invalid_argument, "buffer device offset does not satisfy the requested element alignment", "get_buffer_view")
+            );
         }
         auto typed = word_view.value->template as<T>();
-        if constexpr (sizeof(T) < sizeof(uint32_t)) {
+        if constexpr (sizeof(T) < sizeof(uint32_t))
+        {
             // The word view covers the 4-byte padded footprint; expose exactly
             // the payload bytes for sub-word element types.
             typed = typed.subview(0u, static_cast<size_t>(byte_size / sizeof(T)));
@@ -438,7 +458,8 @@ public:
 
     // RAII pin. Movable, non-copyable; unpin()s on destruction. The manager
     // must outlive the guard (unpin failures during teardown are ignored).
-    class ScopedPin {
+    class ScopedPin
+    {
     public:
         ScopedPin() noexcept = default;
         ScopedPin(ScopedPin &&rhs) noexcept;
@@ -451,7 +472,10 @@ public:
     private:
         friend class ReadOnlyBufferManager;
         ScopedPin(ReadOnlyBufferManager *manager, luisa::string name) noexcept
-            : _manager{manager}, _name{std::move(name)} {}
+            : _manager{ manager }
+            , _name{ std::move(name) }
+        {
+        }
         ReadOnlyBufferManager *_manager{nullptr};
         luisa::string _name{};
     };
@@ -486,16 +510,20 @@ public:
     void reset() noexcept;
 
     // True between a successful schedule() and the next reset()/schedule().
-    [[nodiscard]] bool valid() const noexcept {
+    [[nodiscard]] bool valid() const noexcept
+    {
         return !_arenas.empty() || !_persistent_arenas.empty();
     }
     [[nodiscard]] bool contains(luisa::string_view name) const noexcept;
     [[nodiscard]] bool is_resident(luisa::string_view name) const noexcept;
     [[nodiscard]] Result<ReadOnlyBufferInfo> buffer_info(luisa::string_view name) const noexcept;
-    // The retained upload source for Offload buffers (never freed by eviction).
-    // Returns StatusCode::unsupported for Persistent buffers (which release
-    // their host staging copy once initial upload completes).
-    [[nodiscard]] Result<luisa::span<const std::byte>> host_data(luisa::string_view name) const noexcept;
+    // The retained upload source for EAGER Offload buffers. For a lazy
+    // factory-backed buffer this returns the materialized bytes only while
+    // resident (not_found otherwise); it never invokes the factory.
+    // Returns StatusCode::unsupported for Persistent buffers.
+    [[nodiscard]] Result<luisa::span<const std::byte>> host_data(
+        luisa::string_view name
+    ) const noexcept;
     [[nodiscard]] ReadOnlyBufferStats stats() const noexcept;
 
 private:
@@ -509,6 +537,8 @@ private:
         uint64_t word_count{0u};   // ceil(byte_size / 4): the device footprint
         uint32_t tail_word{0u};    // zero-padded final word when byte_size % 4 != 0
         luisa::vector<std::byte> host_data{};
+        ReadOnlyBufferHostDataFactory host_data_factory{};
+        bool                          factory_backed{ false };
         float importance{1.0f};
         uint32_t expected_access_frequency{1u};
         uint32_t active_pin_count{0u};
@@ -537,7 +567,8 @@ private:
     // buffer's byte size is reported through `byte_size`. Bumps the access
     // tick/count of the buffer.
     [[nodiscard]] Result<compute::BufferView<uint32_t>> acquire_word_view(
-        luisa::string_view name, uint64_t &byte_size) noexcept;
+        luisa::string_view name, uint64_t& byte_size
+    ) noexcept;
     // Ensure every listed Offload unit is resident, evicting the cheapest
     // unprotected units when the physical budget requires it (protected =
     // needed units, pinned units, units with an actively pinned buffer). The
@@ -548,10 +579,15 @@ private:
     void evict_units(luisa::span<const uint32_t> unit_indices) noexcept;
     // Upload host bytes into a target word buffer view in <= 16 MiB slices
     // (span overloads only; the final partial word comes from tail_word).
-    void upload_to_buffer(compute::BufferView<uint32_t> dst_view,
-                          luisa::span<const std::byte> src_bytes,
-                          const uint32_t *tail_word, uint64_t word_count) noexcept;
-    // Upload one Offload entry's retained host copy.
+    void upload_to_buffer(compute::BufferView<uint32_t> dst_view, luisa::span<const std::byte> src_bytes, const uint32_t* tail_word, uint64_t word_count) noexcept;
+    // Invoke a lazy entry's factory if needed, validate the exact byte size,
+    // and prepare its tail_word. Eager entries are a no-op.
+    [[nodiscard]] Status materialize_host_data(BufferEntry& entry) noexcept;
+    // Materialize every buffer in one unit (packed units included).
+    [[nodiscard]] Status materialize_unit_host_data(const AllocationUnit& unit) noexcept;
+    // Free factory-produced bytes after the pre-unmap synchronize.
+    void release_factory_host_data(BufferEntry& entry) noexcept;
+    // Upload one Offload entry's materialized host copy.
     void upload_entry(BufferEntry &entry) noexcept;
     [[nodiscard]] double effective_importance(const BufferEntry &entry) const noexcept;
     [[nodiscard]] bool unit_has_active_pin(const AllocationUnit &unit) const noexcept;

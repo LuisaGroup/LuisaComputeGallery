@@ -13,10 +13,13 @@
 // uploader can hand payload spans straight to the device without a staging copy.
 // `open(path, false)` keeps the std::FILE* path as the A/B arm.
 //
-// Tensor dtypes: F32 (0) and BF16 (30) payloads can be read raw or decoded to
-// FP32. Q8_0 (8) is explicitly DETECTED and its block geometry validated, and
-// an explicit dequantizing read is provided -- Q8_0 is INT8 block
-// quantization and is never silently treated as FP8. Q5_1 (7) and IQ4_NL (20)
+// Tensor dtypes: F32 (0), F16 (1) and BF16 (30) payloads can be read raw or
+// decoded to FP32 (F16 arrives in real Unsloth Qwen4 GGUFs as a single depthwise
+// convolution, so it is detected, size-validated and widened explicitly; it is
+// never silently reinterpreted as BF16). Q8_0 (8) is explicitly DETECTED and its
+// block geometry validated, and an explicit dequantizing read is provided -- Q8_0
+// is INT8 block quantization and is never silently treated as FP8. Q5_1 (7) and
+// IQ4_NL (20)
 // (the GGUF Engram table formats, Plan 01) are likewise detected, validated
 // (element count a multiple of 32) and decoded only through their explicit
 // dequantizing reads. All other GGUF types are rejected at open time (fail
@@ -38,10 +41,12 @@
 
 #include "qwen/common.h"
 
-namespace luisa::qwen {
+namespace luisa::qwen
+{
 
 // GGUF metadata value types (gguf spec v3).
-enum class GgufMetaType : uint32_t {
+enum class GgufMetaType : uint32_t
+{
     u8 = 0,
     i8 = 1,
     u16 = 2,
@@ -57,9 +62,10 @@ enum class GgufMetaType : uint32_t {
     f64 = 12,
 };
 
-// GGUF tensor types. Only f32/bf16/q8_0 are accepted by this reader; the
+// GGUF tensor types. Only f32/f16/bf16/q8_0/q5_1/iq4_nl are accepted by this reader; the
 // numeric values of the others are kept for diagnostics.
-enum class GgufTensorType : uint32_t {
+enum class GgufTensorType : uint32_t
+{
     f32 = 0,
     f16 = 1,
     q4_0 = 2,
@@ -92,7 +98,7 @@ enum class GgufTensorType : uint32_t {
 };
 
 [[nodiscard]] luisa::string_view gguf_tensor_type_name(uint32_t type) noexcept;
-// True for the types this reader can open (F32, BF16, Q8_0, Q5_1, IQ4_NL).
+// True for the types this reader can open (F32, F16, BF16, Q8_0, Q5_1, IQ4_NL).
 [[nodiscard]] bool gguf_tensor_type_supported(uint32_t type) noexcept;
 
 inline constexpr uint32_t kGgufMaxRank = 4u;
@@ -132,7 +138,8 @@ struct GgufReaderDeleter {
     void operator()(GgufReader *reader) const noexcept;
 };
 
-class GgufReader {
+class GgufReader
+{
 public:
     // Open + validate a GGUF v3 file. `use_mmap` maps the file READ-ONLY and reads
     // every header/metadata/payload byte out of the mapping (zero file-position
@@ -181,7 +188,8 @@ public:
     // Convenience: copy a string array out as plain strings.
     [[nodiscard]] Result<luisa::vector<luisa::string>> meta_string_array(luisa::string_view key) const;
     // All metadata keys in file order (for diagnostics / tooling).
-    [[nodiscard]] luisa::span<const std::pair<luisa::string, GgufMetaValue>> metadata_entries() const noexcept {
+    [[nodiscard]] luisa::span<const std::pair<luisa::string, GgufMetaValue>> metadata_entries() const noexcept
+    {
         return _metadata_entries;
     }
 
@@ -194,9 +202,8 @@ public:
     [[nodiscard]] Status read_tensor_bytes(const GgufTensorInfo &tensor, luisa::span<std::byte> out);
     // Raw byte sub-range of one tensor (streaming). [offset, offset+out.size())
     // must lie inside the tensor payload.
-    [[nodiscard]] Status read_tensor_bytes_at(const GgufTensorInfo &tensor, uint64_t offset,
-                                              luisa::span<std::byte> out);
-    // Decode F32/BF16 tensors to FP32 (explicit conversion, no
+    [[nodiscard]] Status read_tensor_bytes_at(const GgufTensorInfo& tensor, uint64_t offset, luisa::span<std::byte> out);
+    // Decode F32/F16/BF16 tensors to FP32 (explicit conversion, no
     // reinterpretation). Q8_0 and other types are rejected here.
     [[nodiscard]] Status read_tensor_f32(const GgufTensorInfo &tensor, luisa::span<float> out);
     // Explicit Q8_0 dequantization: value = fp16(scale) * int8(code), blocks

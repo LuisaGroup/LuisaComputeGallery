@@ -1,4 +1,5 @@
 #pragma once
+
 // Qwen4-35B-A3B engine layer -- deterministic mock checkpoint generator
 // (Plan 01). Host-only: no DSL/runtime device includes.
 //
@@ -32,9 +33,11 @@
 #include "qwen4/qwen4_common.h"
 #include "qwen4/qwen4_model.h"
 
-namespace luisa::qwen4 {
+namespace luisa::qwen4
+{
 
-class Qwen4MockCheckpoint {
+class Qwen4MockCheckpoint
+{
 public:
     // One persistent FP32 tensor (rows x cols; 1-D/conv stored flat).
     struct MockTensor {
@@ -68,24 +71,41 @@ public:
     // invalid or the checkpoint would exceed the fixture size cap (the mock
     // is a fixture generator, never a 60 GiB canonical materialization).
     [[nodiscard]] static Result<Qwen4MockCheckpoint>
-    generate(const Qwen4Geometry &geom, uint64_t seed = 0x5157454E34ull,
-             Qwen4PleFormat ple_format = Qwen4PleFormat::bf16,
-             Qwen4NormConvention norm_conv = Qwen4NormConvention::one_plus_w) noexcept;
+    generate(const Qwen4Geometry& geom, uint64_t seed = 0x5157454E34ull, Qwen4PleFormat ple_format = Qwen4PleFormat::bf16, Qwen4NormConvention norm_conv = Qwen4NormConvention::one_plus_w) noexcept;
 
-    [[nodiscard]] const MockTensor *find(Qwen4TensorRole role,
-                                         uint32_t layer = kQwen4GlobalLayer) const noexcept;
-    [[nodiscard]] const MockExpert *find_expert(uint32_t layer, bool is_mtp,
-                                                uint32_t expert_id) const noexcept;
+    [[nodiscard]] const MockTensor* find(Qwen4TensorRole role, uint32_t layer = kQwen4GlobalLayer) const noexcept;
+    [[nodiscard]] const MockExpert* find_expert(uint32_t layer, bool is_mtp, uint32_t expert_id) const noexcept;
 
     // Write <prefix>-00001-of-00002.gguf and <prefix>-00002-of-00002.gguf into
     // `dir`. The output paths are reported through the out params when given.
-    [[nodiscard]] Status write_gguf_split(const luisa::filesystem::path &dir,
-                                          luisa::string_view prefix,
-                                          luisa::filesystem::path *out_split1 = nullptr,
-                                          luisa::filesystem::path *out_split2 = nullptr) const noexcept;
+    [[nodiscard]] Status write_gguf_split(const luisa::filesystem::path& dir, luisa::string_view prefix, luisa::filesystem::path* out_split1 = nullptr, luisa::filesystem::path* out_split2 = nullptr) const noexcept;
+    // Write the SAME canonical master values in the real Unsloth qwen4exp
+    // decomposition (fused HC/qkv/beta-alpha, stacked experts, split indexer,
+    // folded gammas, -exp(A_log), tiled V heads, nextn.* MTP). The set is
+    // <prefix>-00001-of-00003.gguf (globals + first half), -00002-... (second
+    // half + bundled NextN layer) and -00003-... (PLE table). With
+    // `external_mtp` the NextN layer + token_embd/output are written to
+    // <prefix>-mtp.gguf instead and omitted from the trunk. `include_mtp ==
+    // false` emits no NextN layer at all (block_count = num_layers).
+    // Payloads are F32, so source windows/permutations are bit-exact in host tests;
+    // folded gammas and -exp(A_log) are compared with a float tolerance.
+    // `extra_tensor` (test-only) appends one unknown 1-element F32 tensor to the
+    // first trunk shard so the manifest's unknown-tensor scan can be exercised.
+    [[nodiscard]] Status write_gguf_qwen4exp(
+        const luisa::filesystem::path& dir, luisa::string_view prefix,
+        bool include_mtp, bool external_mtp,
+        luisa::string_view       extra_tensor = {},
+        luisa::filesystem::path* out_trunk    = nullptr,
+        luisa::filesystem::path* out_table    = nullptr,
+        luisa::filesystem::path* out_mtp      = nullptr,
+        // Test-only metadata overrides; 0 keeps the geometry/engine value.
+        uint32_t metadata_heads_per_ngram = 0u,
+        uint32_t metadata_ngram_size      = 0u,
+        float    metadata_norm_eps        = 0.0f
+    ) const noexcept;
+
     // Write a standalone single-tensor table file for --ple testing.
-    [[nodiscard]] Status write_standalone_ple_gguf(const luisa::filesystem::path &path,
-                                                   Qwen4PleFormat fmt) const noexcept;
+    [[nodiscard]] Status write_standalone_ple_gguf(const luisa::filesystem::path& path, Qwen4PleFormat fmt) const noexcept;
 
     // Standalone table bytes in `fmt` (encoded from the FP32 reference).
     [[nodiscard]] Result<luisa::vector<std::byte>> encode_ple_table(Qwen4PleFormat fmt) const noexcept;

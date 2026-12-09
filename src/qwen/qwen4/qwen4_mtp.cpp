@@ -12,13 +12,14 @@
 #include <cstring>
 
 #include <luisa/core/clock.h>
-#include <luisa/dsl/sugar.h>// $if (the add_replicate_c DSL kernel)
 
 #include "qwen/speculative.h"// qwen_speculative_accept / QwenSpeculativeInput
 
-namespace luisa::qwen4 {
+namespace luisa::qwen4
+{
 
-namespace {
+namespace
+{
 
 // Qwen4 numeric contract (same constants as qwen4_engine.cpp).
 constexpr float kQwen4NormEps = 1.0e-6f;
@@ -28,76 +29,187 @@ constexpr float kQwen4RopeTheta = 1.0e7f;
 constexpr uint64_t kQwen4MtpDrawStride = 65536ull;
 constexpr uint64_t kQwen4MtpSingleStepDrawSlot = 65535ull;
 
-[[nodiscard]] Status err_invalid(luisa::string message, luisa::string detail = {}) noexcept {
+[[nodiscard]] Status err_invalid(luisa::string message, luisa::string detail = {}) noexcept
+{
     return Status::error(StatusCode::invalid_argument, std::move(message), std::move(detail));
 }
-[[nodiscard]] Status err_internal(luisa::string message, luisa::string detail = {}) noexcept {
+[[nodiscard]] Status err_internal(luisa::string message, luisa::string detail = {}) noexcept
+{
     return Status::error(StatusCode::internal_error, std::move(message), std::move(detail));
 }
-[[nodiscard]] Status err_not_found(luisa::string message, luisa::string detail = {}) noexcept {
+[[nodiscard]] Status err_not_found(luisa::string message, luisa::string detail = {}) noexcept
+{
     return Status::error(StatusCode::not_found, std::move(message), std::move(detail));
 }
 
 #if QWEN4_ENABLE_BENCHMARK
-[[nodiscard]] constexpr uint64_t mtp_gemv_flops(uint32_t N, uint32_t K) noexcept {
+[[nodiscard]] constexpr uint64_t mtp_gemv_flops(uint32_t N, uint32_t K) noexcept
+{
     return 2ull * static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
 }
-[[nodiscard]] uint64_t mtp_gemv_bytes(const Qwen4PersistentTensor &w, uint32_t N,
-                                      uint32_t K) noexcept {
+[[nodiscard]] uint64_t mtp_gemv_bytes(const Qwen4PersistentTensor& w, uint32_t N, uint32_t K) noexcept
+{
     return static_cast<uint64_t>(w.data.size()) * sizeof(uint32_t) +
            static_cast<uint64_t>(w.scales.size()) * sizeof(float) +
            (static_cast<uint64_t>(N) + K) * sizeof(float);
 }
 #endif
 
-// out[c*H + h] = a[h] + b[h]: the fc_hidden + fc_embedding combine replicated
-// across the C hyper-connection streams. A tiny portable DSL kernel -- it
-// compiles on dx / vk / cuda in BOTH Qwen4KernelMode realizations (Rule 4:
-// every HEAVY operator still goes through Qwen4BackendOps).
-using Qwen4MtpAddReplicateCKernel = compute::Kernel1D<void(
-    compute::Buffer<float> /*a [H]*/, compute::Buffer<float> /*b [H]*/,
-    compute::Buffer<float> /*out [C*H]*/, uint32_t /*C*/, uint32_t /*H*/)>;
+} // namespace
 
-[[nodiscard]] Qwen4MtpAddReplicateCKernel make_qwen4_mtp_add_replicate_c_kernel() noexcept {
-    return Qwen4MtpAddReplicateCKernel{
-        [](compute::BufferVar<float> a, compute::BufferVar<float> b, compute::BufferVar<float> out,
-           compute::UInt C, compute::UInt H) noexcept {
-            compute::set_block_size(128u, 1u, 1u);
-            compute::set_name("qwen4_mtp_add_replicate_c");
-            const auto i = compute::dispatch_id().x;
-            $if (i < C * H) {
-                const auto h = i % H;
-                out.write(i, a.read(h) + b.read(h));
-            };
-        }};
+// ---------------------------------------------------------------------------
+// CPU oracles of the NextN/MTP FC input (see qwen4_mtp.h for the contract).
+// ---------------------------------------------------------------------------
+Status ref_qwen4_mtp_hidden_norm(const Qwen4Geometry& g, float eps, Qwen4NormConvention conv, Qwen4MtpHiddenNorm mode, luisa::span<const float> X, luisa::span<const float> w, luisa::span<float> out) noexcept
+{
+    const uint64_t C  = g.hc_streams;
+    const uint64_t H  = g.hidden_size;
+    const uint64_t sw = C * H;
+    if (C == 0u || H == 0u || X.size() == 0u || X.size() % sw != 0u)
+    {
+        return err_invalid("MTP hidden norm shape mismatch", "X");
+    }
+    const uint64_t T = X.size() / sw;
+    if (w.size() != sw || out.size() != X.size())
+    {
+        return err_invalid("MTP hidden norm requires an [C*H] gamma and an [T, C*H] output", "w/out");
+    }
+    const bool   one_plus = conv == Qwen4NormConvention::one_plus_w;
+    const double eps64    = static_cast<double>(eps);
+    for (uint64_t t = 0u; t < T; ++t)
+    {
+        const uint64_t row = t * sw;
+        if (mode == Qwen4MtpHiddenNorm::flat)
+        {
+            double ss = 0.0;
+            for (uint64_t i = 0u; i < sw; ++i)
+            {
+                const double v = X[row + i];
+                ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / static_cast<double>(sw) + eps64);
+            for (uint64_t i = 0u; i < sw; ++i)
+            {
+                const double we = one_plus ? 1.0 + w[i] : static_cast<double>(w[i]);
+                out[row + i]    = static_cast<float>(static_cast<double>(X[row + i]) * inv * we);
+            }
+            continue;
+        }
+        for (uint64_t c = 0u; c < C; ++c)
+        {
+            const uint64_t base = row + c * H;
+            double         ss   = 0.0;
+            for (uint64_t i = 0u; i < H; ++i)
+            {
+                const double v = X[base + i];
+                ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / static_cast<double>(H) + eps64);
+            for (uint64_t i = 0u; i < H; ++i)
+            {
+                const double we = one_plus ? 1.0 + w[c * H + i] : static_cast<double>(w[c * H + i]);
+                out[base + i]   = static_cast<float>(static_cast<double>(X[base + i]) * inv * we);
+            }
+        }
+    }
+    return Status::success();
 }
 
-}// namespace
+Status ref_qwen4_mtp_fc_combine(const Qwen4Geometry& g, float eps, Qwen4NormConvention conv, luisa::span<const float> hidden_sw, luisa::span<const float> emb, luisa::span<const float> hnorm_w, luisa::span<const float> enorm_w, luisa::span<const float> fc_embedding, luisa::span<const float> fc_hidden, luisa::span<float> x_mtp_out) noexcept
+{
+    const uint64_t C  = g.hc_streams;
+    const uint64_t H  = g.hidden_size;
+    const uint64_t sw = C * H;
+    if (C == 0u || H == 0u || hidden_sw.size() != sw || emb.size() != H ||
+        hnorm_w.size() != sw || enorm_w.size() != H || fc_embedding.size() != H * H ||
+        fc_hidden.size() != H * H || x_mtp_out.size() != sw)
+    {
+        return err_invalid("MTP FC combine shape mismatch", "shapes");
+    }
+    const bool   one_plus = conv == Qwen4NormConvention::one_plus_w;
+    const double eps64    = static_cast<double>(eps);
+    // h_norm in the production mode (flat for the golden checkpoint, see
+    // qwen4_mtp_hidden_norm()) over the flat [C*H] hidden.
+    luisa::vector<float> h_norm;
+    luisa::vector_resize(h_norm, sw);
+    if (auto s = ref_qwen4_mtp_hidden_norm(g, eps, conv, qwen4_mtp_hidden_norm(), hidden_sw, hnorm_w, h_norm);
+        !s.ok())
+    {
+        return s;
+    }
+    double sse = 0.0;
+    for (uint64_t i = 0u; i < H; ++i)
+    {
+        const double v = emb[i];
+        sse += v * v;
+    }
+    const double         inv_e = 1.0 / std::sqrt(sse / static_cast<double>(H) + eps64);
+    luisa::vector<float> e_norm;
+    luisa::vector_resize(e_norm, H);
+    for (uint64_t i = 0u; i < H; ++i)
+    {
+        const double we = one_plus ? 1.0 + enorm_w[i] : static_cast<double>(enorm_w[i]);
+        e_norm[i]       = static_cast<float>(static_cast<double>(emb[i]) * inv_e * we);
+    }
+    // e_proj = fc_embedding @ e_norm, added to EVERY stream.
+    luisa::vector<float> e_proj;
+    luisa::vector_resize(e_proj, H);
+    for (uint64_t o = 0u; o < H; ++o)
+    {
+        double acc = 0.0;
+        for (uint64_t i = 0u; i < H; ++i)
+        {
+            acc += static_cast<double>(fc_embedding[o * H + i]) * static_cast<double>(e_norm[i]);
+        }
+        e_proj[o] = static_cast<float>(acc);
+    }
+    // h_proj = fc_hidden @ h_norm[c] for EACH stream, written back to that stream.
+    for (uint64_t c = 0u; c < C; ++c)
+    {
+        for (uint64_t o = 0u; o < H; ++o)
+        {
+            double acc = 0.0;
+            for (uint64_t i = 0u; i < H; ++i)
+            {
+                acc += static_cast<double>(fc_hidden[o * H + i]) *
+                       static_cast<double>(h_norm[c * H + i]);
+            }
+            x_mtp_out[c * H + o] = float(acc + static_cast<double>(e_proj[o]));
+        }
+    }
+    return Status::success();
+}
 
 // ===========================================================================
 // Qwen4MtpDraft
 // ===========================================================================
-Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
+Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine& engine) noexcept
+{
     using R = Result<Ptr>;
-    if (!engine.info().enable_mtp) {
+    if (!engine.info().enable_mtp)
+    {
         return R::failure(err_invalid(
             "Qwen4MtpDraft requires an engine created with enable_mtp == true (Rule 3)",
-            "enable_mtp"));
+            "enable_mtp"
+        ));
     }
-    if (!engine.weights()->has_mtp()) {
+    if (!engine.weights()->has_mtp())
+    {
         return R::failure(err_not_found("the weight store carries no mtp.* tensors", "mtp"));
     }
     // Fail-closed inventory of every required mtp.* persistent tensor.
     for (uint32_t r = static_cast<uint32_t>(Qwen4TensorRole::mtp_fc_hidden_norm);
-         r <= static_cast<uint32_t>(Qwen4TensorRole::mtp_final_hc_up); ++r) {
+         r <= static_cast<uint32_t>(Qwen4TensorRole::mtp_final_hc_up); ++r)
+    {
         const auto role = static_cast<Qwen4TensorRole>(r);
-        if (engine.weights()->persistent(role, kQwen4GlobalLayer) == nullptr) {
-            return R::failure(err_not_found("MTP persistent tensor missing from the weight store",
-                                            qwen4_persistent_tensor_name(role, kQwen4GlobalLayer)));
+        if (engine.weights()->persistent(role, kQwen4GlobalLayer) == nullptr)
+        {
+            return R::failure(err_not_found("MTP persistent tensor missing from the weight store", qwen4_persistent_tensor_name(role, kQwen4GlobalLayer)));
         }
     }
     const auto &g = engine.geometry();
-    if (engine.max_context() == 0u) {
+    if (engine.max_context() == 0u)
+    {
         return R::failure(err_invalid("engine max_context is zero", "max_context"));
     }
 
@@ -111,16 +223,14 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
 
     // The draft's own 1-layer QSA cache: same max_context and kv_dtype as the
     // trunk cache so the draft sees identical indexer/attention behavior.
-    auto cache = Qwen4QsaCache::create(engine.device(), engine.stream(), g, /*layer_count=*/1u,
-                                       engine.max_context(), engine.state()->qsa().kv_dtype());
+    auto cache = Qwen4QsaCache::create(engine.device(), engine.stream(), g, /*layer_count=*/1u, engine.max_context(), engine.state()->qsa().kv_dtype());
     if (!cache.ok()) { return R::failure(std::move(cache.status)); }
     draft->_qsa_cache = std::move(*cache.value);
     if (auto s = draft->_qsa_cache->allocate_snapshot(engine.device(), draft->_qsa_snapshot);
-        !s.ok()) {
+        !s.ok())
+    {
         return R::failure(std::move(s));
     }
-
-    draft->_add_replicate_c = engine.device().compile(make_qwen4_mtp_add_replicate_c_kernel());
 
     // ---- T = 1 activation buffers ------------------------------------------
     const uint32_t H = g.hidden_size;
@@ -137,9 +247,9 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
     uint64_t bytes = 0u;
     const auto alloc_f = [&](compute::Buffer<float> &buf, uint64_t n) -> Status {
         buf = engine.device().create_buffer<float>(static_cast<size_t>(std::max<uint64_t>(n, 1u)));
-        if (!buf) {
-            return Status::error(StatusCode::out_of_memory,
-                                 "MTP draft activation buffer allocation failed", "buffer<float>");
+        if (!buf)
+        {
+            return Status::error(StatusCode::out_of_memory, "MTP draft activation buffer allocation failed", "buffer<float>");
         }
         bytes += static_cast<uint64_t>(buf.size()) * sizeof(float);
         return Status::success();
@@ -173,13 +283,13 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
         return at;
     };
     uint64_t cursor = 0u;
-    // Phase F (FC input prep): dead after _add_replicate_c writes _x_mtp_buf.
+    // Phase F (eh_proj input): dead after mtp_fc_combine writes _x_mtp_buf.
     cursor = 0u;
     const auto slot_tok = slot(cursor, 1u);
     const auto slot_emb = slot(cursor, H);
     const auto slot_emb_norm = slot(cursor, H);
     const auto slot_h_norm = slot(cursor, SW);
-    const auto slot_fc_h = slot(cursor, H);
+    const auto slot_fc_h     = slot(cursor, SW); // [C, H] rows = the C stream projections
     const auto slot_fc_e = slot(cursor, H);
     arena_size = std::max(arena_size, cursor);
     // Phase A (HC pre-mix & final mixer): dead after writing owning _block_in_buf
@@ -247,7 +357,7 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
     draft->_emb_buf = fview(slot_emb, H);
     draft->_emb_norm_buf = fview(slot_emb_norm, H);
     draft->_h_norm_buf = fview(slot_h_norm, SW);
-    draft->_fc_h_buf = fview(slot_fc_h, H);
+    draft->_fc_h_buf       = fview(slot_fc_h, SW);
     draft->_fc_e_buf = fview(slot_fc_e, H);
     draft->_norm_x_buf = fview(slot_norm_x, SW);
     draft->_hc_r_buf = fview(slot_hc_r, B);
@@ -259,8 +369,7 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
     draft->_qsa_v_in_buf = fview(slot_v_in, kv_dim);
     draft->_qsa_k_rot_buf = fview(slot_k_rot, kv_dim);
     draft->_qsa_idx_q_buf =
-        fview(slot_idx_q,
-              static_cast<uint64_t>(g.qsa_idx_q_heads) * g.qsa_idx_head_dim);
+        fview(slot_idx_q, static_cast<uint64_t>(g.qsa_idx_q_heads) * g.qsa_idx_head_dim);
     draft->_qsa_idx_raw_k_buf = fview(slot_idx_raw_k, g.qsa_idx_head_dim);
     draft->_qsa_q_gate_buf = fview(slot_q_gate_proj, 2ull * q_dim);
     draft->_qsa_k_raw_buf = fview(slot_k_raw, kv_dim);
@@ -299,56 +408,90 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine &engine) noexcept {
     return R::success(std::move(draft));
 }
 
-Status Qwen4MtpDraft::reset(compute::Stream &stream) noexcept {
+Status Qwen4MtpDraft::reset(compute::Stream& stream) noexcept
+{
     return _qsa_cache->reset(stream);
 }
 
-Status Qwen4MtpDraft::capture_snapshot(compute::CommandList &cmd) noexcept {
+Status Qwen4MtpDraft::capture_snapshot(compute::CommandList& cmd) noexcept
+{
     return _qsa_cache->capture_snapshot(cmd, _qsa_snapshot);
 }
 
-Status Qwen4MtpDraft::restore_snapshot(compute::CommandList &cmd) noexcept {
+Status Qwen4MtpDraft::restore_snapshot(compute::CommandList& cmd) noexcept
+{
     return _qsa_cache->restore_snapshot(cmd, _qsa_snapshot);
 }
 
 uint32_t Qwen4MtpDraft::kv_len() const noexcept { return _qsa_cache->kv_len(); }
 
-Status Qwen4MtpDraft::_need(Qwen4TensorRole role, const Qwen4PersistentTensor *&out) const noexcept {
+Status Qwen4MtpDraft::_need(Qwen4TensorRole role, const Qwen4PersistentTensor*& out) const noexcept
+{
     out = _engine->weights()->persistent(role, kQwen4GlobalLayer);
-    if (out == nullptr) {
-        return err_internal("required MTP persistent tensor missing from the weight store",
-                            qwen4_persistent_tensor_name(role, kQwen4GlobalLayer));
+    if (out == nullptr)
+    {
+        return err_internal("required MTP persistent tensor missing from the weight store", qwen4_persistent_tensor_name(role, kQwen4GlobalLayer));
     }
     return Status::success();
 }
 
 compute::BufferView<float> Qwen4MtpDraft::_scales_or_dummy(
-    const Qwen4PersistentTensor &t) const noexcept {
+    const Qwen4PersistentTensor& t
+) const noexcept
+{
     return t.scales ? t.scales : _dummy_f32.view();
 }
 
 compute::BufferView<float> Qwen4MtpDraft::_view_or_dummy(
-    compute::BufferView<float> v) const noexcept {
+    compute::BufferView<float> v
+) const noexcept
+{
     return v ? v : _dummy_f32.view();
 }
 
-Status Qwen4MtpDraft::_project(compute::CommandList &cmd, compute::BufferView<float> x,
-                               const Qwen4PersistentTensor &w, compute::BufferView<float> y,
-                               uint32_t N, uint32_t K) noexcept {
+Status Qwen4MtpDraft::_hidden_norm(compute::CommandList& cmd, compute::BufferView<float> hidden_in_sw, const Qwen4PersistentTensor& w) noexcept
+{
+    const auto&    g  = _engine->geometry();
+    const uint32_t SW = g.stream_width();
+    const uint32_t H  = g.hidden_size;
+    const uint32_t C  = g.hc_streams;
+    if (hidden_in_sw.size() < SW)
+    {
+        return err_invalid("MTP hidden norm requires a [1, C*H] input", "hidden_in_sw");
+    }
+    if (w.f32.size() < SW)
+    {
+        return err_invalid("nextn.hnorm must carry a [C*H] gamma", "mtp_fc_hidden_norm");
+    }
+    switch (qwen4_mtp_hidden_norm())
+    {
+    case Qwen4MtpHiddenNorm::flat:
+        return _ops->mtp_hidden_rmsnorm_flat(cmd, hidden_in_sw, w.f32, _h_norm_buf, 1u, SW, kQwen4NormEps, _engine->norm_convention());
+    case Qwen4MtpHiddenNorm::per_stream:
+    default:
+        // Per stream over H dims, each stream's own [H] gamma slice: the
+        // same op (and therefore the same reduction order) the HC mixer
+        // norms use.
+        return _ops->hc_branch_rmsnorm(cmd, hidden_in_sw, w.f32, _h_norm_buf, 1u, C, H, kQwen4NormEps, _engine->norm_convention());
+    }
+}
+
+Status Qwen4MtpDraft::_project(compute::CommandList& cmd, compute::BufferView<float> x, const Qwen4PersistentTensor& w, compute::BufferView<float> y, uint32_t N, uint32_t K) noexcept
+{
     // Every draft projection is single-row (M == 1): packed_gemv.
     return _ops->packed_gemv(cmd, x, w.data, _scales_or_dummy(w), y, 1u, N, K);
 }
 
-Status Qwen4MtpDraft::step_draft(uint32_t token_id, compute::BufferView<float> hidden_in_sw,
-                                 uint32_t pos, compute::BufferView<float> out_hidden_sw,
-                                 luisa::vector<float> &out_logits) noexcept {
+Status Qwen4MtpDraft::step_draft(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>& out_logits) noexcept
+{
     const uint32_t SW = _engine->geometry().stream_width();
-    if (!out_hidden_sw || out_hidden_sw.size() < SW) {
-        return err_invalid("step_draft requires a [1, C*H] out-hidden destination",
-                           "out_hidden_sw");
+    if (!out_hidden_sw || out_hidden_sw.size() < SW)
+    {
+        return err_invalid("step_draft requires a [1, C*H] out-hidden destination", "out_hidden_sw");
     }
     compute::CommandList cmd{};
-    if (auto s = _step(cmd, token_id, hidden_in_sw, pos, out_hidden_sw, &out_logits); !s.ok()) {
+    if (auto s = _step(cmd, token_id, hidden_in_sw, pos, out_hidden_sw, &out_logits); !s.ok())
+    {
         return s;
     }
     if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
@@ -356,8 +499,8 @@ Status Qwen4MtpDraft::step_draft(uint32_t token_id, compute::BufferView<float> h
     return Status::success();
 }
 
-Status Qwen4MtpDraft::step_replay(uint32_t token_id, compute::BufferView<float> hidden_in_sw,
-                                  uint32_t pos) noexcept {
+Status Qwen4MtpDraft::step_replay(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos) noexcept
+{
     compute::CommandList cmd{};
     if (auto s = _step(cmd, token_id, hidden_in_sw, pos, {}, nullptr); !s.ok()) { return s; }
     if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
@@ -365,10 +508,8 @@ Status Qwen4MtpDraft::step_replay(uint32_t token_id, compute::BufferView<float> 
     return Status::success();
 }
 
-Status Qwen4MtpDraft::_step(compute::CommandList &cmd, uint32_t token_id,
-                            compute::BufferView<float> hidden_in_sw, uint32_t pos,
-                            compute::BufferView<float> out_hidden_sw,
-                            luisa::vector<float> *out_logits) noexcept {
+Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>* out_logits) noexcept
+{
     auto &engine = *_engine;
     auto &stream = engine.stream();
     const auto &g = engine.geometry();
@@ -376,16 +517,20 @@ Status Qwen4MtpDraft::_step(compute::CommandList &cmd, uint32_t token_id,
     const uint32_t C = g.hc_streams;
     const uint32_t SW = g.stream_width();
     const uint32_t B = g.hc_bottleneck;
-    if (token_id >= g.vocab_size) {
+    if (token_id >= g.vocab_size)
+    {
         return err_invalid("MTP draft token id outside the vocabulary", "token_id");
     }
-    if (pos >= _max_context) {
+    if (pos >= _max_context)
+    {
         return err_invalid("MTP draft position outside max_context", "pos");
     }
-    if (_qsa_cache->kv_len() != pos) {
+    if (_qsa_cache->kv_len() != pos)
+    {
         return err_internal("MTP QSA position drift (kv_len != draft position)", "pos");
     }
-    if (!hidden_in_sw || hidden_in_sw.size() < SW) {
+    if (!hidden_in_sw || hidden_in_sw.size() < SW)
+    {
         return err_invalid("MTP draft requires a [1, C*H] input hidden", "hidden_in_sw");
     }
     const auto hidden_in = hidden_in_sw.subview(0u, SW);
@@ -398,16 +543,12 @@ Status Qwen4MtpDraft::_step(compute::CommandList &cmd, uint32_t token_id,
     cmd << _tok_dev.copy_from(luisa::span<const uint32_t>{&_host_token, 1u});
     {
         Status s = Status::success();
-        QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_embed",
-                             kQwen4BenchGlobalLayer, SW,
-                             (static_cast<uint64_t>(H) * 2u + SW) * sizeof(float), s,
-                             _ops->embed_replicate4(cmd, _tok_dev, embd->data,
-                                                    _scales_or_dummy(*embd), _emb_buf, 1u, H,
+        QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_embed", kQwen4BenchGlobalLayer, SW, (static_cast<uint64_t>(H) * 2u + SW) * sizeof(float), s, _ops->embed_replicate4(cmd, _tok_dev, embd->data, _scales_or_dummy(*embd), _emb_buf, 1u, H,
                                                     /*C=*/1u, g.vocab_size));
         if (!s.ok()) { return s; }
     }
 
-    // ---- (3..6) fc norms + projections + combine/replicate -------------------
+    // ---- (3..6) eh_proj input: per-stream fc_hidden + shared fc_embedding ---
     const Qwen4PersistentTensor *fc_hidden_norm = nullptr;
     const Qwen4PersistentTensor *fc_emb_norm = nullptr;
     const Qwen4PersistentTensor *fc_hidden = nullptr;
@@ -416,79 +557,105 @@ Status Qwen4MtpDraft::_step(compute::CommandList &cmd, uint32_t token_id,
     if (auto s = _need(Qwen4TensorRole::mtp_fc_emb_norm, fc_emb_norm); !s.ok()) { return s; }
     if (auto s = _need(Qwen4TensorRole::mtp_fc_hidden, fc_hidden); !s.ok()) { return s; }
     if (auto s = _need(Qwen4TensorRole::mtp_fc_embedding, fc_embedding); !s.ok()) { return s; }
+    // Fail closed on the checkpoint layout. nextn.eh_proj is [H, 2H], so both
+    // halves are HxH: fc_embedding = eh_proj[:, 0:H] applied ONCE to e_norm,
+    // fc_hidden = eh_proj[:, H:2H] applied to EVERY stream's normalized hidden
+    // (llama.cpp src/models/qwen4exp.cpp:634-641). The old canonical manifest
+    // carried fc_hidden as [H, C*H] ("project the flat hidden once, then
+    // replicate"), which is a different function and must never be reinterpreted.
+    if (fc_hidden->rows != H || fc_hidden->cols != H)
+    {
+        return err_invalid(
+            "MTP fc_hidden must be [H, H] (the fc_hidden half of nextn.eh_proj [H, 2H]); "
+            "this checkpoint carries the pre-qwen4exp [H, C*H] shape whose "
+            "project-once-then-replicate dataflow is not the checkpoint's math",
+            "mtp_fc_hidden"
+        );
+    }
+    if (fc_embedding->rows != H || fc_embedding->cols != H)
+    {
+        return err_invalid("MTP fc_embedding must be [H, H]", "mtp_fc_embedding");
+    }
+    if (fc_hidden_norm->f32.size() < SW)
+    {
+        return err_invalid("MTP fc_hidden_norm must carry a [C*H] gamma", "mtp_fc_hidden_norm");
+    }
+    if (C > 8u)
+    {
+        // packed_gemv folds at most 8 rows (one per HC stream) per launch.
+        return err_invalid("MTP per-stream fc_hidden requires hc_streams <= 8", "hc_streams");
+    }
     {
         Status s = Status::success();
         QWEN4_BENCH_GPU_CALL(
             engine.bench_context(), stream, cmd, "mtp_fc_norm_project", kQwen4BenchGlobalLayer,
-            mtp_gemv_flops(H, SW) + mtp_gemv_flops(H, H),
-            mtp_gemv_bytes(*fc_hidden, H, SW) + mtp_gemv_bytes(*fc_embedding, H, H) +
+            mtp_gemv_flops(H, H) + static_cast<uint64_t>(C) * mtp_gemv_flops(H, H),
+            mtp_gemv_bytes(*fc_hidden, H, H) + mtp_gemv_bytes(*fc_embedding, H, H) +
                 4ull * SW * sizeof(float),
             s, [&]() -> Status {
-                if (auto st = _ops->hc_branch_rmsnorm(cmd, hidden_in, fc_hidden_norm->f32,
-                                                      _h_norm_buf, 1u, C, H, kQwen4NormEps,
-                                                      engine.norm_convention());
-                    !st.ok()) {
+                if (auto st = _hidden_norm(cmd, hidden_in, *fc_hidden_norm); !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _ops->hc_branch_rmsnorm(cmd, _emb_buf, fc_emb_norm->f32,
-                                                      _emb_norm_buf, 1u, 1u, H, kQwen4NormEps,
-                                                      engine.norm_convention());
-                    !st.ok()) {
+                if (auto st = _ops->hc_branch_rmsnorm(cmd, _emb_buf, fc_emb_norm->f32, _emb_norm_buf, 1u, 1u, H, kQwen4NormEps, engine.norm_convention());
+                    !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _project(cmd, _h_norm_buf, *fc_hidden, _fc_h_buf, H, SW);
-                    !st.ok()) {
+                if (auto st = _project(cmd, _emb_norm_buf, *fc_embedding, _fc_e_buf, H, H);
+                    !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _project(cmd, _emb_norm_buf, *fc_embedding, _fc_e_buf, H,
-                                       H);
-                    !st.ok()) {
+                // fc_hidden @ each stream's normalized hidden: the C rows of
+                // _h_norm_buf ([C, H] row-major) are the C stream slices, so one
+                // M = C packed_gemv is exactly the per-stream projection.
+                if (auto st = _ops->packed_gemv(cmd, _h_norm_buf, fc_hidden->data, _scales_or_dummy(*fc_hidden), _fc_h_buf, C, H, H);
+                    !st.ok())
+                {
                     return st;
                 }
-                const uint32_t total = C * H;
-                const uint32_t block = 128u;
-                cmd << _add_replicate_c(_fc_h_buf, _fc_e_buf, _x_mtp_buf.view(), C, H)
-                           .dispatch(((total + block - 1u) / block) * block);
-                return Status::success();
-            }());
+                return _ops->mtp_fc_combine(cmd, _fc_h_buf, _fc_e_buf, _x_mtp_buf, 1u, C, H);
+            }()
+        );
         if (!s.ok()) { return s; }
     }
 
     // ---- (7) MTP attention HC pre-mix -> 1-layer QSA -> post-inject ----------
-    if (auto s = _hc_pre_mix(cmd, Qwen4TensorRole::mtp_attn_hc_norm,
-                             Qwen4TensorRole::mtp_attn_hc_down, Qwen4TensorRole::mtp_attn_hc_up,
-                             Qwen4TensorRole::mtp_attn_hc_inject);
-        !s.ok()) {
+    if (auto s = _hc_pre_mix(cmd, Qwen4TensorRole::mtp_attn_hc_norm, Qwen4TensorRole::mtp_attn_hc_down, Qwen4TensorRole::mtp_attn_hc_up, Qwen4TensorRole::mtp_attn_hc_inject);
+        !s.ok())
+    {
         return s;
     }
     if (auto s = _qsa_block(cmd, pos); !s.ok()) { return s; }
-    if (auto s = _ops->hc_post_inject(cmd, _x_mtp_buf.view(), _block_out_buf.view(),
-                                      _hc_inj_buf.view(), 1u, C, H);
-        !s.ok()) {
+    if (auto s = _ops->hc_post_inject(cmd, _x_mtp_buf.view(), _block_out_buf.view(), _hc_inj_buf.view(), 1u, C, H);
+        !s.ok())
+    {
         return s;
     }
 
     // ---- (8) MTP MoE HC pre-mix -> router + shared + routed waves -> inject ---
-    if (auto s = _hc_pre_mix(cmd, Qwen4TensorRole::mtp_moe_hc_norm,
-                             Qwen4TensorRole::mtp_moe_hc_down, Qwen4TensorRole::mtp_moe_hc_up,
-                             Qwen4TensorRole::mtp_moe_hc_inject);
-        !s.ok()) {
+    if (auto s = _hc_pre_mix(cmd, Qwen4TensorRole::mtp_moe_hc_norm, Qwen4TensorRole::mtp_moe_hc_down, Qwen4TensorRole::mtp_moe_hc_up, Qwen4TensorRole::mtp_moe_hc_inject);
+        !s.ok())
+    {
         return s;
     }
     if (auto s = _moe_block(cmd); !s.ok()) { return s; }
-    if (auto s = _ops->hc_post_inject(cmd, _x_mtp_buf.view(), _block_out_buf.view(),
-                                      _hc_inj_buf.view(), 1u, C, H);
-        !s.ok()) {
+    if (auto s = _ops->hc_post_inject(cmd, _x_mtp_buf.view(), _block_out_buf.view(), _hc_inj_buf.view(), 1u, C, H);
+        !s.ok())
+    {
         return s;
     }
 
     // ---- (9) export X_mtp for the next draft step -----------------------------
-    if (out_hidden_sw) {
+    if (out_hidden_sw)
+    {
         cmd << out_hidden_sw.subview(0u, SW).copy_from(_x_mtp_buf.view());
     }
 
     // ---- (10) MTP final HC mixer + shared untied LM head ----------------------
-    if (out_logits != nullptr) {
+    if (out_logits != nullptr)
+    {
         const Qwen4PersistentTensor *final_norm = nullptr;
         const Qwen4PersistentTensor *final_down = nullptr;
         const Qwen4PersistentTensor *final_up = nullptr;
@@ -505,37 +672,39 @@ Status Qwen4MtpDraft::_step(compute::CommandList &cmd, uint32_t token_id,
             mtp_gemv_bytes(*final_down, B, SW) + mtp_gemv_bytes(*final_up, SW, B) +
                 mtp_gemv_bytes(*lm_head, g.vocab_size, H),
             s, [&]() -> Status {
-                if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), final_norm->f32,
-                                                      _norm_x_buf, 1u, C, H, kQwen4NormEps,
-                                                      engine.norm_convention());
-                    !st.ok()) {
+                if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), final_norm->f32, _norm_x_buf, 1u, C, H, kQwen4NormEps, engine.norm_convention());
+                    !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _project(cmd, _norm_x_buf, *final_down, _hc_r_buf, B,
-                                       SW);
-                    !st.ok()) {
+                if (auto st = _project(cmd, _norm_x_buf, *final_down, _hc_r_buf, B, SW);
+                    !st.ok())
+                {
                     return st;
                 }
                 if (auto st = _ops->hc_silu_scale(cmd, _hc_r_buf, _hc_r_buf, 1u, B, C);
-                    !st.ok()) {
+                    !st.ok())
+                {
                     return st;
                 }
                 if (auto st = _project(cmd, _hc_r_buf, *final_up, _hc_up_buf, SW, B);
-                    !st.ok()) {
+                    !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _ops->hc_gate_mix_avg(cmd, _norm_x_buf, _hc_up_buf,
-                                                    _final_h_buf, 1u, C, H);
-                    !st.ok()) {
+                if (auto st = _ops->hc_gate_mix_avg(cmd, _norm_x_buf, _hc_up_buf, _final_h_buf, 1u, C, H);
+                    !st.ok())
+                {
                     return st;
                 }
-                return _project(cmd, _final_h_buf, *lm_head, _logits_dev.view(),
-                                g.vocab_size, H);
-            }());
+                return _project(cmd, _final_h_buf, *lm_head, _logits_dev.view(), g.vocab_size, H);
+            }()
+        );
         if (!s.ok()) { return s; }
         luisa::vector_resize(*out_logits, g.vocab_size);
         cmd << _logits_dev.view().copy_to(
-            luisa::span<float>{out_logits->data(), g.vocab_size});
+            luisa::span<float>{ out_logits->data(), g.vocab_size }
+        );
     }
 
     // ---- (11) commit the draft QSA bookkeeping (AFTER every cache read) -------
@@ -543,9 +712,8 @@ Status Qwen4MtpDraft::_step(compute::CommandList &cmd, uint32_t token_id,
     return Status::success();
 }
 
-Status Qwen4MtpDraft::_hc_pre_mix(compute::CommandList &cmd, Qwen4TensorRole norm_role,
-                                  Qwen4TensorRole down_role, Qwen4TensorRole up_role,
-                                  Qwen4TensorRole inject_role) noexcept {
+Status Qwen4MtpDraft::_hc_pre_mix(compute::CommandList& cmd, Qwen4TensorRole norm_role, Qwen4TensorRole down_role, Qwen4TensorRole up_role, Qwen4TensorRole inject_role) noexcept
+{
     auto &engine = *_engine;
     const auto &g = engine.geometry();
     const uint32_t SW = g.stream_width();
@@ -567,39 +735,44 @@ Status Qwen4MtpDraft::_hc_pre_mix(compute::CommandList &cmd, Qwen4TensorRole nor
         mtp_gemv_bytes(*down, B, SW) + mtp_gemv_bytes(*up, SW, B) +
             mtp_gemv_bytes(*inject, C, SW) + 3ull * SW * sizeof(float),
         s, [&]() -> Status {
-            if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), norm->f32,
-                                                  _norm_x_buf, 1u, C, H, kQwen4NormEps,
-                                                  engine.norm_convention());
-                !st.ok()) {
+            if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), norm->f32, _norm_x_buf, 1u, C, H, kQwen4NormEps, engine.norm_convention());
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _project(cmd, _norm_x_buf, *down, _hc_r_buf, B, SW);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _ops->hc_silu_scale(cmd, _hc_r_buf, _hc_r_buf, 1u, B, C);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _project(cmd, _hc_r_buf, *up, _hc_up_buf, SW, B);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
-            if (auto st = _ops->hc_gate_mix_avg(cmd, _norm_x_buf, _hc_up_buf,
-                                                _block_in_buf.view(), 1u, C, H);
-                !st.ok()) {
+            if (auto st = _ops->hc_gate_mix_avg(cmd, _norm_x_buf, _hc_up_buf, _block_in_buf.view(), 1u, C, H);
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _project(cmd, _norm_x_buf, *inject, _hc_inj_raw_buf, C, SW);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             return _ops->hc_scale_sigmoid2(cmd, _hc_inj_raw_buf, _hc_inj_buf.view(), 1u, C);
-        }());
+        }()
+    );
     return s;
 }
 
-Status Qwen4MtpDraft::_qsa_block(compute::CommandList &cmd, uint32_t pos) noexcept {
+Status Qwen4MtpDraft::_qsa_block(compute::CommandList& cmd, uint32_t pos) noexcept
+{
     auto &engine = *_engine;
     const auto &g = engine.geometry();
     const uint32_t H = g.hidden_size;
@@ -636,19 +809,23 @@ Status Qwen4MtpDraft::_qsa_block(compute::CommandList &cmd, uint32_t pos) noexce
             mtp_gemv_bytes(*v_proj, kv_dim, H) + mtp_gemv_bytes(*idx_proj, idx_dim, H),
         s, [&]() -> Status {
             if (auto st = _project(cmd, x_in, *q_gate_proj, _qsa_q_gate_buf, 2u * q_dim, H);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _project(cmd, x_in, *k_proj, _qsa_k_raw_buf, kv_dim, H);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _project(cmd, x_in, *v_proj, _qsa_v_in_buf, kv_dim, H);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _project(cmd, x_in, *idx_proj, _qsa_idx_qk_buf, idx_dim, H);
-                !st.ok()) {
+                !st.ok())
+            {
                 return st;
             }
             if (auto st = _ops->qsa_prepare_qkv_idx(
@@ -657,13 +834,15 @@ Status Qwen4MtpDraft::_qsa_block(compute::CommandList &cmd, uint32_t pos) noexce
                     _qsa_gate_buf, _qsa_k_rot_buf, _qsa_idx_q_buf,
                     _qsa_idx_raw_k_buf, 1u, pos, g.qsa_q_heads, g.qsa_kv_heads,
                     g.qsa_head_dim, g.qsa_idx_q_heads, g.qsa_idx_head_dim, g.qsa_rope_dims,
-                    kQwen4RopeTheta, kQwen4NormEps, engine.norm_convention());
-                !st.ok()) {
+                    kQwen4RopeTheta, kQwen4NormEps, engine.norm_convention()
+                );
+                !st.ok())
+            {
                 return st;
             }
-            return _ops->qsa_kv_append(cmd, _qsa_k_rot_buf, _qsa_v_in_buf,
-                                       *_qsa_cache, 0u, pos, 1u);
-        }());
+            return _ops->qsa_kv_append(cmd, _qsa_k_rot_buf, _qsa_v_in_buf, *_qsa_cache, 0u, pos, 1u);
+        }()
+    );
     if (!s.ok()) { return s; }
     const uint32_t num_blocks = (pos + 1u) / g.qsa_block_size;
     QWEN4_BENCH_GPU_CALL(
@@ -671,39 +850,28 @@ Status Qwen4MtpDraft::_qsa_block(compute::CommandList &cmd, uint32_t pos) noexce
         2ull * num_blocks * g.qsa_idx_q_heads * g.qsa_idx_head_dim,
         (static_cast<uint64_t>(num_blocks) * g.qsa_idx_head_dim + idx_q_dim) * sizeof(float), s,
         [&]() -> Status {
-            if (auto st = _ops->qsa_idx_compress_groups(cmd, _qsa_idx_raw_k_buf, *_qsa_cache,
-                                                        0u, idx_k_norm->f32, 1u, g.qsa_rope_dims,
-                                                        kQwen4RopeTheta, kQwen4NormEps,
-                                                        engine.norm_convention());
-                !st.ok()) {
+            if (auto st = _ops->qsa_idx_compress_groups(cmd, _qsa_idx_raw_k_buf, *_qsa_cache, 0u, idx_k_norm->f32, 1u, g.qsa_rope_dims, kQwen4RopeTheta, kQwen4NormEps, engine.norm_convention());
+                !st.ok())
+            {
                 return st;
             }
             return _ops->qsa_idx_score_and_topk(
                 cmd, _qsa_idx_q_buf, _qsa_cache->compressed_k_view(0u),
                 _qsa_scores_scratch, _qsa_selected_buf, 1u, pos, num_blocks,
                 g.qsa_block_size, g.qsa_top_k_blocks, g.qsa_idx_q_heads, g.qsa_idx_head_dim,
-                _qsa_row_stride);
-        }());
+                _qsa_row_stride
+            );
+        }()
+    );
     if (!s.ok()) { return s; }
-    QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_sparse_attn",
-                         kQwen4BenchGlobalLayer,
-                         4ull * std::min(pos + 1u, _qsa_max_selected) * q_dim,
-                         3ull * q_dim * sizeof(float), s,
-                         _ops->qsa_sparse_attn(cmd, _qsa_q_buf, _qsa_gate_buf,
-                                               *_qsa_cache, 0u, _qsa_selected_buf,
-                                               _qsa_attn_out, 1u, g.qsa_q_heads,
-                                               g.qsa_kv_heads, g.qsa_head_dim, _qsa_max_selected,
-                                               _qsa_row_stride));
+    QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_sparse_attn", kQwen4BenchGlobalLayer, 4ull * std::min(pos + 1u, _qsa_max_selected) * q_dim, 3ull * q_dim * sizeof(float), s, _ops->qsa_sparse_attn(cmd, _qsa_q_buf, _qsa_gate_buf, *_qsa_cache, 0u, _qsa_selected_buf, _qsa_attn_out, 1u, g.qsa_q_heads, g.qsa_kv_heads, g.qsa_head_dim, _qsa_max_selected, _qsa_row_stride));
     if (!s.ok()) { return s; }
-    QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_o_proj",
-                         kQwen4BenchGlobalLayer, mtp_gemv_flops(H, q_dim),
-                         mtp_gemv_bytes(*o_proj, H, q_dim), s,
-                         _project(cmd, _qsa_attn_out, *o_proj, _block_out_buf.view(), H,
-                                  q_dim));
+    QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_o_proj", kQwen4BenchGlobalLayer, mtp_gemv_flops(H, q_dim), mtp_gemv_bytes(*o_proj, H, q_dim), s, _project(cmd, _qsa_attn_out, *o_proj, _block_out_buf.view(), H, q_dim));
     return s;
 }
 
-Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
+Status Qwen4MtpDraft::_moe_block(compute::CommandList& cmd) noexcept
+{
     auto &engine = *_engine;
     auto &stream = engine.stream();
     const auto &g = engine.geometry();
@@ -721,7 +889,8 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
     if (auto s = _need(Qwen4TensorRole::mtp_moe_shared_gate_proj, shared_gate); !s.ok()) { return s; }
     if (auto s = _need(Qwen4TensorRole::mtp_moe_shared_up_proj, shared_up); !s.ok()) { return s; }
     if (auto s = _need(Qwen4TensorRole::mtp_moe_shared_down_proj, shared_down); !s.ok()) { return s; }
-    if (auto s = _need(Qwen4TensorRole::mtp_moe_shared_expert_gate, shared_gate_w); !s.ok()) {
+    if (auto s = _need(Qwen4TensorRole::mtp_moe_shared_expert_gate, shared_gate_w); !s.ok())
+    {
         return s;
     }
 
@@ -729,17 +898,13 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
     // ---- router -----------------------------------------------------------------
     {
         Status s = Status::success();
-        QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_router",
-                             kQwen4BenchGlobalLayer, mtp_gemv_flops(E, H),
-                             mtp_gemv_bytes(*router, E, H), s, [&]() -> Status {
-                                 if (auto st = _project(cmd, x_in, *router, _router_logits, E,
-                                                        H);
-                                     !st.ok()) {
+        QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_router", kQwen4BenchGlobalLayer, mtp_gemv_flops(E, H), mtp_gemv_bytes(*router, E, H), s, [&]() -> Status {
+            if (auto st = _project(cmd, x_in, *router, _router_logits, E, H);
+                !st.ok())
+            {
                                      return st;
                                  }
-                                 return _ops->moe_router_topk(cmd, _router_logits,
-                                                              _router_indices,
-                                                              _router_weights, 1u, E, K);
+            return _ops->moe_router_topk(cmd, _router_logits, _router_indices, _router_weights, 1u, E, K);
                              }());
         if (!s.ok()) { return s; }
     }
@@ -753,31 +918,34 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
                 mtp_gemv_bytes(*shared_down, H, Is) + mtp_gemv_bytes(*shared_gate_w, 1u, H),
             s, [&]() -> Status {
                 if (auto st = _project(cmd, x_in, *shared_gate, _shared_gate_buf, Is, H);
-                    !st.ok()) {
+                    !st.ok())
+                {
                     return st;
                 }
                 if (auto st = _project(cmd, x_in, *shared_up, _shared_up_buf, Is, H);
-                    !st.ok()) {
+                    !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _ops->swiglu_split(cmd, _shared_gate_buf,
-                                                 _shared_up_buf, _shared_act_buf, 1u,
-                                                 Is);
-                    !st.ok()) {
+                if (auto st = _ops->swiglu_split(cmd, _shared_gate_buf, _shared_up_buf, _shared_act_buf, 1u, Is);
+                    !st.ok())
+                {
                     return st;
                 }
-                if (auto st = _project(cmd, _shared_act_buf, *shared_down,
-                                       _shared_out, H, Is);
-                    !st.ok()) {
+                if (auto st = _project(cmd, _shared_act_buf, *shared_down, _shared_out, H, Is);
+                    !st.ok())
+                {
                     return st;
                 }
                 return _project(cmd, x_in, *shared_gate_w, _shared_gate_logit, 1u, H);
-            }());
+            }()
+        );
         if (!s.ok()) { return s; }
     }
     // ---- download the compact routing result (K * 4 bytes) -------------------------
     cmd << _router_indices.copy_to(
-        luisa::span<uint32_t>{_host_router_indices.data(), K});
+        luisa::span<uint32_t>{ _host_router_indices.data(), K }
+    );
     stream << cmd.commit() << compute::synchronize();
     cmd.clear();
 
@@ -787,17 +955,19 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
     // (luisa::vector_resize sizes without zero-initializing).
     luisa::vector_resize(_host_expert_counts, E);
     std::fill(_host_expert_counts.begin(), _host_expert_counts.end(), 0u);
-    for (uint32_t i = 0u; i < K; ++i) {
+    for (uint32_t i = 0u; i < K; ++i)
+    {
         const uint32_t e = _host_router_indices[i];
-        if (e >= E) {
-            return err_internal("MTP router produced an out-of-range expert id",
-                                "moe_router_topk");
+        if (e >= E)
+        {
+            return err_internal("MTP router produced an out-of-range expert id", "moe_router_topk");
         }
         ++_host_expert_counts[e];
     }
     auto &unique_experts = _host_unique_experts;
     unique_experts.clear();
-    for (uint32_t e = 0u; e < E; ++e) {
+    for (uint32_t e = 0u; e < E; ++e)
+    {
         if (_host_expert_counts[e] != 0u) { unique_experts.emplace_back(e); }
     }
     std::stable_sort(unique_experts.begin(), unique_experts.end(), [&](uint32_t a, uint32_t b) {
@@ -808,7 +978,8 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
 
     const uint32_t W = std::max<uint32_t>(1u, engine.weights()->max_wave_experts());
     uint32_t wave_idx = 0u;
-    for (size_t wave_begin = 0u; wave_begin < unique_experts.size(); wave_begin += W, ++wave_idx) {
+    for (size_t wave_begin = 0u; wave_begin < unique_experts.size(); wave_begin += W, ++wave_idx)
+    {
         const size_t wave_end = std::min(unique_experts.size(), wave_begin + W);
         const luisa::span<const uint32_t> wave_ids{unique_experts.data() + wave_begin,
                                                    wave_end - wave_begin};
@@ -820,19 +991,20 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
         const double prepare_ms = prepare_clock.toc();
         if (!guard_res.ok()) { return std::move(guard_res.status); }
         auto guard = std::move(*guard_res.value);
-        QWEN4_BENCH_OFFLOAD_SAMPLE(engine.bench_context(), 0u, true, wave_idx, guard.cache_hits(),
-                                   guard.cache_misses(), guard.evictions_delta(),
-                                   guard.upload_bytes_delta(), prepare_ms);
+        QWEN4_BENCH_OFFLOAD_SAMPLE(engine.bench_context(), 0u, true, wave_idx, guard.cache_hits(), guard.cache_misses(), guard.evictions_delta(), guard.upload_bytes_delta(), prepare_ms);
 
         // Grouped permutation of this wave (assignments sorted by expert).
         _host_wave_token_perm.clear();
         _host_wave_slot_ids.clear();
         _host_expert_offset.clear();
-        for (const auto &view : guard.views()) {
+        for (const auto& view : guard.views())
+        {
             _host_expert_offset.emplace_back(static_cast<uint32_t>(_host_wave_token_perm.size()));
             const uint32_t e = view.expert_id;
-            for (uint32_t k = 0u; k < K; ++k) {
-                if (_host_router_indices[k] == e) {
+            for (uint32_t k = 0u; k < K; ++k)
+            {
+                if (_host_router_indices[k] == e)
+                {
                     _host_wave_token_perm.emplace_back(0u);
                     _host_wave_slot_ids.emplace_back(k);
                 }
@@ -844,10 +1016,9 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
                    .copy_from(luisa::span<const uint32_t>{_host_wave_token_perm.data(), assignments})
             << _wave_slot_ids_dev.subview(0u, assignments)
                    .copy_from(luisa::span<const uint32_t>{_host_wave_slot_ids.data(), assignments});
-        if (auto s = _ops->moe_gather_tokens(cmd, x_in, _wave_token_perm_dev.subview(0u, assignments),
-                                             _moe_x_grouped.subview(0u, static_cast<size_t>(assignments) * H),
-                                             assignments, H);
-            !s.ok()) {
+        if (auto s = _ops->moe_gather_tokens(cmd, x_in, _wave_token_perm_dev.subview(0u, assignments), _moe_x_grouped.subview(0u, static_cast<size_t>(assignments) * H), assignments, H);
+            !s.ok())
+        {
             return s;
         }
         const auto &views = guard.views();
@@ -857,23 +1028,24 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
             static_cast<uint64_t>(assignments) * (2ull * I * H + H * I) * 2ull,
             static_cast<uint64_t>(assignments) * 2ull * H * sizeof(float), wave_s,
             [&]() -> Status {
-                for (size_t vi = 0u; vi < views.size(); ++vi) {
+                for (size_t vi = 0u; vi < views.size(); ++vi)
+                {
                     const uint32_t offset = _host_expert_offset[vi];
                     const uint32_t count =
                         (vi + 1u < views.size() ? _host_expert_offset[vi + 1u] : assignments) - offset;
                     if (count == 0u) { continue; }
                     if (auto st = _ops->moe_expert_forward(
                             cmd,
-                            _moe_x_grouped.subview(static_cast<size_t>(offset) * H,
-                                                   static_cast<size_t>(count) * H),
+                            _moe_x_grouped.subview(static_cast<size_t>(offset) * H, static_cast<size_t>(count) * H),
                             views[vi].gate_up, _view_or_dummy(views[vi].scales_gate_up),
                             views[vi].down, _view_or_dummy(views[vi].scales_down),
                             _moe_gate_up_scratch.subview(0u, static_cast<size_t>(count) * 2u * I),
                             _moe_act_scratch.subview(0u, static_cast<size_t>(count) * I),
-                            _moe_y_grouped.subview(static_cast<size_t>(offset) * H,
-                                                   static_cast<size_t>(count) * H),
-                            count, H, I);
-                        !st.ok()) {
+                            _moe_y_grouped.subview(static_cast<size_t>(offset) * H, static_cast<size_t>(count) * H),
+                            count, H, I
+                        );
+                        !st.ok())
+                    {
                         return st;
                     }
                 }
@@ -881,13 +1053,17 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
                     cmd, _moe_y_grouped.subview(0u, static_cast<size_t>(assignments) * H),
                     _wave_token_perm_dev.subview(0u, assignments),
                     _wave_slot_ids_dev.subview(0u, assignments), _moe_slot_outs, assignments,
-                    H, K);
-            }());
+                    H, K
+                );
+            }()
+        );
         if (!wave_s.ok()) { return wave_s; }
         // CRITICAL WAVE INVARIANT (Plan 01 section 3.4): the wave's commands
         // are submitted BEFORE the ExpertWaveGuard is destroyed.
-        if (!cmd.empty()) {
-            if (wave_end == unique_experts.size()) {
+        if (!cmd.empty())
+        {
+            if (wave_end == unique_experts.size())
+            {
                 // LAST wave of the step: submit WITHOUT draining the pipeline.
                 // The stream is in-order, so every queued command (including
                 // this wave's pinned-expert reads) still completes before
@@ -896,7 +1072,9 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
                 // _host_wave_* is not overwritten before the next step's router
                 // D2H synchronize, so the async permutation uploads stay alive.
                 stream << cmd.commit();
-            } else {
+            }
+            else
+            {
                 // Every non-last wave keeps the full drain: its host
                 // permutation staging is overwritten immediately below.
                 stream << cmd.commit() << compute::synchronize();
@@ -905,43 +1083,41 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList &cmd) noexcept {
         }
     }
     // Dynamic importance EMA update AFTER the draft layer's waves (Rule 1).
-    if (auto s = engine.weights()->record_router_hits(0u, true, unique_experts); !s.ok()) {
+    if (auto s = engine.weights()->record_router_hits(0u, true, unique_experts); !s.ok())
+    {
         return s;
     }
 
     // ---- deterministic K-slot reduction + shared expert ------------------------------
     Status red_s = Status::success();
-    QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_reduce_add_shared",
-                         kQwen4BenchGlobalLayer, static_cast<uint64_t>(H) * (2ull * K + 3ull),
-                         static_cast<uint64_t>(H) * (K + 2ull) * sizeof(float), red_s,
-                         _ops->moe_reduce_add_shared(cmd, _moe_slot_outs,
-                                                     _router_weights, _shared_out,
-                                                     _shared_gate_logit,
-                                                     _block_out_buf.view(), 1u, K, H));
+    QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_reduce_add_shared", kQwen4BenchGlobalLayer, static_cast<uint64_t>(H) * (2ull * K + 3ull), static_cast<uint64_t>(H) * (K + 2ull) * sizeof(float), red_s, _ops->moe_reduce_add_shared(cmd, _moe_slot_outs, _router_weights, _shared_out, _shared_gate_logit, _block_out_buf.view(), 1u, K, H));
     return red_s;
 }
 
 // ===========================================================================
 // Qwen4MtpExecutor
 // ===========================================================================
-Result<Qwen4MtpExecutor::Ptr> Qwen4MtpExecutor::create(Qwen4Engine &engine,
-                                                       const Qwen4MtpConfig &cfg) noexcept {
+Result<Qwen4MtpExecutor::Ptr> Qwen4MtpExecutor::create(Qwen4Engine& engine, const Qwen4MtpConfig& cfg) noexcept
+{
     using R = Result<Ptr>;
-    if (!engine.info().enable_mtp) {
+    if (!engine.info().enable_mtp)
+    {
         return R::failure(err_invalid(
             "Qwen4MtpExecutor requires an engine created with enable_mtp == true (Rule 3: the "
             "disabled path allocates zero MTP state)",
-            "enable_mtp"));
+            "enable_mtp"
+        ));
     }
-    if (cfg.draft_depth == 0u || cfg.draft_depth + 1u > engine.max_prefill_chunk()) {
-        return R::failure(err_invalid("draft_depth must be in [1, max_prefill_chunk - 1]",
-                                      "draft_depth"));
+    if (cfg.draft_depth == 0u || cfg.draft_depth + 1u > engine.max_prefill_chunk())
+    {
+        return R::failure(err_invalid("draft_depth must be in [1, max_prefill_chunk - 1]", "draft_depth"));
     }
-    if (cfg.draft_depth > kQwen4MtpSingleStepDrawSlot) {
-        return R::failure(err_invalid("draft_depth exceeds the draw-identity stride",
-                                      "draft_depth"));
+    if (cfg.draft_depth > kQwen4MtpSingleStepDrawSlot)
+    {
+        return R::failure(err_invalid("draft_depth exceeds the draw-identity stride", "draft_depth"));
     }
-    if (auto s = luisa::qwen::validate_qwen_sample_options(cfg.sample_options); !s.ok()) {
+    if (auto s = luisa::qwen::validate_qwen_sample_options(cfg.sample_options); !s.ok())
+    {
         return R::failure(std::move(s));
     }
 
@@ -951,7 +1127,8 @@ Result<Qwen4MtpExecutor::Ptr> Qwen4MtpExecutor::create(Qwen4Engine &engine,
     if (!draft.ok()) { return R::failure(std::move(draft.status)); }
     exec->_draft = std::move(*draft.value);
     if (auto s = engine.state()->allocate_snapshot(engine.device(), exec->_target_snapshot);
-        !s.ok()) {
+        !s.ok())
+    {
         return R::failure(std::move(s));
     }
 
@@ -962,9 +1139,9 @@ Result<Qwen4MtpExecutor::Ptr> Qwen4MtpExecutor::create(Qwen4Engine &engine,
     uint64_t scratch_bytes = 0u;
     const auto alloc = [&](compute::Buffer<float> &buf, uint64_t n) -> Status {
         buf = engine.device().create_buffer<float>(static_cast<size_t>(std::max<uint64_t>(n, 1u)));
-        if (!buf) {
-            return Status::error(StatusCode::out_of_memory,
-                                 "MTP executor scratch allocation failed", "buffer<float>");
+        if (!buf)
+        {
+            return Status::error(StatusCode::out_of_memory, "MTP executor scratch allocation failed", "buffer<float>");
         }
         scratch_bytes += static_cast<uint64_t>(buf.size()) * sizeof(float);
         return Status::success();
@@ -995,17 +1172,20 @@ Result<Qwen4MtpExecutor::Ptr> Qwen4MtpExecutor::create(Qwen4Engine &engine,
 
 Qwen4MtpExecutor::~Qwen4MtpExecutor() noexcept { _engine.set_mtp_state_bytes(0u); }
 
-Status Qwen4MtpExecutor::_poison(Status s) noexcept {
+Status Qwen4MtpExecutor::_poison(Status s) noexcept
+{
     _has_session = false;
     return s;
 }
 
-Status Qwen4MtpExecutor::prefill(luisa::span<const uint32_t> prompt_tokens,
-                                 uint32_t &first_token_out) noexcept {
-    if (prompt_tokens.empty()) {
+Status Qwen4MtpExecutor::prefill(luisa::span<const uint32_t> prompt_tokens, uint32_t& first_token_out) noexcept
+{
+    if (prompt_tokens.empty())
+    {
         return err_invalid("prefill requires at least one token", "prompt_tokens");
     }
-    if (prompt_tokens.size() > _engine.max_context()) {
+    if (prompt_tokens.size() > _engine.max_context())
+    {
         return err_invalid("prompt exceeds max_context", "prompt_tokens");
     }
     if (auto s = _engine.reset(); !s.ok()) { return s; }
@@ -1018,7 +1198,8 @@ Status Qwen4MtpExecutor::prefill(luisa::span<const uint32_t> prompt_tokens,
 
     luisa::vector<float> logits;
     if (auto s = _engine.prefill(prompt_tokens, &logits, _prefill_hidden_scratch.view());
-        !s.ok()) {
+        !s.ok())
+    {
         return s;
     }
     // Keep the LAST prompt row's pre-final-mixer hidden as the pending hidden.
@@ -1032,7 +1213,8 @@ Status Qwen4MtpExecutor::prefill(luisa::span<const uint32_t> prompt_tokens,
         // next consumer is the round's draft step, which submits on this very
         // stream.
         cmd << _pending_hidden_buf.view().copy_from(
-            _prefill_hidden_scratch.view(static_cast<size_t>(t_last - 1u) * SW, SW));
+            _prefill_hidden_scratch.view(static_cast<size_t>(t_last - 1u) * SW, SW)
+        );
         _engine.stream() << cmd.commit();
     }
     auto first = _engine.sample_next_token(logits, _cfg.sample_options, 0u);
@@ -1043,13 +1225,16 @@ Status Qwen4MtpExecutor::prefill(luisa::span<const uint32_t> prompt_tokens,
     return Status::success();
 }
 
-Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
+Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept
+{
     using R = Result<Qwen4MtpRoundResult>;
-    if (!_has_session) {
+    if (!_has_session)
+    {
         return R::failure(err_invalid(
             "step_round requires a live session (call prefill first; a poisoned session cannot "
             "continue)",
-            "session"));
+            "session"
+        ));
     }
     auto &engine = _engine;
     auto &state = *engine.state();
@@ -1058,12 +1243,13 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     const uint32_t SW = g.stream_width();
     const uint32_t pos0 = state.pos();
     const uint32_t max_context = engine.max_context();
-    if (_pending_token >= vocab) {
+    if (_pending_token >= vocab)
+    {
         return R::failure(err_internal("pending token id outside the vocabulary", "pending"));
     }
-    if (pos0 + 1u > max_context) {
-        return R::failure(err_invalid("context exhausted: no room for the pending token",
-                                      "max_context"));
+    if (pos0 + 1u > max_context)
+    {
+        return R::failure(err_invalid("context exhausted: no room for the pending token", "max_context"));
     }
     const uint32_t room = max_context - pos0 - 1u;
     const uint32_t K = std::min(_cfg.draft_depth, room);
@@ -1071,13 +1257,16 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     Qwen4MtpRoundResult result;
 
     // ---- degraded single-step path (no room for even one draft) ----------------
-    if (K == 0u) {
+    if (K == 0u)
+    {
         luisa::vector<float> logits;
-        if (auto s = engine.decode(_pending_token, &logits); !s.ok()) {
+        if (auto s = engine.decode(_pending_token, &logits); !s.ok())
+        {
             return R::failure(_poison(std::move(s)));
         }
         auto bonus = engine.sample_next_token(
-            logits, _cfg.sample_options, _round_idx * kQwen4MtpDrawStride + kQwen4MtpSingleStepDrawSlot);
+            logits, _cfg.sample_options, _round_idx * kQwen4MtpDrawStride + kQwen4MtpSingleStepDrawSlot
+        );
         if (!bonus.ok()) { return R::failure(_poison(std::move(bonus.status))); }
         result.emitted_tokens.push_back(*bonus.value);
         result.drafted = 0u;
@@ -1095,7 +1284,8 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     {
         compute::CommandList cmd{};
         if (auto s = _draft->capture_snapshot(cmd); !s.ok()) { return R::failure(std::move(s)); }
-        if (auto s = state.capture_snapshot(cmd, _target_snapshot); !s.ok()) {
+        if (auto s = state.capture_snapshot(cmd, _target_snapshot); !s.ok())
+        {
             return R::failure(std::move(s));
         }
         // Preserve the current pending hidden for the teacher-forced replay.
@@ -1115,42 +1305,45 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     // and the session usable.
     const auto restore_draft_quiet = [&]() noexcept {
         compute::CommandList rcmd{};
-        if (_draft->restore_snapshot(rcmd).ok() && !rcmd.empty()) {
+        if (_draft->restore_snapshot(rcmd).ok() && !rcmd.empty())
+        {
             engine.stream() << rcmd.commit() << compute::synchronize();
         }
     };
     uint32_t tok = _pending_token;
-    for (uint32_t j = 0u; j < K; ++j) {
+    for (uint32_t j = 0u; j < K; ++j)
+    {
         const auto hidden_in =
             (j == 0u) ? _pending_hidden_buf.view() : _draft_chain_buf.view();
-        if (auto s = _draft->step_draft(tok, hidden_in, _mtp_pos + j, _draft_chain_buf.view(),
-                                        _draft_step_logits);
-            !s.ok()) {
+        if (auto s = _draft->step_draft(tok, hidden_in, _mtp_pos + j, _draft_chain_buf.view(), _draft_step_logits);
+            !s.ok())
+        {
             QWEN4_BENCH_PHASE_END(engine.bench_context());
             restore_draft_quiet();
             return R::failure(std::move(s));
         }
         auto sampled = engine.sample_next_token(
-            _draft_step_logits, _cfg.sample_options, _round_idx * kQwen4MtpDrawStride + j);
-        if (!sampled.ok()) {
+            _draft_step_logits, _cfg.sample_options, _round_idx * kQwen4MtpDrawStride + j
+        );
+        if (!sampled.ok())
+        {
             QWEN4_BENCH_PHASE_END(engine.bench_context());
             restore_draft_quiet();
             return R::failure(std::move(sampled.status));
         }
         uint32_t d = *sampled.value;
-        if (_override_fn != nullptr) {
-            _override_fn(_override_ctx, j, d,
-                         luisa::span<float>{_draft_step_logits.data(), _draft_step_logits.size()});
+        if (_override_fn != nullptr)
+        {
+            _override_fn(_override_ctx, j, d, luisa::span<float>{ _draft_step_logits.data(), _draft_step_logits.size() });
         }
-        if (d >= vocab) {
+        if (d >= vocab)
+        {
             QWEN4_BENCH_PHASE_END(engine.bench_context());
             restore_draft_quiet();
-            return R::failure(err_invalid("draft override produced an out-of-vocabulary token",
-                                          "draft_override"));
+            return R::failure(err_invalid("draft override produced an out-of-vocabulary token", "draft_override"));
         }
         _draft_tokens[j] = d;
-        std::memcpy(_host_draft_logits.data() + static_cast<size_t>(j) * vocab,
-                    _draft_step_logits.data(), static_cast<size_t>(vocab) * sizeof(float));
+        std::memcpy(_host_draft_logits.data() + static_cast<size_t>(j) * vocab, _draft_step_logits.data(), static_cast<size_t>(vocab) * sizeof(float));
         tok = d;
     }
     result.draft_ms = draft_clock.toc();
@@ -1160,7 +1353,10 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     luisa::Clock verify_clock;
     verify_clock.tic();
     _verify_tokens[0] = _pending_token;
-    for (uint32_t j = 0u; j < K; ++j) { _verify_tokens[j + 1u] = _draft_tokens[j]; }
+    for (uint32_t j = 0u; j < K; ++j)
+    {
+        _verify_tokens[j + 1u] = _draft_tokens[j];
+    }
     Qwen4ForwardOptions fwd;
     fwd.compute_logits = true;
     fwd.all_row_logits = true;
@@ -1170,8 +1366,10 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     fwd.bench_step_idx = _round_idx;
     if (auto s = engine.forward_tokens(
             luisa::span<const uint32_t>{_verify_tokens.data(), K + 1u}, fwd,
-            &_host_verify_logits);
-        !s.ok()) {
+            &_host_verify_logits
+        );
+        !s.ok())
+    {
         return R::failure(_poison(std::move(s)));
     }
     result.verify_ms = verify_clock.toc();
@@ -1186,29 +1384,35 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     accept_in.options = _cfg.sample_options;
     accept_in.round = _round_idx;
     luisa::qwen::QwenSpeculativeResult acc{};
-    if (auto s = luisa::qwen::qwen_speculative_accept(accept_in, acc); !s.ok()) {
+    if (auto s = luisa::qwen::qwen_speculative_accept(accept_in, acc); !s.ok())
+    {
         return R::failure(_poison(std::move(s)));
     }
     const uint32_t a = acc.accepted;
-    if (a > K) {
-        return R::failure(_poison(err_internal("acceptance returned accepted > drafted",
-                                               "qwen_speculative_accept")));
+    if (a > K)
+    {
+        return R::failure(_poison(err_internal("acceptance returned accepted > drafted", "qwen_speculative_accept")));
     }
     result.drafted = K;
     result.accepted = a;
     result.emitted_tokens.reserve(a + 1u);
-    for (uint32_t j = 0u; j < a; ++j) { result.emitted_tokens.push_back(_draft_tokens[j]); }
+    for (uint32_t j = 0u; j < a; ++j)
+    {
+        result.emitted_tokens.push_back(_draft_tokens[j]);
+    }
     result.emitted_tokens.push_back(acc.bonus);
 
     // ---- 5. transactional rollback & replay -------------------------------------------
     luisa::Clock rollback_clock;
     rollback_clock.tic();
-    if (a < K) {
+    if (a < K)
+    {
         // Restore the FULL target state (GDN recurrent + conv rings, QSA
         // kv_len/compressed/tail + raw tail, PLE conv ring, PLE host history,
         // pos = pos0), then replay ONLY the a+1 accepted tokens.
         compute::CommandList rcmd{};
-        if (auto s = state.restore_snapshot(rcmd, _target_snapshot); !s.ok()) {
+        if (auto s = state.restore_snapshot(rcmd, _target_snapshot); !s.ok())
+        {
             return R::failure(_poison(std::move(s)));
         }
         engine.stream() << rcmd.commit();
@@ -1220,8 +1424,10 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
         rfwd.bench_phase = Qwen4BenchPhase::mtp_rollback;
         rfwd.bench_step_idx = _round_idx;
         if (auto s = engine.forward_tokens(
-                luisa::span<const uint32_t>{_verify_tokens.data(), a + 1u}, rfwd, nullptr);
-            !s.ok()) {
+                luisa::span<const uint32_t>{ _verify_tokens.data(), a + 1u }, rfwd, nullptr
+            );
+            !s.ok())
+        {
             return R::failure(_poison(std::move(s)));
         }
         result.rolled_back = true;
@@ -1232,16 +1438,18 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     // across any 4-token boundary.
     {
         compute::CommandList mcmd{};
-        if (auto s = _draft->restore_snapshot(mcmd); !s.ok()) {
+        if (auto s = _draft->restore_snapshot(mcmd); !s.ok())
+        {
             return R::failure(_poison(std::move(s)));
         }
         if (!mcmd.empty()) { engine.stream() << mcmd.commit(); }
-        for (uint32_t j = 0u; j <= a; ++j) {
+        for (uint32_t j = 0u; j <= a; ++j)
+        {
             const uint32_t tj = (j == 0u) ? _pending_token : _draft_tokens[j - 1u];
             const auto hj =
-                (j == 0u) ? _prev_pending_hidden_buf.view()
-                          : _verify_hiddens.view(static_cast<size_t>(j - 1u) * SW, SW);
-            if (auto s = _draft->step_replay(tj, hj, _mtp_pos + j); !s.ok()) {
+                (j == 0u) ? _prev_pending_hidden_buf.view() : _verify_hiddens.view(static_cast<size_t>(j - 1u) * SW, SW);
+            if (auto s = _draft->step_replay(tj, hj, _mtp_pos + j); !s.ok())
+            {
                 return R::failure(_poison(std::move(s)));
             }
         }
@@ -1249,8 +1457,7 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     // The next round's pending hidden: the replayed row a (a < K, exactly
     // consistent with the replayed target state) or the verify row K (a == K).
     {
-        const auto src = (a < K) ? _replay_hiddens.view(static_cast<size_t>(a) * SW, SW)
-                                 : _verify_hiddens.view(static_cast<size_t>(a) * SW, SW);
+        const auto           src = (a < K) ? _replay_hiddens.view(static_cast<size_t>(a) * SW, SW) : _verify_hiddens.view(static_cast<size_t>(a) * SW, SW);
         compute::CommandList pcmd{};
         // Pure device-to-device copy on the same in-order stream: _replay_hiddens
         // / _verify_hiddens are persistent device buffers that the next round
@@ -1268,16 +1475,18 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept {
     _stats.total_drafted += K;
     _stats.total_accepted += a;
     _stats.total_emitted += a + 1u;
-    if (a == K) {
+    if (a == K)
+    {
         _stats.full_accept_rounds += 1u;
-    } else {
+    }
+    else
+    {
         _stats.rollback_rounds += 1u;
     }
     _stats.total_draft_ms += result.draft_ms;
     _stats.total_verify_ms += result.verify_ms;
     _stats.total_rollback_ms += result.rollback_ms;
-    QWEN4_BENCH_MTP_ROUND(engine.bench_context(), _round_idx, K, a, result.draft_ms,
-                          result.verify_ms, result.rollback_ms);
+    QWEN4_BENCH_MTP_ROUND(engine.bench_context(), _round_idx, K, a, result.draft_ms, result.verify_ms, result.rollback_ms);
     _round_idx += 1u;
     return R::success(std::move(result));
 }

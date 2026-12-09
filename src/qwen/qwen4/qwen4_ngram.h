@@ -31,13 +31,26 @@
 //   cross-chunk history contract, plus FP64 CPU oracles. The K/V GEMM
 //   projections themselves are Plan 03 GEMM/GEMV ops and are NOT here.
 //
-// Weight naming note (verified against qwen4_model.cpp): the manifest carries
-// ple_k_norm [H] and ple_v_norm [H]. The PLE gating normalizes BOTH K (with
-// ple_k_norm, the plan's w_k) and the residual stream X (with ple_v_norm, the
-// plan's w_q -- the "query" side); V itself is used unnormalized. Both are
-// per-branch RMSNorms over the H = hidden_size dims of each of the C streams.
-// ple_conv_norm [C*H] is likewise applied as a PER-BRANCH RMSNorm over H dims
-// (each branch uses its own slice), matching Qwen4's branch-wise norm rule.
+// Weight naming note: the PLE gating normalizes BOTH K (with ple_k_norm, the
+// plan's w_k) and the residual stream X (with ple_v_norm, the plan's w_q -- the
+// "query" side); V itself is used unnormalized. The RMS variance is always
+// PER-BRANCH over the H = hidden_size dims of each of the C streams.
+//
+// The GAMMA is per-stream in the real qwen4exp checkpoint and shared in the
+// legacy canonical manifest, so both are supported and selected by the weight
+// length (never by a silent fallback):
+//   * w_k/w_q size == C*H -> per-stream gammas, w_k[c*H + i] / w_q[c*H + i].
+// Ground truth: the golden checkout
+// .kimix_cache/qwen4_golden/llama-src/src/models/qwen4exp.cpp:295-296 + :1458-1464
+// (build_ple's grouped_norm) creates ple_norm_key/query as { n_embd, hc },
+// normalizes ONE hc stream per row and scales it with that stream's own [H]
+// gamma; the checkpoint carries blk.1.ple_norm_key/ple_norm_query as
+// (8192,) = [H, C]. (D:/llama_cpp_official HEAD has the same math at :294-295
+// and :1435-1443.)
+//   * w_k/w_q size == H   -> one shared [H] gamma broadcast over every stream
+//     (the legacy canonical [H] manifest; kept so existing fixtures stay
+//     bit-exact -- the values, not the code path, decide).
+// Anything else fails closed. ple_conv_norm [C*H] was already per-branch.
 //
 // Threading / lifetime contract (host_fiber mode):
 // - The provider lazily binds ONE luisa::fiber::scheduler on the thread that
@@ -76,11 +89,13 @@
 #include "qwen4/qwen4_mock.h"
 #include "qwen4/qwen4_model.h"
 
-namespace luisa::compute {
+namespace luisa::compute
+{
 class PinnedMemoryExt;// flush_range on the pinned staging (backends/ext/pinned_memory_ext.hpp)
 }
 
-namespace luisa::qwen4 {
+namespace luisa::qwen4
+{
 
 // ---------------------------------------------------------------------------
 // A. Exact 64-bit hash & predecessor history.
@@ -101,14 +116,12 @@ qwen4_ple_initial_history(const Qwen4PleHashParams &params) noexcept;
 // mixed = XOR_{i < order}(uint64(t_i) * multipliers[i]) with exact uint64_t
 // wrapping multiply and XOR -- zero signed overflow, defined for every int64
 // token (negative, INT64_MIN, bit-63 set). order is clamped to [1, 3].
-[[nodiscard]] uint64_t qwen4_ple_mix_hash(int64_t t0, int64_t t1, int64_t t2,
-                                          uint32_t order, const uint64_t mul[3]) noexcept;
+[[nodiscard]] uint64_t qwen4_ple_mix_hash(int64_t t0, int64_t t1, int64_t t2, uint32_t order, const uint64_t mul[3]) noexcept;
 
 // row = offset_h + ((int64(mixed) mod prime_h) mathematically non-negative).
 // prime_h in [2, 2^24) per the hash-params contract (a non-positive prime is
 // defensive: returns offset_h; validate() rejects it long before).
-[[nodiscard]] uint64_t qwen4_ple_row_id(uint64_t mixed_bits, int64_t prime_h,
-                                        uint64_t offset_h) noexcept;
+[[nodiscard]] uint64_t qwen4_ple_row_id(uint64_t mixed_bits, int64_t prime_h, uint64_t offset_h) noexcept;
 
 // The EXACT host twin of the device shader's 32-bit-limb algorithm: 16-bit
 // limb multiply for the wrapping 64-bit products, two's-complement magnitude,
@@ -116,9 +129,7 @@ qwen4_ple_initial_history(const Qwen4PleHashParams &params) noexcept;
 // intermediate fits u32; zero 64-bit hardware division). Unit tests prove
 // qwen4_ple_row_id_limbs32(...) == qwen4_ple_row_id(qwen4_ple_mix_hash(...))
 // bit-for-bit on 100k random triples plus the extreme edge cases.
-[[nodiscard]] uint64_t qwen4_ple_row_id_limbs32(int64_t t0, int64_t t1, int64_t t2,
-                                                uint32_t order, const uint64_t mul[3],
-                                                int64_t prime_h, uint64_t offset_h) noexcept;
+[[nodiscard]] uint64_t qwen4_ple_row_id_limbs32(int64_t t0, int64_t t1, int64_t t2, uint32_t order, const uint64_t mul[3], int64_t prime_h, uint64_t offset_h) noexcept;
 
 // Sequential predecessor resolution (O(T), host, shared by both modes so the
 // EOS/PAD reset semantics are unambiguous). For token i:
@@ -126,42 +137,27 @@ qwen4_ple_initial_history(const Qwen4PleHashParams &params) noexcept;
 //   t0 == eos || t0 == pad  -> history = {eos, eos} (no lexical leakage
 //   across sequence boundaries); else history = {prev1, t0}.
 // out_triples_3T.size() must be exactly 3 * tokens.size().
-void qwen4_ple_resolve_triples(luisa::span<const uint32_t> tokens,
-                               const Qwen4PleHashParams &params,
-                               Qwen4PleTokenHistory history_in,
-                               luisa::span<int64_t> out_triples_3T,
-                               Qwen4PleTokenHistory &history_out) noexcept;
+void qwen4_ple_resolve_triples(luisa::span<const uint32_t> tokens, const Qwen4PleHashParams& params, Qwen4PleTokenHistory history_in, luisa::span<int64_t> out_triples_3T, Qwen4PleTokenHistory& history_out) noexcept;
 
 // Exact one-row dequantization (head_dim % 32 == 0; BF16 / Q8_0 / Q5_1 /
 // IQ4_NL). src_row.size() must equal qwen4_ple_row_bytes(fmt, head_dim),
 // dst_row.size() must equal head_dim. Bit-exact against the GGML reference
 // decoders (single-rounding products only, so every IEEE-754 backend agrees).
-[[nodiscard]] Status qwen4_ple_dequantize_row(Qwen4PleFormat fmt, uint32_t head_dim,
-                                              luisa::span<const std::byte> src_row,
-                                              luisa::span<float> dst_row) noexcept;
+[[nodiscard]] Status qwen4_ple_dequantize_row(Qwen4PleFormat fmt, uint32_t head_dim, luisa::span<const std::byte> src_row, luisa::span<float> dst_row) noexcept;
 
 // Pure CPU single-threaded reference oracle: resolve + hash + gather + dequant
 // for a whole batch. out_ple is [tokens.size(), g.ple_embed_dim()] FP32.
 // table_bytes must be exactly g.ple_table_rows * row_bytes. Fail-closed on any
 // shape/param mismatch; history_out follows the same reset rules as the
 // provider so chunked == contiguous bit-for-bit.
-[[nodiscard]] Status ref_qwen4_ple_lookup(const Qwen4Geometry &g,
-                                          const Qwen4PleHashParams &params,
-                                          Qwen4PleFormat fmt,
-                                          luisa::span<const std::byte> table_bytes,
-                                          luisa::span<const uint32_t> tokens,
-                                          Qwen4PleTokenHistory history_in,
-                                          Qwen4PleTokenHistory &history_out,
-                                          luisa::span<float> out_ple) noexcept;
+[[nodiscard]] Status ref_qwen4_ple_lookup(const Qwen4Geometry& g, const Qwen4PleHashParams& params, Qwen4PleFormat fmt, luisa::span<const std::byte> table_bytes, luisa::span<const uint32_t> tokens, Qwen4PleTokenHistory history_in, Qwen4PleTokenHistory& history_out, luisa::span<float> out_ple) noexcept;
 
 // Device-buffer packing helpers (shared by provider + tests).
 // hash_params: 70 words = (3 multipliers + 16 primes + 16 offsets) as (lo,hi).
 inline constexpr uint32_t kQwen4PleHashParamWords = (3u + 16u + 16u) * 2u;
-[[nodiscard]] Status qwen4_ple_pack_hash_params(const Qwen4PleHashParams &params,
-                                                luisa::span<uint32_t> out) noexcept;
+[[nodiscard]] Status      qwen4_ple_pack_hash_params(const Qwen4PleHashParams& params, luisa::span<uint32_t> out) noexcept;
 // triples: 3*T int64 -> 3*T (lo,hi) u32 pairs (6*T words).
-[[nodiscard]] Status qwen4_ple_pack_triples(luisa::span<const int64_t> triples_3T,
-                                            luisa::span<uint32_t> out_pairs) noexcept;
+[[nodiscard]] Status qwen4_ple_pack_triples(luisa::span<const int64_t> triples_3T, luisa::span<uint32_t> out_pairs) noexcept;
 
 // ---------------------------------------------------------------------------
 // B. Portable Luisa DSL kernels.
@@ -193,7 +189,8 @@ using Qwen4PleNgramLookupKernel = compute::Kernel2D<void(
     compute::Buffer<float> /*out_ple [T, heads*head_dim]*/,
     uint32_t /*rows_per_shard*/, uint32_t /*row_bytes*/, uint32_t /*head_dim*/,
     uint32_t /*num_heads*/, uint32_t /*bigram_heads*/, uint32_t /*format_id*/,
-    uint32_t /*token_count*/)>;
+    uint32_t /*token_count*/
+)>;
 [[nodiscard]] Qwen4PleNgramLookupKernel make_qwen4_ple_ngram_lookup_kernel() noexcept;
 
 // Per-branch RMSNorm(K) . RMSNorm(X) signed-sqrt gate times V:
@@ -201,18 +198,26 @@ using Qwen4PleNgramLookupKernel = compute::Kernel2D<void(
 //   d_c  = dot(nk_c, nq_c) / sqrt(H)
 //   g_c  = d_c == 0 ? 0 : copysign(sqrt(max(|d_c|, 1e-6)), d_c)
 //   gv[t,c*H+d] = sigmoid(g_c) * V[t,d]
-// X [T, C*H] branch-major, K [T, C*H], V [T, H], w_k/w_q [H], gv [T, C*H].
-// one_plus_w != 0 applies the Qwen4 (1 + w) norm-weight convention.
+// X [T, C*H] branch-major, K [T, C*H], V [T, H], gv [T, C*H].
+// w_k/w_q are read as w[c*gamma_stride + i]; one_plus_w != 0 applies the Qwen4
+// (1 + w) norm-weight convention. gamma_stride == H selects the per-stream
+// gammas of the real checkpoint (w_k [C*H]), gamma_stride == 0 the shared [H]
+// gamma of the legacy canonical manifest; see qwen4_ple_gamma_stride().
 using Qwen4PleKvNormGateKernel = compute::Kernel2D<void(
     compute::Buffer<float> /*X [T, C*H]*/,
     compute::Buffer<float> /*K [T, C*H]*/,
     compute::Buffer<float> /*V [T, H]*/,
-    compute::Buffer<float> /*w_k [H]*/,
-    compute::Buffer<float> /*w_q [H]*/,
+    compute::Buffer<float> /*w_k [C*H] or [H]*/,
+    compute::Buffer<float> /*w_q [C*H] or [H]*/,
     compute::Buffer<float> /*gv [T, C*H]*/,
     uint32_t /*token_count*/, uint32_t /*streams*/, uint32_t /*hidden*/,
-    float /*eps*/, uint32_t /*one_plus_w*/)>;
+    float /*eps*/, uint32_t /*one_plus_w*/, uint32_t /*gamma_stride*/
+)>;
 [[nodiscard]] Qwen4PleKvNormGateKernel make_qwen4_ple_kv_norm_gate_kernel() noexcept;
+// Elements between the gammas of consecutive streams: H for the per-stream
+// [C*H] checkpoint weights (w_k[c*H + i]), 0 for one shared [H] gamma. Fails
+// closed (invalid_argument) when the two weights disagree or match neither.
+[[nodiscard]] Result<uint32_t> qwen4_ple_gamma_stride(uint32_t streams, uint32_t hidden, uint64_t w_k_size, uint64_t w_q_size) noexcept;
 
 // Per-branch RMSNorm(gv) with ple_conv_norm, depthwise causal conv (kernel K,
 // dilation D; tap k reads t - (K-1-k)*D), SiLU, residual add:
@@ -231,33 +236,33 @@ using Qwen4PleDilatedConvKernel = compute::Kernel2D<void(
     compute::Buffer<float> /*history_out [(K-1)*D, C*H]*/,
     uint32_t /*token_count*/, uint32_t /*streams*/, uint32_t /*hidden*/,
     uint32_t /*kernel*/, uint32_t /*dilation*/, float /*eps*/,
-    uint32_t /*one_plus_w*/)>;
+    uint32_t /*one_plus_w*/
+)>;
 [[nodiscard]] Qwen4PleDilatedConvKernel make_qwen4_ple_dilated_conv4_silu_add_kernel() noexcept;
 
 // ---------------------------------------------------------------------------
 // C. FP64 CPU oracles of the downstream PLE block (double accumulation).
 // ---------------------------------------------------------------------------
-[[nodiscard]] Status ref_qwen4_ple_kv_norm_gate(const Qwen4Geometry &g, float eps,
-                                                Qwen4NormConvention conv,
-                                                luisa::span<const float> X,
-                                                luisa::span<const float> K,
-                                                luisa::span<const float> V,
-                                                luisa::span<const float> w_k,
-                                                luisa::span<const float> w_q,
-                                                luisa::span<float> gv_out) noexcept;
+// w_k/w_q must be either [C*H] (per-stream gammas, the real checkpoint) or [H]
+// (one shared gamma, the legacy canonical manifest); the stride is derived
+// exactly like the device providers, so host and device cannot disagree.
+[[nodiscard]] Status ref_qwen4_ple_kv_norm_gate(const Qwen4Geometry& g, float eps, Qwen4NormConvention conv, luisa::span<const float> X, luisa::span<const float> K, luisa::span<const float> V, luisa::span<const float> w_k, luisa::span<const float> w_q, luisa::span<float> gv_out) noexcept;
 [[nodiscard]] Status ref_qwen4_ple_dilated_conv4_silu_add(
     const Qwen4Geometry &g, float eps, Qwen4NormConvention conv,
     luisa::span<const float> gv, luisa::span<const float> norm_conv_w,
     luisa::span<const float> conv_w, luisa::span<const float> history_in,
-    luisa::span<float> X_inout, luisa::span<float> history_out) noexcept;
+    luisa::span<float> X_inout, luisa::span<float> history_out
+) noexcept;
 
 // ---------------------------------------------------------------------------
 // D. Dual-mode provider.
 // ---------------------------------------------------------------------------
-class Qwen4PleNgramProvider {
+class Qwen4PleNgramProvider
+{
 public:
     struct Deleter {
-        void operator()(Qwen4PleNgramProvider *p) const noexcept {
+        void operator()(Qwen4PleNgramProvider* p) const noexcept
+        {
             luisa::delete_with_allocator(p);
         }
     };
@@ -284,12 +289,14 @@ public:
     [[nodiscard]] static Result<Ptr> create_from_gguf(
         compute::Device &device, compute::Stream &stream, const GgufSplitSet &gguf,
         const Qwen4Model &model, const Qwen4NgramConfig &cfg,
-        const Qwen4OptimizationCaps &opt_caps, uint32_t max_tokens_per_call) noexcept;
+        const Qwen4OptimizationCaps& opt_caps, uint32_t max_tokens_per_call
+    ) noexcept;
     // Same from a mock checkpoint (the table bytes are always copied).
     [[nodiscard]] static Result<Ptr> create_from_mock(
         compute::Device &device, compute::Stream &stream, const Qwen4MockCheckpoint &mock,
         const Qwen4NgramConfig &cfg, const Qwen4OptimizationCaps &opt_caps,
-        uint32_t max_tokens_per_call) noexcept;
+        uint32_t max_tokens_per_call
+    ) noexcept;
 
     ~Qwen4PleNgramProvider() noexcept;
     Qwen4PleNgramProvider(const Qwen4PleNgramProvider &) = delete;
@@ -300,27 +307,17 @@ public:
     // immediately (when host_async_overlap and the batch is large enough).
     // Fails closed when a previous lookup was never finished, the batch
     // exceeds max_tokens_per_call, or is empty.
-    [[nodiscard]] Status begin_lookup(luisa::span<const uint32_t> tokens,
-                                      Qwen4PleTokenHistory history_in,
-                                      Qwen4PleTokenHistory &history_out) noexcept;
+    [[nodiscard]] Status begin_lookup(luisa::span<const uint32_t> tokens, Qwen4PleTokenHistory history_in, Qwen4PleTokenHistory& history_out) noexcept;
     // Phase 2: host mode waits for the gather (measured in wait_stall_ms) and
     // records dst_ple.copy_from(staging) into cmdlist; device mode uploads the
     // triples and records the lookup-kernel dispatch. dst_ple must hold at
     // least tokens * ple_embed_dim floats. The command list borrows member
     // staging: submit it to `stream` before the next begin_lookup (enforced
     // via a stream synchronize guard).
-    [[nodiscard]] Status finish_and_materialize(compute::Stream &stream,
-                                                compute::CommandList &cmdlist,
-                                                compute::BufferView<float> dst_ple,
-                                                LookupStats *stats = nullptr) noexcept;
+    [[nodiscard]] Status finish_and_materialize(compute::Stream& stream, compute::CommandList& cmdlist, compute::BufferView<float> dst_ple, LookupStats* stats = nullptr) noexcept;
     // Synchronous convenience wrapper: begin + finish into a private command
     // list + submit + stream synchronize.
-    [[nodiscard]] Status lookup_to_buffer(compute::Stream &stream,
-                                          compute::BufferView<float> dst_ple,
-                                          luisa::span<const uint32_t> tokens,
-                                          Qwen4PleTokenHistory history_in,
-                                          Qwen4PleTokenHistory &history_out,
-                                          LookupStats *stats = nullptr) noexcept;
+    [[nodiscard]] Status lookup_to_buffer(compute::Stream& stream, compute::BufferView<float> dst_ple, luisa::span<const uint32_t> tokens, Qwen4PleTokenHistory history_in, Qwen4PleTokenHistory& history_out, LookupStats* stats = nullptr) noexcept;
 
     // ---- memory accounting (Plan 05) ---------------------------------------
     [[nodiscard]] Qwen4NgramMode mode() const noexcept { return _mode; }
@@ -331,7 +328,8 @@ public:
     [[nodiscard]] uint64_t device_table_bytes() const noexcept { return _device_table_bytes; }
     // Pinned staging bytes (0 when PinnedMemoryExt is absent / device mode).
     [[nodiscard]] uint64_t pinned_staging_bytes() const noexcept;
-    [[nodiscard]] uint32_t shard_count() const noexcept {
+    [[nodiscard]] uint32_t shard_count() const noexcept
+    {
         return static_cast<uint32_t>(_shards.size());
     }
     [[nodiscard]] uint32_t rows_per_shard() const noexcept { return _rows_per_shard; }
@@ -349,13 +347,12 @@ private:
         const Qwen4PleHashParams &params, Qwen4PleFormat fmt,
         luisa::span<const std::byte> table_bytes, bool borrow_table,
         const Qwen4NgramConfig &cfg, const Qwen4OptimizationCaps &opt_caps,
-        uint32_t max_tokens_per_call) noexcept;
+        uint32_t max_tokens_per_call
+    ) noexcept;
 
     // Sequential phase shared by both modes: fills _job.triples (+ row ids and
     // the dedup/bucket plan in host mode), validates row ids against the table.
-    [[nodiscard]] Status _resolve_batch(luisa::span<const uint32_t> tokens,
-                                        Qwen4PleTokenHistory history_in,
-                                        Qwen4PleTokenHistory &history_out) noexcept;
+    [[nodiscard]] Status _resolve_batch(luisa::span<const uint32_t> tokens, Qwen4PleTokenHistory history_in, Qwen4PleTokenHistory& history_out) noexcept;
     // Host-mode fiber kickoff (or inline gather when below the threshold).
     void _kickoff_gather() noexcept;
     // One gather work item (dedup-aware); runs on fiber workers or inline.
@@ -444,9 +441,7 @@ private:
     compute::BindlessArray _bindless{};
     compute::Buffer<uint32_t> _triples_dev{};     // max_tokens*3*2 words
     compute::Buffer<uint32_t> _hash_params_dev{}; // 70 words
-    compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>,
-                      compute::BindlessArray, compute::Buffer<float>, uint32_t,
-                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
+    compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::BindlessArray, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
         _lookup_shader{};
     luisa::vector<uint32_t> _triple_pack{}; // host staging for the triple upload
     uint32_t _rows_per_shard{0};

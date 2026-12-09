@@ -29,20 +29,25 @@
 #include <sys/stat.h>
 #endif
 
-namespace luisa::qwen {
-namespace {
+namespace luisa::qwen
+{
+namespace
+{
 
-[[nodiscard]] Result<uint64_t> file_size_of(std::FILE *file) {
+[[nodiscard]] Result<uint64_t> file_size_of(std::FILE* file)
+{
 #ifdef _WIN32
     const auto size = _filelengthi64(_fileno(file));
-    if (size < 0) {
+    if (size < 0)
+    {
         return Result<uint64_t>::failure(StatusCode::io_error, "cannot query GGUF file size", "file");
     }
     return Result<uint64_t>::success(static_cast<uint64_t>(size));
 #else
     const int fd = fileno(file);
     const auto size = lseek(fd, 0, SEEK_END);
-    if (size < 0 || lseek(fd, 0, SEEK_SET) < 0) {
+    if (size < 0 || lseek(fd, 0, SEEK_SET) < 0)
+    {
         return Result<uint64_t>::failure(StatusCode::io_error, "cannot query GGUF file size", "file");
     }
     return Result<uint64_t>::success(static_cast<uint64_t>(size));
@@ -65,7 +70,8 @@ struct MappedFile {
 #endif
 };
 
-[[nodiscard]] MappedFile map_file_read_only(const luisa::filesystem::path &path) noexcept {
+[[nodiscard]] MappedFile map_file_read_only(const luisa::filesystem::path& path) noexcept
+{
     MappedFile out;
 #ifdef _WIN32
     // Sharing is READ+WRITE+DELETE on purpose: the stdio reader this replaces put no
@@ -74,24 +80,23 @@ struct MappedFile {
     // delete the path while a reader is open on it. FILE_SHARE_READ alone makes that
     // rewrite fail with a sharing violation and would silently leave the reader on
     // stale bytes.
-    const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                      nullptr, OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-                                      nullptr);
+    const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (file == INVALID_HANDLE_VALUE) { return out; }
     LARGE_INTEGER file_size{};
-    if (!::GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0) {
+    if (!::GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0)
+    {
         ::CloseHandle(file);
         return out;
     }
     const HANDLE mapping = ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (mapping == nullptr) {
+    if (mapping == nullptr)
+    {
         ::CloseHandle(file);
         return out;
     }
     void *view = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-    if (view == nullptr) {
+    if (view == nullptr)
+    {
         ::CloseHandle(mapping);
         ::CloseHandle(file);
         return out;
@@ -105,13 +110,15 @@ struct MappedFile {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { return out; }
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0)
+    {
         ::close(fd);
         return out;
     }
     const auto map_size = static_cast<size_t>(st.st_size);
     void *view = ::mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (view == MAP_FAILED) {
+    if (view == MAP_FAILED)
+    {
         ::close(fd);
         return out;
     }
@@ -123,13 +130,15 @@ struct MappedFile {
 #endif
 }
 
-[[nodiscard]] Status seek_to(std::FILE *file, uint64_t offset) {
+[[nodiscard]] Status seek_to(std::FILE* file, uint64_t offset)
+{
 #ifdef _WIN32
     const int rc = _fseeki64(file, static_cast<int64_t>(offset), SEEK_SET);
 #else
     const int rc = fseeko(file, static_cast<off_t>(offset), SEEK_SET);
 #endif
-    if (rc != 0) {
+    if (rc != 0)
+    {
         return Status::error(StatusCode::io_error, "cannot seek in GGUF file", "file");
     }
     return Status::success();
@@ -145,48 +154,56 @@ struct Cursor {
     // of it: no fread, no file-position state.
     const std::byte *mapped{nullptr};
 
-    [[nodiscard]] Status read(luisa::span<std::byte> out) {
+    [[nodiscard]] Status read(luisa::span<std::byte> out)
+    {
         uint64_t end = 0;
-        if (!checked_add(pos, out.size(), end) || end > file_size) {
+        if (!checked_add(pos, out.size(), end) || end > file_size)
+        {
             return Status::error(StatusCode::io_error, "GGUF header truncated", "file");
         }
         if (out.empty()) { return Status::success(); }
-        if (mapped != nullptr) {
+        if (mapped != nullptr)
+        {
             std::memcpy(out.data(), mapped + pos, out.size());
             pos = end;
             return Status::success();
         }
-        if (std::fread(out.data(), 1u, out.size(), file) != out.size()) {
+        if (std::fread(out.data(), 1u, out.size(), file) != out.size())
+        {
             return Status::error(StatusCode::io_error, "GGUF header read failed", "file");
         }
         pos = end;
         return Status::success();
     }
     template<typename T>
-    [[nodiscard]] Result<T> scalar() {
+    [[nodiscard]] Result<T> scalar()
+    {
         std::byte buf[sizeof(T)];
         if (auto s = read(buf); !s.ok()) { return Result<T>::failure(std::move(s)); }
         T v;
         std::memcpy(&v, buf, sizeof(T));
         return Result<T>::success(v);
     }
-    [[nodiscard]] Result<luisa::string> string(uint64_t max_bytes) {
+    [[nodiscard]] Result<luisa::string> string(uint64_t max_bytes)
+    {
         auto len = scalar<uint64_t>();
         if (!len.ok()) { return Result<luisa::string>::failure(std::move(len.status)); }
-        if (*len.value > max_bytes) {
-            return Result<luisa::string>::failure(StatusCode::io_error,
-                                                  "GGUF string exceeds size limit", "string");
+        if (*len.value > max_bytes)
+        {
+            return Result<luisa::string>::failure(StatusCode::io_error, "GGUF string exceeds size limit", "string");
         }
         uint64_t end = 0;
-        if (!checked_add(pos, *len.value, end) || end > file_size) {
-            return Result<luisa::string>::failure(StatusCode::io_error,
-                                                  "GGUF string truncated", "string");
+        if (!checked_add(pos, *len.value, end) || end > file_size)
+        {
+            return Result<luisa::string>::failure(StatusCode::io_error, "GGUF string truncated", "string");
         }
         luisa::string s;
         s.resize(static_cast<size_t>(*len.value));
-        if (*len.value != 0) {
+        if (*len.value != 0)
+        {
             if (auto st = read(luisa::span<std::byte>{reinterpret_cast<std::byte *>(s.data()), s.size()});
-                !st.ok()) {
+                !st.ok())
+            {
                 return Result<luisa::string>::failure(std::move(st));
             }
         }
@@ -198,28 +215,30 @@ struct Cursor {
 
 [[nodiscard]] Result<GgufMetaValue> parse_meta_value(Cursor &cur, uint32_t type, uint32_t depth);
 
-[[nodiscard]] Result<GgufMetaValue> parse_meta_array(Cursor &cur, uint32_t depth) {
-    if (depth >= kGgufMaxArrayDepth) {
-        return Result<GgufMetaValue>::failure(StatusCode::io_error,
-                                              "GGUF metadata array nesting too deep", "array");
+[[nodiscard]] Result<GgufMetaValue> parse_meta_array(Cursor& cur, uint32_t depth)
+{
+    if (depth >= kGgufMaxArrayDepth)
+    {
+        return Result<GgufMetaValue>::failure(StatusCode::io_error, "GGUF metadata array nesting too deep", "array");
     }
     auto elem_type = cur.scalar<uint32_t>();
     if (!elem_type.ok()) { return Result<GgufMetaValue>::failure(std::move(elem_type.status)); }
-    if (!meta_type_valid(*elem_type.value)) {
-        return Result<GgufMetaValue>::failure(StatusCode::io_error,
-                                              "GGUF metadata array has invalid element type", "array");
+    if (!meta_type_valid(*elem_type.value))
+    {
+        return Result<GgufMetaValue>::failure(StatusCode::io_error, "GGUF metadata array has invalid element type", "array");
     }
     auto count = cur.scalar<uint64_t>();
     if (!count.ok()) { return Result<GgufMetaValue>::failure(std::move(count.status)); }
-    if (*count.value > kGgufMaxArrayElements) {
-        return Result<GgufMetaValue>::failure(StatusCode::io_error,
-                                              "GGUF metadata array exceeds element limit", "array");
+    if (*count.value > kGgufMaxArrayElements)
+    {
+        return Result<GgufMetaValue>::failure(StatusCode::io_error, "GGUF metadata array exceeds element limit", "array");
     }
     GgufMetaValue v;
     v.type = GgufMetaType::array;
     v.element_type = static_cast<GgufMetaType>(*elem_type.value);
     v.array.reserve(static_cast<size_t>(*count.value));
-    for (uint64_t i = 0; i < *count.value; ++i) {
+    for (uint64_t i = 0; i < *count.value; ++i)
+    {
         auto elem = parse_meta_value(cur, *elem_type.value, depth + 1u);
         if (!elem.ok()) { return Result<GgufMetaValue>::failure(std::move(elem.status)); }
         v.array.emplace_back(std::move(*elem.value));
@@ -227,14 +246,16 @@ struct Cursor {
     return Result<GgufMetaValue>::success(std::move(v));
 }
 
-[[nodiscard]] Result<GgufMetaValue> parse_meta_value(Cursor &cur, uint32_t type, uint32_t depth) {
-    if (!meta_type_valid(type)) {
-        return Result<GgufMetaValue>::failure(StatusCode::io_error,
-                                              "GGUF metadata value has invalid type", "value");
+[[nodiscard]] Result<GgufMetaValue> parse_meta_value(Cursor& cur, uint32_t type, uint32_t depth)
+{
+    if (!meta_type_valid(type))
+    {
+        return Result<GgufMetaValue>::failure(StatusCode::io_error, "GGUF metadata value has invalid type", "value");
     }
     GgufMetaValue v;
     v.type = static_cast<GgufMetaType>(type);
-    switch (static_cast<GgufMetaType>(type)) {
+    switch (static_cast<GgufMetaType>(type))
+    {
         case GgufMetaType::u8: {
             auto r = cur.scalar<uint8_t>();
             if (!r.ok()) { return Result<GgufMetaValue>::failure(std::move(r.status)); }
@@ -283,9 +304,9 @@ struct Cursor {
         case GgufMetaType::boolean: {
             auto r = cur.scalar<uint8_t>();
             if (!r.ok()) { return Result<GgufMetaValue>::failure(std::move(r.status)); }
-            if (*r.value > 1u) {
-                return Result<GgufMetaValue>::failure(StatusCode::io_error,
-                                                      "GGUF bool metadata is not 0/1", "bool");
+        if (*r.value > 1u)
+        {
+            return Result<GgufMetaValue>::failure(StatusCode::io_error, "GGUF bool metadata is not 0/1", "bool");
             }
             v.u64 = *r.value;
             break;
@@ -296,7 +317,8 @@ struct Cursor {
             v.str = std::move(*r.value);
             break;
         }
-        case GgufMetaType::array: return parse_meta_array(cur, depth);
+    case GgufMetaType::array:
+        return parse_meta_array(cur, depth);
         case GgufMetaType::u64: {
             auto r = cur.scalar<uint64_t>();
             if (!r.ok()) { return Result<GgufMetaValue>::failure(std::move(r.status)); }
@@ -321,94 +343,119 @@ struct Cursor {
 
 // Byte size of one tensor payload, checked. For Q8_0 the element count must
 // be a multiple of the block size and the payload is blocks * 34 bytes.
-[[nodiscard]] Result<uint64_t> tensor_payload_size(uint32_t type, uint64_t elements) {
-    switch (type) {
+[[nodiscard]] Result<uint64_t> tensor_payload_size(uint32_t type, uint64_t elements)
+{
+    switch (type)
+    {
         case static_cast<uint32_t>(GgufTensorType::f32):
+    case static_cast<uint32_t>(GgufTensorType::f16):
         case static_cast<uint32_t>(GgufTensorType::bf16): {
             const uint64_t unit = type == static_cast<uint32_t>(GgufTensorType::f32) ? 4u : 2u;
             uint64_t bytes = 0;
-            if (!checked_mul(elements, unit, bytes)) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "GGUF tensor payload size overflow", "tensor");
+        if (!checked_mul(elements, unit, bytes))
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "GGUF tensor payload size overflow", "tensor");
             }
             return Result<uint64_t>::success(bytes);
         }
         case static_cast<uint32_t>(GgufTensorType::q8_0): {
-            if (elements % kQ8_0BlockSize != 0u) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "Q8_0 tensor element count is not a multiple of 32",
-                                                 "tensor");
+        if (elements % kQ8_0BlockSize != 0u)
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "Q8_0 tensor element count is not a multiple of 32", "tensor");
             }
             uint64_t bytes = 0;
-            if (!checked_mul(elements / kQ8_0BlockSize, kQ8_0BlockBytes, bytes)) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "GGUF tensor payload size overflow", "tensor");
+        if (!checked_mul(elements / kQ8_0BlockSize, kQ8_0BlockBytes, bytes))
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "GGUF tensor payload size overflow", "tensor");
             }
             return Result<uint64_t>::success(bytes);
         }
         case static_cast<uint32_t>(GgufTensorType::q5_1): {
-            if (elements % kQ5_1BlockSize != 0u) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "Q5_1 tensor element count is not a multiple of 32",
-                                                 "tensor");
+        if (elements % kQ5_1BlockSize != 0u)
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "Q5_1 tensor element count is not a multiple of 32", "tensor");
             }
             uint64_t bytes = 0;
-            if (!checked_mul(elements / kQ5_1BlockSize, kQ5_1BlockBytes, bytes)) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "GGUF tensor payload size overflow", "tensor");
+        if (!checked_mul(elements / kQ5_1BlockSize, kQ5_1BlockBytes, bytes))
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "GGUF tensor payload size overflow", "tensor");
             }
             return Result<uint64_t>::success(bytes);
         }
         case static_cast<uint32_t>(GgufTensorType::iq4_nl): {
-            if (elements % kIQ4_NLBlockSize != 0u) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "IQ4_NL tensor element count is not a multiple of 32",
-                                                 "tensor");
+        if (elements % kIQ4_NLBlockSize != 0u)
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "IQ4_NL tensor element count is not a multiple of 32", "tensor");
             }
             uint64_t bytes = 0;
-            if (!checked_mul(elements / kIQ4_NLBlockSize, kIQ4_NLBlockBytes, bytes)) {
-                return Result<uint64_t>::failure(StatusCode::io_error,
-                                                 "GGUF tensor payload size overflow", "tensor");
+        if (!checked_mul(elements / kIQ4_NLBlockSize, kIQ4_NLBlockBytes, bytes))
+        {
+            return Result<uint64_t>::failure(StatusCode::io_error, "GGUF tensor payload size overflow", "tensor");
             }
             return Result<uint64_t>::success(bytes);
         }
         default:
-            return Result<uint64_t>::failure(StatusCode::unsupported,
-                                             "unsupported GGUF tensor type", "tensor");
+        return Result<uint64_t>::failure(StatusCode::unsupported, "unsupported GGUF tensor type", "tensor");
     }
 }
 
 }// namespace
 
-[[nodiscard]] luisa::string_view gguf_tensor_type_name(uint32_t type) noexcept {
-    switch (static_cast<GgufTensorType>(type)) {
-        case GgufTensorType::f32: return "F32";
-        case GgufTensorType::f16: return "F16";
-        case GgufTensorType::q4_0: return "Q4_0";
-        case GgufTensorType::q4_1: return "Q4_1";
-        case GgufTensorType::q5_0: return "Q5_0";
-        case GgufTensorType::q5_1: return "Q5_1";
-        case GgufTensorType::q8_0: return "Q8_0";
-        case GgufTensorType::q8_1: return "Q8_1";
-        case GgufTensorType::q2_k: return "Q2_K";
-        case GgufTensorType::q3_k: return "Q3_K";
-        case GgufTensorType::q4_k: return "Q4_K";
-        case GgufTensorType::q5_k: return "Q5_K";
-        case GgufTensorType::q6_k: return "Q6_K";
-        case GgufTensorType::q8_k: return "Q8_K";
-        case GgufTensorType::iq4_nl: return "IQ4_NL";
-        case GgufTensorType::i8: return "I8";
-        case GgufTensorType::i16: return "I16";
-        case GgufTensorType::i32: return "I32";
-        case GgufTensorType::i64: return "I64";
-        case GgufTensorType::f64: return "F64";
-        case GgufTensorType::bf16: return "BF16";
-        default: return "unknown";
+[[nodiscard]] luisa::string_view gguf_tensor_type_name(uint32_t type) noexcept
+{
+    switch (static_cast<GgufTensorType>(type))
+    {
+    case GgufTensorType::f32:
+        return "F32";
+    case GgufTensorType::f16:
+        return "F16";
+    case GgufTensorType::q4_0:
+        return "Q4_0";
+    case GgufTensorType::q4_1:
+        return "Q4_1";
+    case GgufTensorType::q5_0:
+        return "Q5_0";
+    case GgufTensorType::q5_1:
+        return "Q5_1";
+    case GgufTensorType::q8_0:
+        return "Q8_0";
+    case GgufTensorType::q8_1:
+        return "Q8_1";
+    case GgufTensorType::q2_k:
+        return "Q2_K";
+    case GgufTensorType::q3_k:
+        return "Q3_K";
+    case GgufTensorType::q4_k:
+        return "Q4_K";
+    case GgufTensorType::q5_k:
+        return "Q5_K";
+    case GgufTensorType::q6_k:
+        return "Q6_K";
+    case GgufTensorType::q8_k:
+        return "Q8_K";
+    case GgufTensorType::iq4_nl:
+        return "IQ4_NL";
+    case GgufTensorType::i8:
+        return "I8";
+    case GgufTensorType::i16:
+        return "I16";
+    case GgufTensorType::i32:
+        return "I32";
+    case GgufTensorType::i64:
+        return "I64";
+    case GgufTensorType::f64:
+        return "F64";
+    case GgufTensorType::bf16:
+        return "BF16";
+    default:
+        return "unknown";
     }
 }
 
-[[nodiscard]] bool gguf_tensor_type_supported(uint32_t type) noexcept {
+[[nodiscard]] bool gguf_tensor_type_supported(uint32_t type) noexcept
+{
     return type == static_cast<uint32_t>(GgufTensorType::f32) ||
+           type == static_cast<uint32_t>(GgufTensorType::f16) ||
            type == static_cast<uint32_t>(GgufTensorType::bf16) ||
            type == static_cast<uint32_t>(GgufTensorType::q8_0) ||
            type == static_cast<uint32_t>(GgufTensorType::q5_1) ||
@@ -417,7 +464,8 @@ struct Cursor {
 
 void GgufReaderDeleter::operator()(GgufReader *reader) const noexcept { delete reader; }
 
-GgufReader::~GgufReader() noexcept {
+GgufReader::~GgufReader() noexcept
+{
     // Unmap first: the view must be released before the mapping object and the
     // file handle it was created from.
 #ifdef _WIN32
@@ -431,27 +479,32 @@ GgufReader::~GgufReader() noexcept {
     if (_file != nullptr) { std::fclose(_file); }
 }
 
-[[nodiscard]] Status GgufReader::read_exact(uint64_t offset, luisa::span<std::byte> out) {
+[[nodiscard]] Status GgufReader::read_exact(uint64_t offset, luisa::span<std::byte> out)
+{
     uint64_t end = 0;
-    if (!checked_add(offset, out.size(), end) || end > _file_size) {
+    if (!checked_add(offset, out.size(), end) || end > _file_size)
+    {
         return Status::error(StatusCode::io_error, "GGUF payload read out of bounds", "file");
     }
     if (out.empty()) { return Status::success(); }
     // Mapped reader: a bounds-checked copy out of the read-only view. There is no
     // file-position state, so concurrent payload reads are safe.
-    if (_mapped != nullptr) {
+    if (_mapped != nullptr)
+    {
         std::memcpy(out.data(), _mapped + offset, out.size());
         return Status::success();
     }
     if (auto s = seek_to(_file, offset); !s.ok()) { return s; }
-    if (std::fread(out.data(), 1u, out.size(), _file) != out.size()) {
+    if (std::fread(out.data(), 1u, out.size(), _file) != out.size())
+    {
         return Status::error(StatusCode::io_error, "GGUF payload read failed", "file");
     }
     return Status::success();
 }
 
 [[nodiscard]] luisa::span<const std::byte>
-GgufReader::mapped_bytes(uint64_t offset, uint64_t size) const noexcept {
+GgufReader::mapped_bytes(uint64_t offset, uint64_t size) const noexcept
+{
     if (_mapped == nullptr) { return {}; }
     uint64_t end = 0;
     // Overflow and out-of-file ranges fail closed with an empty span, never a
@@ -462,18 +515,22 @@ GgufReader::mapped_bytes(uint64_t offset, uint64_t size) const noexcept {
 }
 
 [[nodiscard]] luisa::span<const std::byte>
-GgufReader::mapped_tensor_bytes(const GgufTensorInfo &tensor) const noexcept {
+GgufReader::mapped_tensor_bytes(const GgufTensorInfo& tensor) const noexcept
+{
     return mapped_bytes(tensor.data_offset, tensor.data_size);
 }
 
 [[nodiscard]] Result<luisa::unique_ptr<GgufReader, GgufReaderDeleter>>
-GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
+GgufReader::open(const luisa::filesystem::path& path, bool use_mmap)
+{
     using ReaderPtr = luisa::unique_ptr<GgufReader, GgufReaderDeleter>;
     ReaderPtr reader{new GgufReader{}};
     // ---- P3-3: read-only mapping first (falls back to std::FILE* cleanly) ----
-    if (use_mmap) {
+    if (use_mmap)
+    {
         auto mapped = map_file_read_only(path);
-        if (mapped.data != nullptr) {
+        if (mapped.data != nullptr)
+        {
             reader->_mapped = mapped.data;
             reader->_file_size = mapped.size;
 #ifdef _WIN32
@@ -486,18 +543,20 @@ GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
         }
     }
     std::FILE *file = nullptr;
-    if (reader->_mapped == nullptr) {
+    if (reader->_mapped == nullptr)
+    {
 #ifdef _WIN32
         file = _wfopen(path.c_str(), L"rb");
 #else
         file = std::fopen(path.c_str(), "rb");
 #endif
-        if (file == nullptr) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error, "cannot open GGUF file",
-                                              luisa::string{path.string()});
+        if (file == nullptr)
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "cannot open GGUF file", luisa::string{ path.string() });
         }
         auto size = file_size_of(file);
-        if (!size.ok()) {
+        if (!size.ok())
+        {
             std::fclose(file);
             return Result<ReaderPtr>::failure(std::move(size.status));
         }
@@ -509,44 +568,45 @@ GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
     // Magic "GGUF" + version.
     auto magic = cur.scalar<uint32_t>();
     if (!magic.ok()) { return Result<ReaderPtr>::failure(std::move(magic.status)); }
-    if (*magic.value != 0x46554747u) {
-        return Result<ReaderPtr>::failure(StatusCode::io_error, "not a GGUF file (bad magic)",
-                                          luisa::string{path.string()});
+    if (*magic.value != 0x46554747u)
+    {
+        return Result<ReaderPtr>::failure(StatusCode::io_error, "not a GGUF file (bad magic)", luisa::string{ path.string() });
     }
     auto version = cur.scalar<uint32_t>();
     if (!version.ok()) { return Result<ReaderPtr>::failure(std::move(version.status)); }
-    if (*version.value != 3u) {
-        return Result<ReaderPtr>::failure(StatusCode::unsupported,
-                                          "only GGUF v3 is supported", luisa::string{path.string()});
+    if (*version.value != 3u)
+    {
+        return Result<ReaderPtr>::failure(StatusCode::unsupported, "only GGUF v3 is supported", luisa::string{ path.string() });
     }
     reader->_version = *version.value;
     auto tensor_count = cur.scalar<uint64_t>();
     if (!tensor_count.ok()) { return Result<ReaderPtr>::failure(std::move(tensor_count.status)); }
-    if (*tensor_count.value == 0u || *tensor_count.value > kGgufMaxTensorCount) {
-        return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                          "GGUF tensor count out of range", "tensor_count");
+    if (*tensor_count.value == 0u || *tensor_count.value > kGgufMaxTensorCount)
+    {
+        return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor count out of range", "tensor_count");
     }
     auto kv_count = cur.scalar<uint64_t>();
     if (!kv_count.ok()) { return Result<ReaderPtr>::failure(std::move(kv_count.status)); }
-    if (*kv_count.value > kGgufMaxArrayElements) {
-        return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                          "GGUF metadata count out of range", "kv_count");
+    if (*kv_count.value > kGgufMaxArrayElements)
+    {
+        return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF metadata count out of range", "kv_count");
     }
     // Metadata key/value pairs.
-    for (uint64_t i = 0; i < *kv_count.value; ++i) {
+    for (uint64_t i = 0; i < *kv_count.value; ++i)
+    {
         auto key = cur.string(kGgufMaxStringBytes);
         if (!key.ok()) { return Result<ReaderPtr>::failure(std::move(key.status)); }
-        if ((*key.value).empty()) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "GGUF metadata key is empty", "key");
+        if ((*key.value).empty())
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF metadata key is empty", "key");
         }
-        if (reader->_metadata_index.contains(*key.value)) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "duplicate GGUF metadata key", *key.value);
+        if (reader->_metadata_index.contains(*key.value))
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "duplicate GGUF metadata key", *key.value);
         }
-        if (cur.pos > kGgufMaxMetadataBytes) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "GGUF metadata exceeds size limit", "metadata");
+        if (cur.pos > kGgufMaxMetadataBytes)
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF metadata exceeds size limit", "metadata");
         }
         auto type = cur.scalar<uint32_t>();
         if (!type.ok()) { return Result<ReaderPtr>::failure(std::move(type.status)); }
@@ -555,63 +615,68 @@ GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
         reader->_metadata_index.emplace(*key.value, reader->_metadata_entries.size());
         reader->_metadata_entries.emplace_back(std::move(*key.value), std::move(*value.value));
     }
-    if (cur.pos > kGgufMaxMetadataBytes) {
-        return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                          "GGUF metadata exceeds size limit", "metadata");
+    if (cur.pos > kGgufMaxMetadataBytes)
+    {
+        return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF metadata exceeds size limit", "metadata");
     }
     // Alignment override (rare); default 32.
-    if (auto *align = reader->metadata("general.alignment"); align != nullptr) {
+    if (auto* align = reader->metadata("general.alignment"); align != nullptr)
+    {
         const auto a = reader->meta_u64("general.alignment");
         if (!a.has_value() || *a == 0u || (*a & (*a - 1u)) != 0u ||
-            *a > 4096u) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "invalid general.alignment", "general.alignment");
+            *a > 4096u)
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "invalid general.alignment", "general.alignment");
         }
         reader->_alignment = *a;
     }
     // Tensor info table.
     reader->_tensors.reserve(static_cast<size_t>(*tensor_count.value));
-    for (uint64_t i = 0; i < *tensor_count.value; ++i) {
+    for (uint64_t i = 0; i < *tensor_count.value; ++i)
+    {
         auto name = cur.string(kGgufMaxStringBytes);
         if (!name.ok()) { return Result<ReaderPtr>::failure(std::move(name.status)); }
-        if ((*name.value).empty()) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "GGUF tensor name is empty", "tensor");
+        if ((*name.value).empty())
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor name is empty", "tensor");
         }
-        if (reader->_tensor_index.contains(*name.value)) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "duplicate GGUF tensor name", *name.value);
+        if (reader->_tensor_index.contains(*name.value))
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "duplicate GGUF tensor name", *name.value);
         }
         auto nd = cur.scalar<uint32_t>();
         if (!nd.ok()) { return Result<ReaderPtr>::failure(std::move(nd.status)); }
-        if (*nd.value == 0u || *nd.value > kGgufMaxRank) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "GGUF tensor rank out of range", *name.value);
+        if (*nd.value == 0u || *nd.value > kGgufMaxRank)
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor rank out of range", *name.value);
         }
         GgufTensorInfo info;
         info.name = std::move(*name.value);
         info.dims.resize(*nd.value);
-        for (uint32_t d = 0; d < *nd.value; ++d) {
+        for (uint32_t d = 0; d < *nd.value; ++d)
+        {
             auto dim = cur.scalar<uint64_t>();
             if (!dim.ok()) { return Result<ReaderPtr>::failure(std::move(dim.status)); }
-            if (*dim.value == 0u) {
-                return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                                  "GGUF tensor dimension is zero", info.name);
+            if (*dim.value == 0u)
+            {
+                return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor dimension is zero", info.name);
             }
             info.dims[d] = *dim.value;
         }
-        if (!checked_element_count(info.dims, info.element_count)) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "GGUF tensor element count overflow", info.name);
+        if (!checked_element_count(info.dims, info.element_count))
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor element count overflow", info.name);
         }
         auto type = cur.scalar<uint32_t>();
         if (!type.ok()) { return Result<ReaderPtr>::failure(std::move(type.status)); }
-        if (!gguf_tensor_type_supported(*type.value)) {
+        if (!gguf_tensor_type_supported(*type.value))
+        {
             return Result<ReaderPtr>::failure(
                 StatusCode::unsupported,
                 luisa::string{"unsupported GGUF tensor type "} +
                     luisa::string{gguf_tensor_type_name(*type.value)},
-                info.name);
+                info.name
+            );
         }
         info.type = *type.value;
         auto offset = cur.scalar<uint64_t>();
@@ -628,33 +693,38 @@ GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
     // Data section starts at the next alignment boundary after the header.
     uint64_t data_start = 0;
     if (!checked_align_up(cur.pos, reader->_alignment, data_start) ||
-        data_start > reader->_file_size) {
-        return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                          "GGUF data section start out of bounds", "alignment");
+        data_start > reader->_file_size)
+    {
+        return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF data section start out of bounds", "alignment");
     }
     reader->_data_start = data_start;
     // Resolve absolute offsets and validate ranges + non-overlap.
-    for (auto &t : reader->_tensors) {
+    for (auto& t : reader->_tensors)
+    {
         uint64_t abs = 0, end = 0;
         if (!checked_add(data_start, t.data_offset, abs) ||
-            !checked_add(abs, t.data_size, end) || end > reader->_file_size) {
-            return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                              "GGUF tensor payload out of file bounds", t.name);
+            !checked_add(abs, t.data_size, end) || end > reader->_file_size)
+        {
+            return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor payload out of file bounds", t.name);
         }
         t.data_offset = abs;
     }
     {
         luisa::vector<size_t> order(reader->_tensors.size());
-        for (size_t i = 0; i < order.size(); ++i) { order[i] = i; }
+        for (size_t i = 0; i < order.size(); ++i)
+        {
+            order[i] = i;
+        }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return reader->_tensors[a].data_offset < reader->_tensors[b].data_offset;
         });
         uint64_t prev_end = data_start;
-        for (auto idx : order) {
+        for (auto idx : order)
+        {
             const auto &t = reader->_tensors[idx];
-            if (t.data_offset < prev_end) {
-                return Result<ReaderPtr>::failure(StatusCode::io_error,
-                                                  "GGUF tensor payloads overlap", t.name);
+            if (t.data_offset < prev_end)
+            {
+                return Result<ReaderPtr>::failure(StatusCode::io_error, "GGUF tensor payloads overlap", t.name);
             }
             prev_end = t.data_offset + t.data_size;
         }
@@ -665,166 +735,216 @@ GgufReader::open(const luisa::filesystem::path &path, bool use_mmap) {
 // ---------------------------------------------------------------------------
 // Metadata accessors
 // ---------------------------------------------------------------------------
-[[nodiscard]] const GgufMetaValue *GgufReader::metadata(luisa::string_view key) const noexcept {
+[[nodiscard]] const GgufMetaValue* GgufReader::metadata(luisa::string_view key) const noexcept
+{
     const auto it = _metadata_index.find(key);
     if (it == _metadata_index.end()) { return nullptr; }
     return &_metadata_entries[it->second].second;
 }
 
-[[nodiscard]] luisa::optional<luisa::string_view> GgufReader::meta_string(luisa::string_view key) const noexcept {
+[[nodiscard]] luisa::optional<luisa::string_view> GgufReader::meta_string(luisa::string_view key) const noexcept
+{
     const auto *v = metadata(key);
     if (v == nullptr || v->type != GgufMetaType::string) { return luisa::nullopt; }
     return luisa::string_view{v->str};
 }
 
-[[nodiscard]] luisa::optional<uint64_t> GgufReader::meta_u64(luisa::string_view key) const noexcept {
+[[nodiscard]] luisa::optional<uint64_t> GgufReader::meta_u64(luisa::string_view key) const noexcept
+{
     const auto *v = metadata(key);
     if (v == nullptr) { return luisa::nullopt; }
-    switch (v->type) {
+    switch (v->type)
+    {
         case GgufMetaType::u8:
         case GgufMetaType::u16:
         case GgufMetaType::u32:
         case GgufMetaType::u64:
-        case GgufMetaType::boolean: return v->u64;
+    case GgufMetaType::boolean:
+        return v->u64;
         case GgufMetaType::i8:
         case GgufMetaType::i16:
         case GgufMetaType::i32:
         case GgufMetaType::i64:
             if (v->i64 < 0) { return luisa::nullopt; }
             return static_cast<uint64_t>(v->i64);
-        default: return luisa::nullopt;
+    default:
+        return luisa::nullopt;
     }
 }
 
-[[nodiscard]] luisa::optional<int64_t> GgufReader::meta_i64(luisa::string_view key) const noexcept {
+[[nodiscard]] luisa::optional<int64_t> GgufReader::meta_i64(luisa::string_view key) const noexcept
+{
     const auto *v = metadata(key);
     if (v == nullptr) { return luisa::nullopt; }
-    switch (v->type) {
+    switch (v->type)
+    {
         case GgufMetaType::i8:
         case GgufMetaType::i16:
         case GgufMetaType::i32:
-        case GgufMetaType::i64: return v->i64;
+    case GgufMetaType::i64:
+        return v->i64;
         case GgufMetaType::u8:
         case GgufMetaType::u16:
         case GgufMetaType::u32:
-        case GgufMetaType::boolean: return static_cast<int64_t>(v->u64);
+    case GgufMetaType::boolean:
+        return static_cast<int64_t>(v->u64);
         case GgufMetaType::u64:
             if (v->u64 > static_cast<uint64_t>(INT64_MAX)) { return luisa::nullopt; }
             return static_cast<int64_t>(v->u64);
-        default: return luisa::nullopt;
+    default:
+        return luisa::nullopt;
     }
 }
 
-[[nodiscard]] luisa::optional<double> GgufReader::meta_f64(luisa::string_view key) const noexcept {
+[[nodiscard]] luisa::optional<double> GgufReader::meta_f64(luisa::string_view key) const noexcept
+{
     const auto *v = metadata(key);
     if (v == nullptr) { return luisa::nullopt; }
     if (v->type == GgufMetaType::f32 || v->type == GgufMetaType::f64) { return v->f64; }
     return luisa::nullopt;
 }
 
-[[nodiscard]] luisa::optional<bool> GgufReader::meta_bool(luisa::string_view key) const noexcept {
+[[nodiscard]] luisa::optional<bool> GgufReader::meta_bool(luisa::string_view key) const noexcept
+{
     const auto *v = metadata(key);
     if (v == nullptr || v->type != GgufMetaType::boolean) { return luisa::nullopt; }
     return v->u64 != 0u;
 }
 
 [[nodiscard]] luisa::optional<luisa::span<const GgufMetaValue>>
-GgufReader::meta_array(luisa::string_view key) const noexcept {
+GgufReader::meta_array(luisa::string_view key) const noexcept
+{
     const auto *v = metadata(key);
     if (v == nullptr || v->type != GgufMetaType::array) { return luisa::nullopt; }
     return luisa::span<const GgufMetaValue>{v->array};
 }
 
 [[nodiscard]] Result<luisa::vector<luisa::string>>
-GgufReader::meta_string_array(luisa::string_view key) const {
+GgufReader::meta_string_array(luisa::string_view key) const
+{
     const auto *v = metadata(key);
     if (v == nullptr || v->type != GgufMetaType::array ||
-        v->element_type != GgufMetaType::string) {
+        v->element_type != GgufMetaType::string)
+    {
         return Result<luisa::vector<luisa::string>>::failure(
-            StatusCode::not_found, "metadata key is not a string array", luisa::string{key});
+            StatusCode::not_found, "metadata key is not a string array", luisa::string{ key }
+        );
     }
     luisa::vector<luisa::string> out;
     out.reserve(v->array.size());
-    for (const auto &e : v->array) { out.emplace_back(e.str); }
+    for (const auto& e : v->array)
+    {
+        out.emplace_back(e.str);
+    }
     return Result<luisa::vector<luisa::string>>::success(std::move(out));
 }
 
 // ---------------------------------------------------------------------------
 // Tensor access
 // ---------------------------------------------------------------------------
-[[nodiscard]] const GgufTensorInfo *GgufReader::find(luisa::string_view name) const noexcept {
+[[nodiscard]] const GgufTensorInfo* GgufReader::find(luisa::string_view name) const noexcept
+{
     const auto it = _tensor_index.find(name);
     if (it == _tensor_index.end()) { return nullptr; }
     return &_tensors[it->second];
 }
 
-[[nodiscard]] Status GgufReader::read_tensor_bytes(const GgufTensorInfo &tensor,
-                                                   luisa::span<std::byte> out) {
-    if (static_cast<uint64_t>(out.size()) != tensor.data_size) {
-        return Status::error(StatusCode::invalid_argument,
-                             "GGUF tensor byte read size mismatch", tensor.name);
+[[nodiscard]] Status GgufReader::read_tensor_bytes(const GgufTensorInfo& tensor, luisa::span<std::byte> out)
+{
+    if (static_cast<uint64_t>(out.size()) != tensor.data_size)
+    {
+        return Status::error(StatusCode::invalid_argument, "GGUF tensor byte read size mismatch", tensor.name);
     }
     return read_exact(tensor.data_offset, out);
 }
 
-[[nodiscard]] Status GgufReader::read_tensor_bytes_at(const GgufTensorInfo &tensor, uint64_t offset,
-                                                      luisa::span<std::byte> out) {
+[[nodiscard]] Status GgufReader::read_tensor_bytes_at(const GgufTensorInfo& tensor, uint64_t offset, luisa::span<std::byte> out)
+{
     uint64_t end = 0;
-    if (!checked_add(offset, out.size(), end) || end > tensor.data_size) {
-        return Status::error(StatusCode::invalid_argument,
-                             "GGUF tensor byte sub-range out of bounds", tensor.name);
+    if (!checked_add(offset, out.size(), end) || end > tensor.data_size)
+    {
+        return Status::error(StatusCode::invalid_argument, "GGUF tensor byte sub-range out of bounds", tensor.name);
     }
     return read_exact(tensor.data_offset + offset, out);
 }
 
-[[nodiscard]] Status GgufReader::read_tensor_f32(const GgufTensorInfo &tensor, luisa::span<float> out) {
-    if (static_cast<uint64_t>(out.size()) != tensor.element_count) {
-        return Status::error(StatusCode::invalid_argument,
-                             "GGUF tensor f32 read size mismatch", tensor.name);
+[[nodiscard]] Status GgufReader::read_tensor_f32(const GgufTensorInfo& tensor, luisa::span<float> out)
+{
+    if (static_cast<uint64_t>(out.size()) != tensor.element_count)
+    {
+        return Status::error(StatusCode::invalid_argument, "GGUF tensor f32 read size mismatch", tensor.name);
     }
-    if (tensor.type == static_cast<uint32_t>(GgufTensorType::f32)) {
-        return read_exact(tensor.data_offset,
-                          luisa::span<std::byte>{reinterpret_cast<std::byte *>(out.data()),
-                                                 out.size_bytes()});
+    if (tensor.type == static_cast<uint32_t>(GgufTensorType::f32))
+    {
+        return read_exact(tensor.data_offset, luisa::span<std::byte>{ reinterpret_cast<std::byte*>(out.data()), out.size_bytes() });
     }
-    if (tensor.type == static_cast<uint32_t>(GgufTensorType::bf16)) {
+    if (tensor.type == static_cast<uint32_t>(GgufTensorType::f16))
+    {
+        // Same bounded streaming shape as BF16, with the exact FP16 widening.
+        constexpr size_t        kChunkElements = 1u << 20u; // 1 Mi elements = 2 MiB staging
+        luisa::vector<uint16_t> staging;
+        staging.resize(std::min<uint64_t>(kChunkElements, tensor.element_count));
+        uint64_t done = 0;
+        while (done < tensor.element_count)
+        {
+            const uint64_t n = std::min<uint64_t>(staging.size(), tensor.element_count - done);
+            if (auto s = read_exact(tensor.data_offset + done * 2u, luisa::span<std::byte>{ reinterpret_cast<std::byte*>(staging.data()), static_cast<size_t>(n * 2u) });
+                !s.ok())
+            {
+                return s;
+            }
+            for (uint64_t i = 0; i < n; ++i)
+            {
+                out[done + i] = fp16_to_f32(staging[i]);
+            }
+            done += n;
+        }
+        return Status::success();
+    }
+    if (tensor.type == static_cast<uint32_t>(GgufTensorType::bf16))
+    {
         // Stream in bounded chunks so a huge tensor never needs a huge host
         // staging buffer.
         constexpr size_t kChunkElements = 1u << 20u;// 1 Mi elements = 2 MiB staging
         luisa::vector<uint16_t> staging;
         staging.resize(std::min<uint64_t>(kChunkElements, tensor.element_count));
         uint64_t done = 0;
-        while (done < tensor.element_count) {
+        while (done < tensor.element_count)
+        {
             const uint64_t n = std::min<uint64_t>(staging.size(), tensor.element_count - done);
-            if (auto s = read_exact(tensor.data_offset + done * 2u,
-                                    luisa::span<std::byte>{reinterpret_cast<std::byte *>(staging.data()),
-                                                           static_cast<size_t>(n * 2u)});
-                !s.ok()) {
+            if (auto s = read_exact(tensor.data_offset + done * 2u, luisa::span<std::byte>{ reinterpret_cast<std::byte*>(staging.data()), static_cast<size_t>(n * 2u) });
+                !s.ok())
+            {
                 return s;
             }
-            for (uint64_t i = 0; i < n; ++i) { out[done + i] = bf16_to_f32(staging[i]); }
+            for (uint64_t i = 0; i < n; ++i)
+            {
+                out[done + i] = bf16_to_f32(staging[i]);
+            }
             done += n;
         }
         return Status::success();
     }
-    return Status::error(StatusCode::unsupported,
-                         "tensor is not F32/BF16; use the explicit Q8_0 dequantizing read",
-                         tensor.name);
+    return Status::error(StatusCode::unsupported, "tensor is not F32/F16/BF16; use the explicit Q8_0 dequantizing read", tensor.name);
 }
 
-[[nodiscard]] Status GgufReader::read_tensor_q8_0_f32(const GgufTensorInfo &tensor, luisa::span<float> out) {
-    if (tensor.type != static_cast<uint32_t>(GgufTensorType::q8_0)) {
+[[nodiscard]] Status GgufReader::read_tensor_q8_0_f32(const GgufTensorInfo& tensor, luisa::span<float> out)
+{
+    if (tensor.type != static_cast<uint32_t>(GgufTensorType::q8_0))
+    {
         return Status::error(StatusCode::unsupported, "tensor is not Q8_0", tensor.name);
     }
-    if (static_cast<uint64_t>(out.size()) != tensor.element_count) {
-        return Status::error(StatusCode::invalid_argument,
-                             "GGUF tensor Q8_0 read size mismatch", tensor.name);
+    if (static_cast<uint64_t>(out.size()) != tensor.element_count)
+    {
+        return Status::error(StatusCode::invalid_argument, "GGUF tensor Q8_0 read size mismatch", tensor.name);
     }
     // One block at a time: 2-byte FP16 scale + 32 int8 codes.
     const uint64_t blocks = tensor.element_count / kQ8_0BlockSize;
     std::byte block[kQ8_0BlockBytes];
-    for (uint64_t b = 0; b < blocks; ++b) {
-        if (auto s = read_exact(tensor.data_offset + b * kQ8_0BlockBytes, block); !s.ok()) {
+    for (uint64_t b = 0; b < blocks; ++b)
+    {
+        if (auto s = read_exact(tensor.data_offset + b * kQ8_0BlockBytes, block); !s.ok())
+        {
             return s;
         }
         uint16_t scale_bits;
@@ -834,27 +954,37 @@ GgufReader::meta_string_array(luisa::string_view key) const {
         const uint32_t exp = (scale_bits >> 10u) & 0x1fu;
         const uint32_t mant = scale_bits & 0x03ffu;
         uint32_t bits;
-        if (exp == 0u) {
-            if (mant == 0u) {
+        if (exp == 0u)
+        {
+            if (mant == 0u)
+            {
                 bits = sign;
-            } else {
+            }
+            else
+            {
                 uint32_t m = mant;
                 int e = -14;
-                while ((m & 0x0400u) == 0u) {
+                while ((m & 0x0400u) == 0u)
+                {
                     m <<= 1u;
                     --e;
                 }
                 m &= 0x03ffu;
                 bits = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
             }
-        } else if (exp == 0x1fu) {
+        }
+        else if (exp == 0x1fu)
+        {
             bits = sign | 0x7f800000u | (mant << 13u);
-        } else {
+        }
+        else
+        {
             bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
         }
         float scale;
         std::memcpy(&scale, &bits, sizeof(scale));
-        for (uint32_t i = 0; i < kQ8_0BlockSize; ++i) {
+        for (uint32_t i = 0; i < kQ8_0BlockSize; ++i)
+        {
             const auto code = static_cast<int8_t>(block[2u + i]);
             out[b * kQ8_0BlockSize + i] = scale * static_cast<float>(code);
         }
@@ -862,19 +992,23 @@ GgufReader::meta_string_array(luisa::string_view key) const {
     return Status::success();
 }
 
-[[nodiscard]] Status GgufReader::read_tensor_q5_1_f32(const GgufTensorInfo &tensor, luisa::span<float> out) {
-    if (tensor.type != static_cast<uint32_t>(GgufTensorType::q5_1)) {
+[[nodiscard]] Status GgufReader::read_tensor_q5_1_f32(const GgufTensorInfo& tensor, luisa::span<float> out)
+{
+    if (tensor.type != static_cast<uint32_t>(GgufTensorType::q5_1))
+    {
         return Status::error(StatusCode::unsupported, "tensor is not Q5_1", tensor.name);
     }
-    if (static_cast<uint64_t>(out.size()) != tensor.element_count) {
-        return Status::error(StatusCode::invalid_argument,
-                             "GGUF tensor Q5_1 read size mismatch", tensor.name);
+    if (static_cast<uint64_t>(out.size()) != tensor.element_count)
+    {
+        return Status::error(StatusCode::invalid_argument, "GGUF tensor Q5_1 read size mismatch", tensor.name);
     }
     // One block at a time: 2-byte FP16 d + 2-byte FP16 m + 4-byte qh + 16-byte qs.
     const uint64_t blocks = tensor.element_count / kQ5_1BlockSize;
     std::byte block[kQ5_1BlockBytes];
-    for (uint64_t b = 0; b < blocks; ++b) {
-        if (auto s = read_exact(tensor.data_offset + b * kQ5_1BlockBytes, block); !s.ok()) {
+    for (uint64_t b = 0; b < blocks; ++b)
+    {
+        if (auto s = read_exact(tensor.data_offset + b * kQ5_1BlockBytes, block); !s.ok())
+        {
             return s;
         }
         dequantize_q5_1_block(block, out.data() + b * kQ5_1BlockSize);
@@ -882,19 +1016,23 @@ GgufReader::meta_string_array(luisa::string_view key) const {
     return Status::success();
 }
 
-[[nodiscard]] Status GgufReader::read_tensor_iq4_nl_f32(const GgufTensorInfo &tensor, luisa::span<float> out) {
-    if (tensor.type != static_cast<uint32_t>(GgufTensorType::iq4_nl)) {
+[[nodiscard]] Status GgufReader::read_tensor_iq4_nl_f32(const GgufTensorInfo& tensor, luisa::span<float> out)
+{
+    if (tensor.type != static_cast<uint32_t>(GgufTensorType::iq4_nl))
+    {
         return Status::error(StatusCode::unsupported, "tensor is not IQ4_NL", tensor.name);
     }
-    if (static_cast<uint64_t>(out.size()) != tensor.element_count) {
-        return Status::error(StatusCode::invalid_argument,
-                             "GGUF tensor IQ4_NL read size mismatch", tensor.name);
+    if (static_cast<uint64_t>(out.size()) != tensor.element_count)
+    {
+        return Status::error(StatusCode::invalid_argument, "GGUF tensor IQ4_NL read size mismatch", tensor.name);
     }
     // One block at a time: 2-byte FP16 d + 16-byte qs of 4-bit table indices.
     const uint64_t blocks = tensor.element_count / kIQ4_NLBlockSize;
     std::byte block[kIQ4_NLBlockBytes];
-    for (uint64_t b = 0; b < blocks; ++b) {
-        if (auto s = read_exact(tensor.data_offset + b * kIQ4_NLBlockBytes, block); !s.ok()) {
+    for (uint64_t b = 0; b < blocks; ++b)
+    {
+        if (auto s = read_exact(tensor.data_offset + b * kIQ4_NLBlockBytes, block); !s.ok())
+        {
             return s;
         }
         dequantize_iq4_nl_block(block, out.data() + b * kIQ4_NLBlockSize);

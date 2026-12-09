@@ -40,7 +40,8 @@
 #include "qwen4/qwen4_model.h"
 #include "qwen/read_only_buffer_manager.h"
 
-namespace luisa::qwen4 {
+namespace luisa::qwen4
+{
 
 // One uploaded persistent tensor: exactly one of the storage forms is
 // populated (data+scales for packed matrices, f32 for dense 1-D/conv).
@@ -73,10 +74,30 @@ struct Qwen4ExpertLayout {
     uint64_t scales_down_word_offset{0};
     uint64_t scales_down_words{0};
     uint64_t total_bytes{0};
-    [[nodiscard]] static Result<Qwen4ExpertLayout> compute(const Qwen4Geometry &g,
-                                                           Qwen4WeightFormat format,
-                                                           uint32_t w4_group) noexcept;
+    [[nodiscard]] static Result<Qwen4ExpertLayout> compute(const Qwen4Geometry& g, Qwen4WeightFormat format, uint32_t w4_group) noexcept;
 };
+
+// Host-only raw Q8_0 source packing result: engine ABI words/scales, copied
+// verbatim from GGUF blocks (no dequantize/re-quantize).
+struct Qwen4RawQ8Matrix {
+    luisa::vector<uint32_t> words;
+    luisa::vector<float>    scales;
+};
+
+// Raw Q8_0 source -> engine [words | scales] for one canonical matrix. Requires
+// every source of `ref` to be Q8_0 and only raw-compatible transforms (none,
+// v_head_rows, v_head_cols); fails closed otherwise.
+[[nodiscard]] Result<Qwen4RawQ8Matrix> qwen4_pack_q8_0_raw_matrix(
+    GgufSplitSet& gguf, const Qwen4Geometry& geometry, const Qwen4TensorRef& ref,
+    uint64_t rows, uint64_t cols
+) noexcept;
+
+// Raw Q8_0 gate/up/down refs -> one Qwen4ExpertLayout blob (same offsets and
+// padding as the FP32 packing path).
+[[nodiscard]] Result<luisa::vector<std::byte>> qwen4_pack_q8_0_raw_expert_blob(
+    GgufSplitSet& gguf, const Qwen4Geometry& geometry, const Qwen4ExpertLayout& layout,
+    luisa::span<const Qwen4TensorRef> refs
+) noexcept;
 
 // Resolved device views of one resident expert's sub-regions.
 struct Qwen4ExpertViews {
@@ -89,7 +110,12 @@ struct Qwen4ExpertViews {
     bool is_mtp{false};
 };
 
-class Qwen4WeightStore {
+// Owns the reopened GGUF reader + copied expert source descriptors used
+// by lazy Offload factories (defined in qwen4_weights.cpp).
+struct Qwen4LazyExpertContext;
+
+class Qwen4WeightStore
+{
 public:
     struct Deleter {
         void operator()(Qwen4WeightStore *p) const noexcept { luisa::delete_with_allocator(p); }
@@ -100,7 +126,8 @@ public:
     // Movable, non-copyable; unpin on destruction. The views are valid only
     // while the guard is alive. Submit wave compute BEFORE destroying the
     // guard whenever another wave follows on the same stream.
-    class ExpertWaveGuard {
+    class ExpertWaveGuard
+    {
     public:
         ExpertWaveGuard() noexcept = default;
         ExpertWaveGuard(ExpertWaveGuard &&) noexcept = default;
@@ -136,39 +163,38 @@ public:
     // count above 3072 with an explicit hint; out_of_memory (itemized) when
     // the budget cannot hold persistent + one expert page.
     [[nodiscard]] static Result<luisa::qwen::ReadOnlyBufferScheduleConfig>
-    compute_schedule_config(const Qwen4Geometry &geom, const Qwen4WeightConfig &cfg,
-                            uint32_t tile_size_bytes, uint64_t persistent_bytes,
-                            uint64_t expert_blob_bytes, bool is_vulkan) noexcept;
+    compute_schedule_config(const Qwen4Geometry& geom, const Qwen4WeightConfig& cfg, uint32_t tile_size_bytes, uint64_t persistent_bytes, uint64_t expert_blob_bytes, bool is_vulkan) noexcept;
 
     // Build the store from a validated checkpoint. Every persistent tensor is
-    // decoded (F32/BF16/Q8_0 source) and packed into the configured format;
-    // every routed expert is packed into its single Offload blob.
-    [[nodiscard]] static Result<Ptr> create(compute::Device &device, compute::Stream &stream,
-                                            const GgufSplitSet &gguf, const Qwen4Model &model,
-                                            const Qwen4WeightConfig &config) noexcept;
+    // eagerly decoded (F32/BF16/Q8_0 source) and packed into the configured
+    // format. Real-GGUF routed experts scheduled for Offload are registered as
+    // LAZY factories: each factory owns a REOPENED shard set plus copied
+    // geometry/source descriptors and packs exactly one expert on page-in
+    // (host RAM tracks residency, not all 10,240 experts). --no-offload and
+    // mock experts remain eager. The passed gguf/model only need to live
+    // through this call.
+    [[nodiscard]] static Result<Ptr> create(compute::Device& device, compute::Stream& stream, const GgufSplitSet& gguf, const Qwen4Model& model, const Qwen4WeightConfig& config) noexcept;
     // Same, sourcing FP32 master weights from a mock checkpoint.
-    [[nodiscard]] static Result<Ptr> create_from_mock(compute::Device &device,
-                                                      compute::Stream &stream,
-                                                      const Qwen4MockCheckpoint &mock,
-                                                      const Qwen4WeightConfig &config) noexcept;
-    ~Qwen4WeightStore() noexcept = default;
+    [[nodiscard]] static Result<Ptr> create_from_mock(compute::Device& device, compute::Stream& stream, const Qwen4MockCheckpoint& mock, const Qwen4WeightConfig& config) noexcept;
+    // Out-of-line: destroys the lazy factory context (incomplete in this header).
+    ~Qwen4WeightStore() noexcept;
     Qwen4WeightStore(const Qwen4WeightStore &) = delete;
     Qwen4WeightStore &operator=(const Qwen4WeightStore &) = delete;
 
     [[nodiscard]] const Qwen4PersistentTensor *persistent(
-        Qwen4TensorRole role, uint32_t layer = kQwen4GlobalLayer) const noexcept;
+        Qwen4TensorRole role, uint32_t layer = kQwen4GlobalLayer
+    ) const noexcept;
     // Wave acquisition (see the class note). Fails closed before evicting
     // anything: invalid_argument for an out-of-range expert, out_of_memory
     // when the deduplicated wave exceeds max_wave_experts().
     [[nodiscard]] Result<ExpertWaveGuard> acquire_expert_wave(
-        uint32_t layer, bool is_mtp, luisa::span<const uint32_t> expert_ids) noexcept;
-    [[nodiscard]] bool is_expert_resident(uint32_t layer, bool is_mtp,
-                                          uint32_t expert_id) const noexcept;
+        uint32_t layer, bool is_mtp, luisa::span<const uint32_t> expert_ids
+    ) noexcept;
+    [[nodiscard]] bool     is_expert_resident(uint32_t layer, bool is_mtp, uint32_t expert_id) const noexcept;
     [[nodiscard]] uint32_t max_wave_experts() const noexcept { return _max_wave_experts; }
     // Dynamic importance heuristic (Plan 01 section 3.4): EMA-update the hit
     // score of every expert of the layer and push it to the manager.
-    [[nodiscard]] Status record_router_hits(uint32_t layer, bool is_mtp,
-                                            luisa::span<const uint32_t> expert_ids) noexcept;
+    [[nodiscard]] Status                           record_router_hits(uint32_t layer, bool is_mtp, luisa::span<const uint32_t> expert_ids) noexcept;
     [[nodiscard]] luisa::qwen::ReadOnlyBufferStats buffer_stats() const noexcept;
     void trim_free_heaps() noexcept;
     [[nodiscard]] const Qwen4Geometry &geometry() const noexcept { return _geometry; }
@@ -183,10 +209,7 @@ public:
 
 private:
     Qwen4WeightStore() noexcept = default;
-    [[nodiscard]] Status schedule_impl(compute::Device &device, compute::Stream &stream,
-                                       luisa::vector<luisa::qwen::ReadOnlyBufferRequest> &&requests,
-                                       const Qwen4WeightConfig &config, uint64_t persistent_bytes,
-                                       uint64_t expert_blob_bytes) noexcept;
+    [[nodiscard]] Status schedule_impl(compute::Device& device, compute::Stream& stream, luisa::vector<luisa::qwen::ReadOnlyBufferRequest>&& requests, const Qwen4WeightConfig& config, uint64_t persistent_bytes, uint64_t expert_blob_bytes) noexcept;
     // O(1) persistent() lookup: one slot per (layer slot, role). The layer slot
     // is `layer`, with kQwen4GlobalLayer mapped to `num_layers`; the role count
     // is derived from the roles actually registered, so a new Qwen4TensorRole
@@ -197,11 +220,12 @@ private:
     // stamps, last pushed importance). No allocation happens per wave or per
     // router-hit update afterwards.
     void init_hot_scratch() noexcept;
-    [[nodiscard]] const luisa::string &expert_name(uint32_t layer, bool is_mtp,
-                                                   uint32_t expert_id) const noexcept;
-    [[nodiscard]] Qwen4ExpertViews resolve_expert_views(const luisa::string &name, uint32_t layer,
-                                                        bool is_mtp, uint32_t expert_id) noexcept;
+    [[nodiscard]] const luisa::string& expert_name(uint32_t layer, bool is_mtp, uint32_t expert_id) const noexcept;
+    [[nodiscard]] Qwen4ExpertViews     resolve_expert_views(const luisa::string& name, uint32_t layer, bool is_mtp, uint32_t expert_id) noexcept;
 
+    // Declared before _manager: the manager (and its factories) is
+    // destroyed first, so the factory context always outlives it.
+    luisa::unique_ptr<Qwen4LazyExpertContext> _lazy_experts;
     luisa::qwen::ReadOnlyBufferManager _manager;
     Qwen4Geometry _geometry{};
     Qwen4WeightFormat _format{Qwen4WeightFormat::bf16};

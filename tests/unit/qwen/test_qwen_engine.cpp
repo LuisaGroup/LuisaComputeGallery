@@ -38,13 +38,15 @@ using namespace luisa::qwen;
 using namespace boost::ut;
 using namespace boost::ut::literals;
 
-namespace {
+namespace
+{
 
 // ---------------------------------------------------------------------------
 // engine.cpp: kernel-kind names + deterministic argmax
 // ---------------------------------------------------------------------------
 
-void test_kernel_kind_names() {
+void test_kernel_kind_names()
+{
     expect(qwen_kernel_kind_name(QwenKernelKind::dsl) == "dsl");
     expect(qwen_kernel_kind_name(QwenKernelKind::tile) == "tile");
     expect(qwen_kernel_kind_name(static_cast<QwenKernelKind>(7u)) == "unknown");
@@ -53,7 +55,8 @@ void test_kernel_kind_names() {
 // opt_plan/09 N4.2: the conditional-WHILE chunk is REFUSED before any device work
 // when the request cannot be honoured. These are the host-side negative paths the
 // engine and the CLI both rely on (qwen_validate_while_request is the single gate).
-void test_while_request_validation() {
+void test_while_request_validation()
+{
     QwenWhileRequest request;
     request.requested = true;
     request.chunk = 4u;
@@ -131,7 +134,8 @@ void test_while_request_validation() {
         << "the PDL summary carries the reason";
 }
 
-void test_temperature_sampling() {
+void test_temperature_sampling()
+{
     QwenSampleOptions options;
     options.temperature = 0.0f;
     options.seed = 12345u;
@@ -146,7 +150,8 @@ void test_temperature_sampling() {
     QwenSampleOptions other_seed = options;
     other_seed.seed++;
     bool seed_or_draw_changes = false;
-    for (uint64_t i = 0; i < 32u; i++) {
+    for (uint64_t i = 0; i < 32u; i++)
+    {
         auto x = qwen_sample(tied, options, i);
         auto y = qwen_sample(tied, other_seed, i);
         expect(x.ok() && y.ok());
@@ -157,7 +162,8 @@ void test_temperature_sampling() {
     // A sharply peaked distribution must select its maximum for every draw.
     const float peaked[] = {-1000.0f, 1000.0f, -1000.0f};
     options.temperature = 0.01f;
-    for (uint64_t i = 0; i < 64u; i++) {
+    for (uint64_t i = 0; i < 64u; i++)
+    {
         auto x = qwen_sample(peaked, options, i);
         expect(x.ok() && *x.value == 1u);
     }
@@ -165,16 +171,22 @@ void test_temperature_sampling() {
     // -infinity masks entries; +infinity entries share the limiting mass.
     options.temperature = 0.7f;
     const float masked[] = {-INFINITY, 0.0f, -INFINITY};
-    for (uint64_t i = 0; i < 16u; i++) {
+    for (uint64_t i = 0; i < 16u; i++)
+    {
         auto x = qwen_sample(masked, options, i);
         expect(x.ok() && *x.value == 1u);
     }
     const float infinities[] = {INFINITY, -100.0f, INFINITY};
     bool inf0 = false, inf2 = false;
-    for (uint64_t i = 0; i < 64u; i++) {
+    for (uint64_t i = 0; i < 64u; i++)
+    {
         auto x = qwen_sample(infinities, options, i);
         expect(x.ok());
-        if (x.ok()) { inf0 |= *x.value == 0u; inf2 |= *x.value == 2u; }
+        if (x.ok())
+        {
+            inf0 |= *x.value == 0u;
+            inf2 |= *x.value == 2u;
+        }
     }
     expect(inf0 && inf2);
 
@@ -200,20 +212,24 @@ void test_temperature_sampling() {
 // the top-k highest, then the smallest top_p prefix) instead of reusing the
 // sampler's own ordering helpers.
 [[nodiscard]] luisa::vector<double> reference_chain_probs(
-    luisa::span<const float> logits, const QwenSampleOptions &options) {
+    luisa::span<const float> logits, const QwenSampleOptions& options
+)
+{
     const auto n = static_cast<uint32_t>(logits.size());
     luisa::vector<double> probs(n, 0.0);
     double max_logit = -INFINITY;
-    for (const auto v : logits) { max_logit = std::max(max_logit, static_cast<double>(v)); }
+    for (const auto v : logits)
+    {
+        max_logit = std::max(max_logit, static_cast<double>(v));
+    }
     const double t = static_cast<double>(options.temperature);
-    const double cutoff = options.min_p > 0.0f
-                              ? max_logit + t * std::log(static_cast<double>(options.min_p))
-                              : -INFINITY;
+    const double cutoff = options.min_p > 0.0f ? max_logit + t * std::log(static_cast<double>(options.min_p)) : -INFINITY;
     const auto weight = [&](uint32_t i) {
         return std::exp((static_cast<double>(logits[i]) - max_logit) / t);
     };
     luisa::vector<uint32_t> kept;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n; i++)
+    {
         const auto v = static_cast<double>(logits[i]);
         if (v == -INFINITY || v < cutoff) { continue; }
         kept.push_back(i);
@@ -221,18 +237,24 @@ void test_temperature_sampling() {
     const auto desc = [&](uint32_t a, uint32_t b) {
         return logits[a] != logits[b] ? logits[a] > logits[b] : a < b;
     };
-    if (options.top_k > 0u && options.top_k < kept.size()) {
+    if (options.top_k > 0u && options.top_k < kept.size())
+    {
         std::partial_sort(kept.begin(), kept.begin() + options.top_k, kept.end(), desc);
         kept.resize(options.top_k);
     }
-    if (options.top_p < 1.0f) {
+    if (options.top_p < 1.0f)
+    {
         std::sort(kept.begin(), kept.end(), desc);
         double total = 0.0;
-        for (const auto i : kept) { total += weight(i); }
+        for (const auto i : kept)
+        {
+            total += weight(i);
+        }
         const double target = static_cast<double>(options.top_p) * total;
         double cumulative = 0.0;
         size_t take = 0u;
-        for (size_t j = 0u; j < kept.size(); j++) {
+        for (size_t j = 0u; j < kept.size(); j++)
+        {
             cumulative += weight(kept[j]);
             take = j + 1u;
             if (cumulative >= target) { break; }
@@ -240,8 +262,14 @@ void test_temperature_sampling() {
         kept.resize(take);
     }
     double total = 0.0;
-    for (const auto i : kept) { total += weight(i); }
-    for (const auto i : kept) { probs[i] = weight(i) / total; }
+    for (const auto i : kept)
+    {
+        total += weight(i);
+    }
+    for (const auto i : kept)
+    {
+        probs[i] = weight(i) / total;
+    }
     return probs;
 }
 
@@ -258,21 +286,28 @@ struct SamplerJudgement {
 // BOTH a KL divergence and a chi-square statistic. `dof` counts the bins with an
 // expected count >= 5 (the standard chi-square validity rule), and the caller's
 // bound is `dof + 6 * sqrt(2 * dof)`, i.e. roughly a 1e-6 upper tail.
-[[nodiscard]] SamplerJudgement judge_histogram(luisa::span<const double> reference,
-                                               luisa::span<const uint64_t> histogram) {
+[[nodiscard]] SamplerJudgement judge_histogram(luisa::span<const double> reference, luisa::span<const uint64_t> histogram)
+{
     SamplerJudgement j;
-    for (const auto p : reference) {
+    for (const auto p : reference)
+    {
         if (p > 0.0) { j.support++; }
     }
-    for (size_t i = 0u; i < reference.size(); i++) { j.draws += histogram[i]; }
+    for (size_t i = 0u; i < reference.size(); i++)
+    {
+        j.draws += histogram[i];
+    }
     const auto total = static_cast<double>(j.draws);
-    for (size_t i = 0u; i < reference.size(); i++) {
+    for (size_t i = 0u; i < reference.size(); i++)
+    {
         const auto observed = static_cast<double>(histogram[i]);
         const auto expected = reference[i] * total;
-        if (observed > 0.0) {
+        if (observed > 0.0)
+        {
             j.kl += (observed / total) * std::log((observed / total) / reference[i]);
         }
-        if (expected >= 5.0) {
+        if (expected >= 5.0)
+        {
             const auto d = observed - expected;
             j.chi2 += d * d / expected;
             j.dof++;
@@ -282,7 +317,8 @@ struct SamplerJudgement {
     return j;
 }
 
-void test_sampler_option_validation() {
+void test_sampler_option_validation()
+{
     QwenSampleOptions good;
     good.temperature = 0.8f;
     expect(validate_qwen_sample_options(good).ok()) << "the defaults with a temperature are valid";
@@ -333,7 +369,8 @@ void test_sampler_option_validation() {
     expect(!qwen_sample(logits, invalid, 0u).ok());
 }
 
-void test_sampler_default_parity() {
+void test_sampler_default_parity()
+{
     // The pre-P1-4 reference verbatim: index-order FP64 cumulative scan with the
     // same counter-based SplitMix64 draw. With every filter disabled the chain
     // MUST reproduce it token for token, so this oracle is the regression guard
@@ -349,15 +386,20 @@ void test_sampler_default_parity() {
         const auto bits = splitmix64(seed ^ splitmix64(draw_index)) >> 11u;
         const auto u = (static_cast<double>(bits) + 0.5) * (1.0 / 9007199254740992.0);
         double max_logit = -INFINITY;
-        for (const auto v : logits) { max_logit = std::max(max_logit, static_cast<double>(v)); }
+        for (const auto v : logits)
+        {
+            max_logit = std::max(max_logit, static_cast<double>(v));
+        }
         double total = 0.0;
-        for (const auto v : logits) {
+        for (const auto v : logits)
+        {
             if (v != -INFINITY) { total += std::exp(static_cast<double>(v) - max_logit); }
         }
         const auto threshold = u * total;
         double cumulative = 0.0;
         uint32_t last_nonzero = 0u;
-        for (uint32_t i = 0u; i < static_cast<uint32_t>(logits.size()); i++) {
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(logits.size()); i++)
+        {
             const auto v = logits[i];
             if (v == -INFINITY) { continue; }
             const auto weight = std::exp(static_cast<double>(v) - max_logit);
@@ -374,13 +416,18 @@ void test_sampler_default_parity() {
         state = state * 6364136223846793005ull + 1442695040888963407ull;
         return static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(state >> 33u))) / 429496729.0;
     };
-    for (uint32_t round = 0u; round < 24u; round++) {
+    for (uint32_t round = 0u; round < 24u; round++)
+    {
         luisa::vector<float> logits(64u + round * 7u);
-        for (auto &v : logits) { v = static_cast<float>(next()); }
+        for (auto& v : logits)
+        {
+            v = static_cast<float>(next());
+        }
         QwenSampleOptions options;
         options.temperature = 1.0f;
         options.seed = 0x51f15eED1234abcdull + round;
-        for (uint64_t draw = 0u; draw < 16u; draw++) {
+        for (uint64_t draw = 0u; draw < 16u; draw++)
+        {
             const auto got = qwen_sample(logits, options, draw);
             expect(got.ok());
             expect(*got.value == legacy(logits, options.seed, draw))
@@ -389,7 +436,8 @@ void test_sampler_default_parity() {
         // -inf masked entries keep the same parity.
         logits[1] = -INFINITY;
         logits[5] = -INFINITY;
-        for (uint64_t draw = 0u; draw < 8u; draw++) {
+        for (uint64_t draw = 0u; draw < 8u; draw++)
+        {
             const auto got = qwen_sample(logits, options, draw);
             expect(got.ok());
             expect(*got.value == legacy(logits, options.seed, draw));
@@ -397,7 +445,8 @@ void test_sampler_default_parity() {
     }
 }
 
-void test_sampler_chain_deterministic() {
+void test_sampler_chain_deterministic()
+{
     QwenSampleOptions options;
     options.temperature = 0.8f;
     options.seed = 777u;
@@ -405,20 +454,23 @@ void test_sampler_chain_deterministic() {
     // top_k = 1 is exactly the argmax for every draw.
     const float peaked[] = {-30.0f, 12.5f, 3.0f, 3.0f, -11.0f};
     options.top_k = 1u;
-    for (uint64_t draw = 0u; draw < 256u; draw++) {
+    for (uint64_t draw = 0u; draw < 256u; draw++)
+    {
         const auto got = qwen_sample(peaked, options, draw);
         expect(got.ok() && *got.value == 1u) << "top_k = 1 selects the argmax";
     }
     // ... and it still resolves the LOWEST index on a tie.
     const float tied_max[] = {-30.0f, 12.5f, 12.5f, 12.5f, -11.0f};
-    for (uint64_t draw = 0u; draw < 256u; draw++) {
+    for (uint64_t draw = 0u; draw < 256u; draw++)
+    {
         const auto got = qwen_sample(tied_max, options, draw);
         expect(got.ok() && *got.value == 1u) << "top_k = 1 keeps the lowest index on a tie";
     }
     // top_k = 2 keeps both tied maxima and nothing below the k-th value.
     options.top_k = 2u;
     bool saw_b = false, saw_c = false, saw_other = false;
-    for (uint64_t draw = 0u; draw < 512u; draw++) {
+    for (uint64_t draw = 0u; draw < 512u; draw++)
+    {
         const auto got = qwen_sample(tied_max, options, draw);
         expect(got.ok());
         saw_b |= *got.value == 1u;
@@ -430,7 +482,8 @@ void test_sampler_chain_deterministic() {
     // top_k = 3 keeps the third tied entry (index 3) as well.
     options.top_k = 3u;
     bool saw_d = false;
-    for (uint64_t draw = 0u; draw < 512u; draw++) {
+    for (uint64_t draw = 0u; draw < 512u; draw++)
+    {
         const auto got = qwen_sample(tied_max, options, draw);
         saw_d |= *got.value == 3u;
     }
@@ -440,7 +493,8 @@ void test_sampler_chain_deterministic() {
     options = QwenSampleOptions{};
     options.temperature = 0.8f;
     options.top_p = 1e-6f;
-    for (uint64_t draw = 0u; draw < 256u; draw++) {
+    for (uint64_t draw = 0u; draw < 256u; draw++)
+    {
         const auto got = qwen_sample(peaked, options, draw);
         expect(got.ok() && *got.value == 1u) << "a tiny top_p keeps exactly one token";
     }
@@ -449,7 +503,8 @@ void test_sampler_chain_deterministic() {
     options.temperature = 0.8f;
     options.min_p = 1.0f;
     bool saw_tie_b = false, saw_tie_c = false, saw_low = false;
-    for (uint64_t draw = 0u; draw < 512u; draw++) {
+    for (uint64_t draw = 0u; draw < 512u; draw++)
+    {
         const auto got = qwen_sample(tied_max, options, draw);
         expect(got.ok());
         saw_tie_b |= *got.value == 1u || *got.value == 2u || *got.value == 3u;
@@ -460,7 +515,8 @@ void test_sampler_chain_deterministic() {
     expect(!saw_low) << "min_p = 1 drops every token below the max";
     // On a distribution with a unique maximum min_p = 1.0 is exactly greedy.
     const float unique_max[] = {-3.0f, 9.0f, 8.9f, 8.0f};
-    for (uint64_t draw = 0u; draw < 256u; draw++) {
+    for (uint64_t draw = 0u; draw < 256u; draw++)
+    {
         const auto got = qwen_sample(unique_max, options, draw);
         expect(got.ok() && *got.value == 1u);
     }
@@ -471,7 +527,8 @@ void test_sampler_chain_deterministic() {
     options.temperature = 1.0f;
     options.min_p = 0.99f;
     const float narrow[] = {0.0f, 10.0f, -10.0f};
-    for (uint64_t draw = 0u; draw < 128u; draw++) {
+    for (uint64_t draw = 0u; draw < 128u; draw++)
+    {
         const auto got = qwen_sample(narrow, options, draw);
         expect(got.ok() && *got.value == 1u);
     }
@@ -483,10 +540,12 @@ void test_sampler_chain_deterministic() {
     options.top_p = 0.9f;
     options.min_p = 0.05f;
     luisa::vector<float> logits(512u);
-    for (uint32_t i = 0u; i < logits.size(); i++) {
+    for (uint32_t i = 0u; i < logits.size(); i++)
+    {
         logits[i] = -static_cast<float>(i) * 0.05f;
     }
-    for (uint64_t draw = 0u; draw < 512u; draw++) {
+    for (uint64_t draw = 0u; draw < 512u; draw++)
+    {
         const auto got = qwen_sample(logits, options, draw);
         expect(got.ok());
         expect(*got.value < 40u) << "the combined chain stays inside top_k";
@@ -508,14 +567,16 @@ void test_sampler_chain_deterministic() {
     options = QwenSampleOptions{};
     options.temperature = 1.0f;
     options.top_k = 1u;
-    for (uint64_t draw = 0u; draw < 64u; draw++) {
+    for (uint64_t draw = 0u; draw < 64u; draw++)
+    {
         const auto got = qwen_sample(infinities, options, draw);
         expect(got.ok() && *got.value == 0u) << "top_k = 1 over +inf entries takes the lowest index";
     }
     options = QwenSampleOptions{};
     options.temperature = 1.0f;
     bool saw_inf0 = false, saw_inf2 = false, saw_finite = false;
-    for (uint64_t draw = 0u; draw < 128u; draw++) {
+    for (uint64_t draw = 0u; draw < 128u; draw++)
+    {
         const auto got = qwen_sample(infinities, options, draw);
         expect(got.ok());
         saw_inf0 |= *got.value == 0u;
@@ -526,18 +587,21 @@ void test_sampler_chain_deterministic() {
         << "+inf entries own the mass and finite logits never win";
 }
 
-void test_sampler_chain_statistics() {
+void test_sampler_chain_statistics()
+{
     // A realistic multi-modal logit row: three peaks of different heights over a
     // long, smooth tail (248-ish-token vocabulary scaled down so a host test can
     // afford the draws). Every filter case below runs the SAME row.
     luisa::vector<float> logits(128u);
-    for (uint32_t i = 0u; i < logits.size(); i++) {
+    for (uint32_t i = 0u; i < logits.size(); i++)
+    {
         const auto x = static_cast<double>(i);
         logits[i] = static_cast<float>(
             6.0 * std::exp(-0.5 * (x - 3.0) * (x - 3.0) / 4.0) +
             4.0 * std::exp(-0.5 * (x - 17.0) * (x - 17.0) / 9.0) +
             2.5 * std::exp(-0.5 * (x - 61.0) * (x - 61.0) / 25.0) +
-            0.6 * std::sin(x * 0.7) - 0.004 * x);
+            0.6 * std::sin(x * 0.7) - 0.004 * x
+        );
     }
     struct Case {
         const char *name;
@@ -556,7 +620,8 @@ void test_sampler_chain_statistics() {
         {"top_p=1e-3", 0.8f, 0.0f, 1e-3f, 0u},
     };
     constexpr uint64_t draws = 200000u;
-    for (const auto &c : cases) {
+    for (const auto& c : cases)
+    {
         QwenSampleOptions options;
         options.temperature = c.temperature;
         options.min_p = c.min_p;
@@ -566,9 +631,11 @@ void test_sampler_chain_statistics() {
         const auto reference = reference_chain_probs(logits, options);
         luisa::vector<uint64_t> histogram(reference.size(), 0u);
         bool all_ok = true;
-        for (uint64_t draw = 0u; draw < draws; draw++) {
+        for (uint64_t draw = 0u; draw < draws; draw++)
+        {
             const auto got = qwen_sample(logits, options, draw);
-            if (!got.ok() || *got.value >= histogram.size()) {
+            if (!got.ok() || *got.value >= histogram.size())
+            {
                 all_ok = false;
                 break;
             }
@@ -588,12 +655,12 @@ void test_sampler_chain_statistics() {
         expect(judgement.support >= 1u) << c.name;
         if (c.top_k == 16u) { expect(judgement.support <= 16u) << "top_k bounds the support"; }
         if (c.min_p == 1.0f) { expect(judgement.dof <= 2u) << "min_p = 1 keeps only the max-tied set"; }
-        std::printf("  sampler chain %-18s support=%u kl=%.3e chi2=%.1f/%u\n", c.name,
-                    judgement.support, judgement.kl, judgement.chi2, judgement.dof);
+        std::printf("  sampler chain %-18s support=%u kl=%.3e chi2=%.1f/%u\n", c.name, judgement.support, judgement.kl, judgement.chi2, judgement.dof);
     }
 }
 
-void test_argmax() {
+void test_argmax()
+{
     // lowest-index ties
     const float tied[] = {1.0f, 3.0f, 3.0f, 2.0f};
     auto a = qwen_argmax(tied);
@@ -636,7 +703,8 @@ void test_argmax() {
 
 // QwenEngine::create must fail closed on invalid handles BEFORE touching any
 // backend (device-light: a default-constructed Device/Stream is invalid).
-void test_create_invalid_handles() {
+void test_create_invalid_handles()
+{
     compute::Device device;// invalid (no backend)
     compute::Stream stream;
     Qwen35Model model;// default-constructed; never reached
@@ -657,7 +725,8 @@ void test_create_invalid_handles() {
 // the device-free half of that contract; the helper's own gates (config validation,
 // the cuda/LUISA_CUDA_TILE_IR requirement, the typed-FP8 compile probe) are covered
 // by test_qwen_native_gemm and by an explicit --cuda-tile-fp8 run.
-void test_cuda_tile_prefill_defaults() {
+void test_cuda_tile_prefill_defaults()
+{
     const QwenEngineOptions options;
     expect(!options.cuda_tile_fp8_prefill);
     expect(options.cuda_tile_m == 64u);
@@ -696,7 +765,8 @@ void test_cuda_tile_prefill_defaults() {
 // exact hit, checkpoint partial reuse, the FP8 64-alignment gate and the miss
 // fallback. No GPU, no model, no stream.
 // ---------------------------------------------------------------------------
-void test_prefix_cache_defaults() {
+void test_prefix_cache_defaults()
+{
     const QwenEngineOptions options;
     // OFF by default and the historical single-shot path is unchanged by
     // construction: the executor's mirror/checkpoint code is guarded by this flag.
@@ -715,22 +785,18 @@ void test_prefix_cache_defaults() {
     expect(info.prefix_cache_host_bytes == 0ull);
 }
 
-void test_prefix_lcp() {
+void test_prefix_lcp()
+{
     const uint32_t a[] = {1u, 2u, 3u, 4u};
     const uint32_t ab[] = {1u, 2u, 9u, 9u};
     const uint32_t prefix[] = {1u, 2u};
     const uint32_t same[] = {1u, 2u, 3u, 4u};
     const uint32_t none[] = {7u, 2u, 3u, 4u};
-    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
-                                  luisa::span<const uint32_t>{same, 4u}) == 4u);
-    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
-                                  luisa::span<const uint32_t>{ab, 4u}) == 2u);
-    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
-                                  luisa::span<const uint32_t>{prefix, 2u}) == 2u);
-    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{prefix, 2u},
-                                  luisa::span<const uint32_t>{a, 4u}) == 2u);
-    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u},
-                                  luisa::span<const uint32_t>{none, 4u}) == 0u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{ a, 4u }, luisa::span<const uint32_t>{ same, 4u }) == 4u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{ a, 4u }, luisa::span<const uint32_t>{ ab, 4u }) == 2u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{ a, 4u }, luisa::span<const uint32_t>{ prefix, 2u }) == 2u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{ prefix, 2u }, luisa::span<const uint32_t>{ a, 4u }) == 2u);
+    expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{ a, 4u }, luisa::span<const uint32_t>{ none, 4u }) == 0u);
     expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{}, luisa::span<const uint32_t>{a, 4u}) == 0u);
     expect(qwen_prefix_lcp_length(luisa::span<const uint32_t>{a, 4u}, luisa::span<const uint32_t>{}) == 0u);
 }
@@ -752,10 +818,8 @@ struct PrefixFixture {
     luisa::vector<QwenPrefixCheckpointView> views;
 };
 
-[[nodiscard]] PrefixFixture make_prefix_fixture(luisa::span<const uint32_t> prompt,
-                                                luisa::span<const uint32_t> live,
-                                                uint32_t live_position, bool live_usable,
-                                                uint32_t logits_position, bool fp8_kv) {
+[[nodiscard]] PrefixFixture make_prefix_fixture(luisa::span<const uint32_t> prompt, luisa::span<const uint32_t> live, uint32_t live_position, bool live_usable, uint32_t logits_position, bool fp8_kv)
+{
     PrefixFixture f;
     f.prompt.assign(prompt.begin(), prompt.end());
     f.live.assign(live.begin(), live.end());
@@ -770,7 +834,8 @@ struct PrefixFixture {
     return f;
 }
 
-void test_prefix_reuse_plan() {
+void test_prefix_reuse_plan()
+{
     const uint32_t ids[] = {10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u};
     const luisa::span<const uint32_t> prompt{ids, 8u};
     const luisa::span<const uint32_t> prompt_prefix{ids, 5u};
@@ -811,8 +876,7 @@ void test_prefix_reuse_plan() {
         f.ckpt_a_position = 8u;
         f.ckpt_a_logits = true;
         f.have_a = true;
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 8u, true, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 8u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 8u, true, luisa::span<const uint32_t>{ f.ckpt_a_tokens.data(), 8u } });
         const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
         expect(plan.exact_hit);
         expect(plan.restore);
@@ -826,8 +890,7 @@ void test_prefix_reuse_plan() {
     {
         auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, false);
         f.ckpt_a_tokens.assign(ids, ids + 8);
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 8u, false, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 8u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 8u, false, luisa::span<const uint32_t>{ f.ckpt_a_tokens.data(), 8u } });
         const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
         expect(!plan.exact_hit);
         expect(plan.reuse_len == 0u) << "a logits-less end checkpoint is not usable";
@@ -837,10 +900,8 @@ void test_prefix_reuse_plan() {
         auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, false);
         f.ckpt_a_tokens.assign(ids, ids + 3);
         f.ckpt_b_tokens.assign(ids, ids + 6);
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 3u, false, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 3u}});
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 6u, true, luisa::span<const uint32_t>{f.ckpt_b_tokens.data(), 6u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 3u, false, luisa::span<const uint32_t>{ f.ckpt_a_tokens.data(), 3u } });
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 6u, true, luisa::span<const uint32_t>{ f.ckpt_b_tokens.data(), 6u } });
         const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
         expect(plan.restore);
         expect(!plan.exact_hit);
@@ -852,8 +913,7 @@ void test_prefix_reuse_plan() {
     {
         auto f = make_prefix_fixture(prompt, prompt_prefix, 5u, true, 5u, false);
         f.ckpt_a_tokens.assign(ids, ids + 3);
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 3u, false, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 3u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 3u, false, luisa::span<const uint32_t>{ f.ckpt_a_tokens.data(), 3u } });
         const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
         expect(!plan.restore);
         expect(plan.reuse_len == 5u);
@@ -862,8 +922,7 @@ void test_prefix_reuse_plan() {
     {
         auto f = make_prefix_fixture(prompt, luisa::span<const uint32_t>{ids, 2u}, 2u, true, 2u, false);
         f.ckpt_a_tokens.assign(ids, ids + 6);
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 6u, true, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 6u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 6u, true, luisa::span<const uint32_t>{ f.ckpt_a_tokens.data(), 6u } });
         const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
         expect(plan.restore);
         expect(!plan.restore_logits) << "a partial reuse recomputes the LM head";
@@ -875,16 +934,13 @@ void test_prefix_reuse_plan() {
     {
         auto f = make_prefix_fixture(prompt, {}, 0u, false, UINT32_MAX, true);
         f.ckpt_a_tokens.assign(ids, ids + 6);
-        f.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 6u, true, luisa::span<const uint32_t>{f.ckpt_a_tokens.data(), 6u}});
+        f.views.emplace_back(QwenPrefixCheckpointView{ 7u, 6u, true, luisa::span<const uint32_t>{ f.ckpt_a_tokens.data(), 6u } });
         const auto plan = qwen_plan_prefix_reuse(f.request, f.views);
         expect(plan.reuse_len == 0u) << "6 is not a whole 64-position block";
         // The same checkpoint at the LIVE position is safe: no append grew that block.
-        auto g = make_prefix_fixture(prompt, luisa::span<const uint32_t>{ids, 6u}, 6u, true,
-                                     6u, true);
+        auto g = make_prefix_fixture(prompt, luisa::span<const uint32_t>{ ids, 6u }, 6u, true, 6u, true);
         g.ckpt_a_tokens.assign(ids, ids + 6);
-        g.views.emplace_back(QwenPrefixCheckpointView{
-            7u, 6u, true, luisa::span<const uint32_t>{g.ckpt_a_tokens.data(), 6u}});
+        g.views.emplace_back(QwenPrefixCheckpointView{ 7u, 6u, true, luisa::span<const uint32_t>{ g.ckpt_a_tokens.data(), 6u } });
         const auto gplan = qwen_plan_prefix_reuse(g.request, g.views);
         expect(gplan.reuse_len == 6u);
     }
@@ -896,22 +952,19 @@ void test_prefix_reuse_plan() {
         uint32_t other[] = {99u, 11u, 12u};
         luisa::vector<uint32_t> other_tokens(other, other + 3);
         luisa::vector<QwenPrefixCheckpointView> views;
-        views.emplace_back(QwenPrefixCheckpointView{
-            7u, 3u, false, luisa::span<const uint32_t>{other_tokens.data(), 3u}});
+        views.emplace_back(QwenPrefixCheckpointView{ 7u, 3u, false, luisa::span<const uint32_t>{ other_tokens.data(), 3u } });
         const auto mismatch = qwen_plan_prefix_reuse(f.request, views);
         expect(mismatch.reuse_len == 0u);
         expect(!mismatch.restore);
         // Same tokens but taken before a KV reset: the epoch gate refuses it.
         luisa::vector<uint32_t> same_tokens(ids, ids + 3);
         luisa::vector<QwenPrefixCheckpointView> stale;
-        stale.emplace_back(QwenPrefixCheckpointView{
-            6u, 3u, false, luisa::span<const uint32_t>{same_tokens.data(), 3u}});
+        stale.emplace_back(QwenPrefixCheckpointView{ 6u, 3u, false, luisa::span<const uint32_t>{ same_tokens.data(), 3u } });
         const auto epoch = qwen_plan_prefix_reuse(f.request, stale);
         expect(epoch.reuse_len == 0u);
         // A checkpoint whose token mirror is incomplete is never trusted.
         luisa::vector<QwenPrefixCheckpointView> truncated;
-        truncated.emplace_back(QwenPrefixCheckpointView{
-            7u, 3u, false, luisa::span<const uint32_t>{same_tokens.data(), 2u}});
+        truncated.emplace_back(QwenPrefixCheckpointView{ 7u, 3u, false, luisa::span<const uint32_t>{ same_tokens.data(), 2u } });
         expect(qwen_plan_prefix_reuse(f.request, truncated).reuse_len == 0u);
     }
     // An empty prompt can never reuse anything.
@@ -923,20 +976,23 @@ void test_prefix_reuse_plan() {
 
 // The base executor keeps the feature OFF and fails closed: an engine that cannot
 // restore the hybrid state must say so instead of pretending the session moved.
-class PrefixCacheStubEngine final : public QwenEngine {
+class PrefixCacheStubEngine final : public QwenEngine
+{
 public:
     [[nodiscard]] Status reset(compute::Stream &) override { return Status::success(); }
-    [[nodiscard]] Status prefill(compute::Stream &, luisa::span<const uint32_t>,
-                                 luisa::vector<float> &) override {
+    [[nodiscard]] Status prefill(compute::Stream&, luisa::span<const uint32_t>, luisa::vector<float>&) override
+    {
         return Status::success();
     }
-    [[nodiscard]] Status decode(compute::Stream &, uint32_t, luisa::vector<float> &) override {
+    [[nodiscard]] Status decode(compute::Stream&, uint32_t, luisa::vector<float>&) override
+    {
         return Status::success();
     }
     [[nodiscard]] QwenEngineInfo info() const noexcept override { return QwenEngineInfo{}; }
 };
 
-void test_prefix_cache_base_contract() {
+void test_prefix_cache_base_contract()
+{
     PrefixCacheStubEngine engine;
     expect(engine.clear_prefix_cache().ok()) << "clearing an unsupported cache is a no-op";
     compute::Stream fake_stream;  // never used: truncate_to must refuse before touching it
@@ -954,7 +1010,8 @@ void test_prefix_cache_base_contract() {
 // fail to determine a capability, but it may never report one it did not
 // confirm. This is the host-only half of the caps contract; the device half is
 // exercised by the engine suites and by every example_qwen run.
-void test_backend_caps_defaults() {
+void test_backend_caps_defaults()
+{
     QwenBackendCaps caps{};
     expect(caps.backend_name.empty());
     expect(caps.warp_size == 0u);
@@ -1038,8 +1095,7 @@ void test_backend_caps_defaults() {
     info.tile_attention_precompiled = 23u;
     info.tile_attention_lazy_compiles = 2u;
     expect(info.tile_chunk_conv && info.tile_attention_bucket_keys == 512u);
-    expect(info.tile_attention_precompiled + info.tile_attention_lazy_compiles <=
-           info.tile_attention_buckets * 2u + 64u);
+    expect(info.tile_attention_precompiled + info.tile_attention_lazy_compiles <= info.tile_attention_buckets * 2u + 64u);
     // Fused one-CTA GDN recurrent+norm record (opt_plan/03 section 5, phase 9e): a
     // default-constructed info reports the MEASURED default (not fused, i.e. the
     // decode4 recurrence + the separate gated norm kernel) and an empty reason, so a
@@ -1101,8 +1157,7 @@ const QwenEngineOptions option_defaults{};
         fusion_info.attn_prepare_inline_bf16 = true;
         fusion_info.attn_decode_unified = true;
         fusion_info.embedding_rmsnorm_fused = true;
-        expect(fusion_info.decode_fusion && fusion_info.attn_prepare_inline_bf16 &&
-               fusion_info.attn_decode_unified && fusion_info.embedding_rmsnorm_fused);
+        expect(fusion_info.decode_fusion && fusion_info.attn_prepare_inline_bf16 && fusion_info.attn_decode_unified && fusion_info.embedding_rmsnorm_fused);
         // The inline packed append REPLACES the separate packed-append launch, so the
         // two flags are complements of each other in a BF16 session (the engine clears
         // kv_packed_append when the prepare appends the words itself).
@@ -1110,8 +1165,7 @@ const QwenEngineOptions option_defaults{};
         bf16_inline.kv_dtype = QwenKvDType::bf16;
         bf16_inline.attn_prepare_inline_bf16 = true;
         bf16_inline.kv_packed_append = false;
-        expect(bf16_inline.kv_dtype == QwenKvDType::bf16 &&
-               bf16_inline.attn_prepare_inline_bf16 && !bf16_inline.kv_packed_append);
+        expect(bf16_inline.kv_dtype == QwenKvDType::bf16 && bf16_inline.attn_prepare_inline_bf16 && !bf16_inline.kv_packed_append);
     }
     // An explicit 0 on the option really is the pre-P2-1 launch list (A/B arm).
     {
@@ -1155,7 +1209,8 @@ const QwenEngineOptions option_defaults{};
   // (176 split blocks, 16 legacy blocks, 80 SMs -> 2.2 / 0.2) plus the fail-closed
   // 0 for a backend that cannot report a count.
   // ---------------------------------------------------------------------------
-  void test_blocks_per_sm_formula() {
+void test_blocks_per_sm_formula()
+{
       QwenBackendCaps caps{};
       expect(caps.sm_count == 0u);
       expect(caps.sm_count_source.empty());
@@ -1173,10 +1228,8 @@ const QwenEngineOptions option_defaults{};
       // The split bound the SM count now feeds: 2 * 80 / 4 = 40 = the cap, so a cuda
       // run on this box selects the same grid as the documented fail-closed default
       // (dsl_ops.h). The query therefore cannot move an id or a captured graph.
-      expect(dsl::qwen_attn_decode_split_bound(80u, 4u) ==
-             dsl::qwen_attn_decode_split_default_bound);
-      expect(dsl::qwen_attn_decode_split_bound(0u, 4u) ==
-             dsl::qwen_attn_decode_split_default_bound);
+    expect(dsl::qwen_attn_decode_split_bound(80u, 4u) == dsl::qwen_attn_decode_split_default_bound);
+    expect(dsl::qwen_attn_decode_split_bound(0u, 4u) == dsl::qwen_attn_decode_split_default_bound);
       // Fewer SMs shrink the bound instead of saturating it.
       expect(dsl::qwen_attn_decode_split_bound(40u, 4u) == 20u);
   }
@@ -1191,7 +1244,8 @@ const QwenEngineOptions option_defaults{};
 // prompt; scripts/test_benchmark_qwen.py checks the constants and the rule, and
 // this test pins the CLI's actual output against ids generated by that Python
 // implementation.
-void test_synthetic_prompt_ids() {
+void test_synthetic_prompt_ids()
+{
     // Length 0 is the caller's bad-argument case, not a prompt.
     expect(qwen_synthetic_prompt_ids(0u).empty());
 
@@ -1203,22 +1257,30 @@ void test_synthetic_prompt_ids() {
     const uint32_t expected8[] = {175247u, 131190u, 51569u, 111130u,
                                   169674u, 137708u, 177013u, 140025u};
     expect(eight.size() == 8u);
-    for (size_t i = 0; i < 8u; i++) { expect(eight[i] == expected8[i]); }
+    for (size_t i = 0; i < 8u; i++)
+    {
+        expect(eight[i] == expected8[i]);
+    }
 
     const auto long_ids = qwen_synthetic_prompt_ids(128u);
     const uint32_t expected128[] = {48926u, 34738u, 173974u, 104920u,
                                     181297u, 75053u, 43680u, 196828u};
     expect(long_ids.size() == 128u);
-    for (size_t i = 0; i < 8u; i++) { expect(long_ids[i] == expected128[i]); }
+    for (size_t i = 0; i < 8u; i++)
+    {
+        expect(long_ids[i] == expected128[i]);
+    }
     expect(long_ids.back() == 1827u);
 
     // Every id stays inside the documented range, which is inside the
     // Qwen3.5-4B vocabulary the CLI validates against.
-    for (uint32_t length : {1u, 2u, 7u, 64u, 512u, 8192u}) {
+    for (uint32_t length : { 1u, 2u, 7u, 64u, 512u, 8192u })
+    {
         const auto ids = qwen_synthetic_prompt_ids(length);
         expect(ids.size() == length);
         bool in_range = true;
-        for (auto id : ids) {
+        for (auto id : ids)
+        {
             in_range &= id >= kSyntheticPromptIdMin && id < kSyntheticPromptIdMax;
         }
         expect(in_range);
@@ -1240,7 +1302,8 @@ void test_synthetic_prompt_ids() {
 // The other half of opt_plan/09 N4.1: the CLI must accept the file the harness
 // writes, must never silently truncate a prompt, and must point at the offending
 // line when it refuses. All of it is host-only.
-void test_prompt_id_parsing() {
+void test_prompt_id_parsing()
+{
     luisa::vector<uint32_t> ids;
     luisa::string error;
 
@@ -1282,20 +1345,27 @@ void test_prompt_id_parsing() {
 // tokenizer.cpp: device-free self-test + real-GGUF metadata test
 // ---------------------------------------------------------------------------
 
-void test_tokenizer_self_test() {
+void test_tokenizer_self_test()
+{
     luisa::vector<luisa::string> report;
     const auto s = QwenTokenizer::self_test(&report);
-    if (!s.ok()) {
-        for (const auto &line : report) { std::printf("  %s\n", line.c_str()); }
+    if (!s.ok())
+    {
+        for (const auto& line : report)
+        {
+            std::printf("  %s\n", line.c_str());
+        }
     }
     expect(s.ok());
     expect(report.size() > 5u);
 }
 
-void test_qwen35_pretokenizer_unicode() {
+void test_qwen35_pretokenizer_unicode()
+{
     const auto spans_of = [](luisa::string_view s) {
         luisa::vector<luisa::string> out;
-        for (const auto &sp : QwenTokenizer::qwen35_pretokenize(s)) {
+        for (const auto& sp : QwenTokenizer::qwen35_pretokenize(s))
+        {
             out.emplace_back(s.substr(sp.begin, sp.end - sp.begin));
         }
         return out;
@@ -1306,23 +1376,26 @@ void test_qwen35_pretokenizer_unicode() {
     // Devanagari combining marks join the letter run (\p{M}).
     expect(spans_of("\xe0\xa4\x95\xe0\xa4\xbe") == V{"\xe0\xa4\x95\xe0\xa4\xbe"});// का
     // Emoji are symbols (not letters): one symbol run.
-    expect(spans_of("\xf0\x9f\x98\x80\xf0\x9f\x98\x81") ==
-           V{"\xf0\x9f\x98\x80\xf0\x9f\x98\x81"});
+    expect(spans_of("\xf0\x9f\x98\x80\xf0\x9f\x98\x81") == V{ "\xf0\x9f\x98\x80\xf0\x9f\x98\x81" });
     // CRLF runs attach to the preceding symbol run ([\r\n]*).
     expect(spans_of("a!\r\nb") == V{"a", "!\r\n", "b"});
     // Mixed whitespace: \s*[\r\n]+ ends after the last CR/LF.
     expect(spans_of("a \t\n b") == V{"a", " \t\n", " b"});
     // NBSP is \s but not CR/LF: \s+(?!\S) leaves one for the next token.
-    expect(spans_of("a\xc2\xa0\xc2\xa0" "b") == V{"a", "\xc2\xa0", "\xc2\xa0" "b"});
+    expect(spans_of("a\xc2\xa0\xc2\xa0"
+                    "b") == V{ "a", "\xc2\xa0", "\xc2\xa0"
+                                                "b" });
 }
 
 // Real GGUF tokenizer metadata (skipped when the file is absent). Loads the
 // full vocabulary, validates counts/ids, round-trips text and checks the chat
 // wrapper against the documented template shape.
-void test_real_gguf_tokenizer() {
+void test_real_gguf_tokenizer()
+{
     const luisa::filesystem::path path = "data/Qwen3.5-4B-BF16.gguf";
     std::error_code ec;
-    if (!luisa::filesystem::exists(path, ec)) {
+    if (!luisa::filesystem::exists(path, ec))
+    {
         std::printf("  [skip] %s not present\n", path.string().c_str());
         return;
     }
@@ -1331,9 +1404,9 @@ void test_real_gguf_tokenizer() {
     if (!reader.ok()) { return; }
     auto tok_r = QwenTokenizer::load(**reader.value, 248320u);
     expect(tok_r.ok());
-    if (!tok_r.ok()) {
-        std::printf("  load failed: %s (%s)\n", tok_r.status.message.c_str(),
-                    tok_r.status.detail.c_str());
+    if (!tok_r.ok())
+    {
+        std::printf("  load failed: %s (%s)\n", tok_r.status.message.c_str(), tok_r.status.detail.c_str());
         return;
     }
     auto &tok = **tok_r.value;
@@ -1352,8 +1425,10 @@ void test_real_gguf_tokenizer() {
         "\xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x8c\xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x81",
         "\xf0\x9f\x98\x80 emoji \xf0\x9f\x8e\x89",
         "mix 12345 of 67890 digits and symbols!!!",
-        "don't stop believing", ""};
-    for (const auto &s : samples) {
+        "don't stop believing", ""
+    };
+    for (const auto& s : samples)
+    {
         auto ids = tok.encode(s, false);
         expect(ids.ok());
         if (!ids.ok()) { continue; }
@@ -1363,7 +1438,8 @@ void test_real_gguf_tokenizer() {
         // Incremental detokenization must agree with the batch decode.
         auto detok = tok.make_detokenizer(true);
         luisa::string streamed;
-        for (auto id : *ids.value) {
+        for (auto id : *ids.value)
+        {
             auto piece = detok.push(id);
             expect(piece.ok());
             if (!piece.ok()) { break; }
@@ -1377,10 +1453,12 @@ void test_real_gguf_tokenizer() {
     // Chat wrapper: exact template shape, specials as single ids.
     auto chat = tok.chat_prompt_ids("Hello");
     expect(chat.ok());
-    if (chat.ok()) {
+    if (chat.ok())
+    {
         auto text = tok.decode(*chat.value, false, false);
         expect(text.ok());
-        if (text.ok()) {
+        if (text.ok())
+        {
             const luisa::string expect_text =
                 "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n\n\n";
             expect(*text.value == expect_text);
@@ -1391,49 +1469,149 @@ void test_real_gguf_tokenizer() {
     auto detok = tok.make_detokenizer(true);
     auto hello = tok.encode("hi", false);
     expect(hello.ok());
-    if (hello.ok()) {
-        for (auto id : *hello.value) { expect(detok.push(id).ok()); }
+    if (hello.ok())
+    {
+        for (auto id : *hello.value)
+        {
+            expect(detok.push(id).ok());
+        }
         expect(detok.push(tok.eos_id()).ok());
         expect(detok.stopped());
         expect(detok.text() == "hi");
     }
     // Differential encode vs an independent Python reference (exact qwen35
     // regex + rank-based BPE over this same vocab). Every id must match.
-    for (const auto &v : test_vectors::kEncodeVectors) {
+    for (const auto& v : test_vectors::kEncodeVectors)
+    {
         auto ids = tok.encode(v.text, false);
         expect(ids.ok());
         if (!ids.ok()) { continue; }
         const bool same = ids.value->size() == v.count &&
                           std::equal(ids.value->begin(), ids.value->end(), v.ids);
-        if (!same) {
-            std::printf("  differential mismatch for '%s': got %zu ids, expect %u\n",
-                        v.text, ids.value->size(), v.count);
+        if (!same)
+        {
+            std::printf("  differential mismatch for '%s': got %zu ids, expect %u\n", v.text, ids.value->size(), v.count);
         }
         expect(same);
     }
+}
+
+// Real Qwen4-35B-A3B tokenizer (Q8_0 shard 1; skipped when the checkpoint is absent).
+// Pins tokenizer.ggml.pre == "qwen4" (the qwen35 pre-tokenizer plus llama.cpp's
+// ignore_merges whole-pre-token shortcut) and the exact prompt ids of the CURRENT
+// chat wrapper, whose thinking switch is the single CONTROL token 248068 (<think>),
+// not BPE text. The shortcut does not fire on any pre-token of this prompt, so the
+// 20 golden ids below are the same with and without it.
+void test_qwen4_gguf_tokenizer()
+{
+    const luisa::filesystem::path path =
+        "data/models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf";
+    std::error_code ec;
+    if (!luisa::filesystem::exists(path, ec))
+    {
+        std::printf("  [skip] %s not present\n", path.string().c_str());
+        return;
+    }
+    auto reader = GgufReader::open(path);
+    expect(reader.ok());
+    if (!reader.ok()) { return; }
+    // tokenizer.ggml.pre == "qwen4" must load (it used to fail closed).
+    auto tok_r = QwenTokenizer::load(**reader.value, 248320u);
+    if (!tok_r.ok())
+    {
+        std::printf("  load failed: %s (%s)\n", tok_r.status.message.c_str(), tok_r.status.detail.c_str());
+    }
+    expect(tok_r.ok());
+    if (!tok_r.ok()) { return; }
+    auto& tok = **tok_r.value;
+    expect(eq(tok.vocab_size(), 248320ull));
+    expect(eq(tok.info().merge_count, 247587ull));
+    expect(tok.token_to_id("<|im_start|>").value_or(0u) == 248045u);
+    expect(tok.token_to_id("<|im_end|>").value_or(0u) == 248046u);
+    expect(eq(tok.eos_id(), 248046u));
+    expect(eq(tok.pad_id(), 248044u)); // Qwen4 pads with <|endoftext|>, not <|vision_pad|>
+    // The exact Qwen4Tokenizer::_chat_prompt_text() output for
+    // --prompt "Hello Qwen4!" --reasoning-effort high.
+    const luisa::string prompt =
+        "<|im_start|>user\nHello Qwen4! /reasoning:high<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n";
+    auto ids = tok.encode(prompt, false);
+    expect(ids.ok());
+    if (!ids.ok()) { return; }
+    // Golden ids measured with llama.cpp (CPU, greedy prefill/decode) on
+    // Origin/master 5f44d5c8e; the tag collapses into a single control token.
+    const uint32_t expect_ids[] = {
+        248045u, 846u, 198u, 9419u, 1167u, 16451u, 19u, 0u, 593u, 19290u,
+        286u, 25u, 11553u, 248046u, 198u, 248045u, 74455u, 198u, 248068u, 198u
+    };
+    expect(ids.value->size() == 20u);
+    if (ids.value->size() == 20u)
+    {
+        for (size_t i = 0; i < 20u; i++)
+        {
+            if ((*ids.value)[i] != expect_ids[i])
+            {
+                std::printf("  prompt id %zu: got %u expect %u\n", i, (*ids.value)[i], expect_ids[i]);
+            }
+            expect((*ids.value)[i] == expect_ids[i]);
+        }
+    }
+    std::printf("  [ok] Qwen4 Q8 tokenizer: tokenizer.ggml.pre='qwen4' accepted, %zu prompt"
+                " ids (last two %u,%u), eos=%u pad=%u\n",
+                ids.value->size(), (*ids.value)[18], (*ids.value)[19], tok.eos_id(), tok.pad_id());
+    // The qwen4 ignore_merges shortcut is observable on the real vocabulary:
+    // this pre-token is a single vocab entry that no merge chain reaches, so plain
+    // BPE splits it into 3 ids while llama.cpp (qwen4) emits one. Verified against
+    // llama-tokenize on the same shard: [104328].
+    auto zh = tok.encode("俱乐部", false);
+    expect(zh.ok());
+    if (zh.ok())
+    {
+        expect(zh.value->size() == 1u && (*zh.value)[0] == 104328u);
+        std::printf("  [ok] qwen4 ignore_merges on the real vocab: U+4FF1U+4E50U+90E8 -> %zu id (%u)\n", zh.value->size(), zh.value->empty() ? 0u : (*zh.value)[0]);
+    }
+    // The thinking switch is one CONTROL token, so it is skipped on decode.
+    expect(tok.is_special(248068u));
+    auto text = tok.decode(*ids.value, true, false);
+    expect(text.ok());
+    if (text.ok())
+    {
+        expect(*text.value == "user\nHello Qwen4! /reasoning:high\nassistant\n\n");
+    }
+    // Keeping specials restores the wrapper byte for byte (full round-trip).
+    auto text_all = tok.decode(*ids.value, false, false);
+    expect(text_all.ok());
+    if (text_all.ok()) { expect(*text_all.value == prompt); }
 }
 
 // ---------------------------------------------------------------------------
 // Device-free operator self-tests (both kernel families).
 // ---------------------------------------------------------------------------
 
-void test_dsl_ops_self_test() {
+void test_dsl_ops_self_test()
+{
     luisa::vector<luisa::string> report;
     const auto s = dsl::dsl_ops_self_test(&report);
-    if (!s.ok()) {
+    if (!s.ok())
+    {
         std::printf("  dsl self-test failed: %s\n", s.message.c_str());
-        for (const auto &line : report) { std::printf("  %s\n", line.c_str()); }
+        for (const auto& line : report)
+        {
+            std::printf("  %s\n", line.c_str());
+        }
     }
     expect(s.ok());
     // The fused residual-snapshot norm oracle must be covered explicitly.
     bool snapshot_covered = false;
-    for (const auto &line : report) {
+    for (const auto& line : report)
+    {
         if (line.find("rmsnorm snapshot oracle") != luisa::string::npos) { snapshot_covered = true; }
     }
     expect(snapshot_covered);
 }
 
-void test_tile_attention_bucket_policy() {
+void test_tile_attention_bucket_policy()
+{
     using namespace luisa::qwen::tile_ops;
     // The shared policy the executor and the device test both use. Boundaries
     // are the whole point: kv_len 0/1/511/512/513 must land in 4096/512/512/
@@ -1454,19 +1632,25 @@ void test_tile_attention_bucket_policy() {
     // Bucket count bound: at most ceil(capacity/bucket)+1 distinct capacities,
     // and every capacity covers its kv_len.
     uint32_t count = 0u;
-    for (uint32_t kv = 1u; kv <= 4096u; kv++) {
+    for (uint32_t kv = 1u; kv <= 4096u; kv++)
+    {
         const auto cap = tile_attention_bucket_capacity(kv, 512u, 4096u);
         expect(cap >= kv && cap <= 4096u);
         if (kv == 1u || cap != tile_attention_bucket_capacity(kv - 1u, 512u, 4096u)) { count++; }
     }
     expect(count == 8u);
 }
-void test_tile_ops_self_test() {
+void test_tile_ops_self_test()
+{
     luisa::vector<luisa::string> report;
     const auto r = tile_ops::tile_ops_self_test(&report);
-    if (!r.ok()) {
+    if (!r.ok())
+    {
         std::printf("  tile self-test failed: %s\n", r.message.c_str());
-        for (const auto &line : report) { std::printf("  %s\n", line.c_str()); }
+        for (const auto& line : report)
+        {
+            std::printf("  %s\n", line.c_str());
+        }
     }
     expect(r.ok());
 }
@@ -1477,18 +1661,24 @@ void test_tile_ops_self_test() {
   // only device-free parts of the executor, so they are covered exhaustively
   // here (the target verify/snapshot/replay path is GPU-only).
   // ---------------------------------------------------------------------------
-  luisa::vector<uint32_t> spec_ids(std::initializer_list<uint32_t> ids) {
+luisa::vector<uint32_t> spec_ids(std::initializer_list<uint32_t> ids)
+{
       luisa::vector<uint32_t> v;
       v.reserve(ids.size());
-      for (const auto id : ids) { v.push_back(id); }
+    for (const auto id : ids)
+    {
+        v.push_back(id);
+    }
       return v;
   }
-  bool spec_same(const luisa::vector<uint32_t> &got, std::initializer_list<uint32_t> want) {
+bool spec_same(const luisa::vector<uint32_t>& got, std::initializer_list<uint32_t> want)
+{
       if (got.size() != want.size()) { return false; }
       return std::equal(got.begin(), got.end(), want.begin());
   }
 
-  void test_ngram_draft_config_validation() {
+void test_ngram_draft_config_validation()
+{
       // Valid configurations: the defaults, the smallest and the largest extents.
       const QwenNgramDraftConfig defaults{};
       expect(defaults.ngram_min == 2u && defaults.ngram_max == 4u && defaults.max_draft == 4u)
@@ -1520,7 +1710,8 @@ void test_tile_ops_self_test() {
       expect(too_deep_status.detail == "max_draft");
   }
 
-  void test_ngram_propose() {
+void test_ngram_propose()
+{
       // seq = [10,11,12,13,11,12,10,11,12] with pending = 12:
       //   n=3 suffix [10,11,12] matches at 0 -> continuation [13,11,12,10,11,12]
       //   n=2 suffix [11,12]    matches at 4 -> continuation [10,11,12]
@@ -1589,7 +1780,8 @@ void test_tile_ops_self_test() {
           << "an invalid config yields an empty proposal";
   }
 
-  void test_ngram_drafter() {
+void test_ngram_drafter()
+{
       QwenNgramDraftConfig cfg{};
       auto created = QwenNgramDrafter::create(cfg);
       expect(created.ok()) << "the n-gram drafter is created from a valid config";
@@ -1608,17 +1800,16 @@ void test_tile_ops_self_test() {
       greedy.temperature = 0.0f;
       luisa::vector<uint32_t> tokens;
       luisa::vector<float> logits;
-      if (auto s = drafter->propose(no_stream, 12u, spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u}),
-                                    4u, greedy, 0u, tokens, logits);
-          !s.ok()) {
+    if (auto s = drafter->propose(no_stream, 12u, spec_ids({ 10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u }), 4u, greedy, 0u, tokens, logits);
+        !s.ok())
+    {
           std::printf("  n-gram propose failed: %s (%s)\n", s.message.c_str(), s.detail.c_str());
       }
       expect(spec_same(tokens, {13u, 11u, 12u, 10u})) << "the greedy proposal matches the helper";
       expect(logits.empty()) << "a greedy proposal returns no draft logits";
       // max_draft is clamped by the caller's request as well.
       tokens.clear();
-      expect(drafter->propose(no_stream, 12u, spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u}),
-                              2u, greedy, 0u, tokens, logits)
+    expect(drafter->propose(no_stream, 12u, spec_ids({ 10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u }), 2u, greedy, 0u, tokens, logits)
                  .ok());
       expect(spec_same(tokens, {13u, 11u})) << "the caller's max_draft bounds the proposal";
       // A sampling request MUST fail closed with `unsupported` (no draft
@@ -1626,9 +1817,7 @@ void test_tile_ops_self_test() {
       QwenSampleOptions sampled{};
       sampled.temperature = 0.7f;
       tokens.clear();
-      const auto sampled_status = drafter->propose(no_stream, 12u,
-                                                   spec_ids({10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u}),
-                                                   4u, sampled, 0u, tokens, logits);
+    const auto sampled_status = drafter->propose(no_stream, 12u, spec_ids({ 10u, 11u, 12u, 13u, 11u, 12u, 10u, 11u }), 4u, sampled, 0u, tokens, logits);
       expect(!sampled_status.ok()) << "temperature > 0 is refused";
       expect(sampled_status.code == StatusCode::unsupported);
       // create() fails closed on an invalid config.
@@ -1660,6 +1849,7 @@ static auto test_qwen_engine_registration = [] {
     "qwen_tokenizer_self_test"_test = [] { test_tokenizer_self_test(); };
     "qwen35_pretokenizer_unicode"_test = [] { test_qwen35_pretokenizer_unicode(); };
     "qwen_real_gguf_tokenizer"_test = [] { test_real_gguf_tokenizer(); };
+    "qwen4_real_gguf_tokenizer"_test         = [] { test_qwen4_gguf_tokenizer(); };
     "qwen_dsl_ops_self_test"_test = [] { test_dsl_ops_self_test(); };
     "qwen_while_request_validation"_test = [] { test_while_request_validation(); };
     "qwen_tile_ops_self_test"_test = [] { test_tile_ops_self_test(); };
@@ -1670,6 +1860,7 @@ static auto test_qwen_engine_registration = [] {
     return 0;
 }();
 
-int main(int argc, char *argv[]) {
+int main(int argc, char* argv[])
+{
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
 }

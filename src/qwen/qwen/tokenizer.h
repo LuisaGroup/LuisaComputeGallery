@@ -11,7 +11,12 @@
 // encode/decode/detokenization (ocr::Tokenizer / ocr::IncrementalDetokenizer).
 // Nothing is approximated silently:
 //
-// * The reference checkpoint declares tokenizer.ggml.pre == "qwen35". Its
+// * The reference checkpoint declares tokenizer.ggml.pre == "qwen35".
+// Qwen4-35B-A3B declares "qwen4": the SAME qwen35 pre-tokenizer plus
+// llama.cpp's ignore_merges shortcut (upstream 74e7f4465) - a pre-token whose
+// whole GPT-2 byte-encoded spelling is a vocabulary entry is emitted as one
+// token instead of running the merge ranks (qwen35 keeps pure BPE). Every
+// other value (including "qwen2") still fails closed. Its
 //   pre-tokenizer is NOT the GPT-2 pattern the OCR loader implements; the
 //   exact regex is
 //     (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
@@ -45,7 +50,8 @@
 #include "qwen/common.h"
 #include "qwen/gguf.h"
 
-namespace luisa::qwen {
+namespace luisa::qwen
+{
 
 struct QwenTokenizerInfo {
     uint64_t vocab_size{0};
@@ -55,7 +61,7 @@ struct QwenTokenizerInfo {
     uint32_t eos_id{0};             // GGUF tokenizer.ggml.eos_token_id (<|im_end|>)
     uint32_t pad_id{0};             // GGUF tokenizer.ggml.padding_token_id
     luisa::string model;            // tokenizer.ggml.model ("gpt2")
-    luisa::string pre;              // tokenizer.ggml.pre ("qwen35")
+    luisa::string             pre;                      // tokenizer.ggml.pre ("qwen35" or the Qwen4 alias "qwen4")
     luisa::vector<Diagnostic> diagnostics;
 };
 
@@ -69,18 +75,21 @@ class QwenTokenizer;
 // luisa::allocate_with_allocator and freeing with this deleter keeps both sides
 // on the same allocator regardless of the EASTL define propagation.
 struct QwenTokenizerDeleter {
-    void operator()(QwenTokenizer *p) const noexcept {
+    void operator()(QwenTokenizer* p) const noexcept
+    {
         luisa::delete_with_allocator(p);
     }
 };
 
-class QwenTokenizer {
+class QwenTokenizer
+{
 public:
     using Ptr = luisa::unique_ptr<QwenTokenizer, QwenTokenizerDeleter>;
     // Load + validate from an open GGUF reader. `expected_vocab` (when > 0,
     // e.g. Qwen35Geometry::vocab) must equal the token-table length.
     [[nodiscard]] static Result<Ptr> load(
-        const GgufReader &reader, uint64_t expected_vocab = 0);
+        const GgufReader& reader, uint64_t expected_vocab = 0
+    );
 
     ~QwenTokenizer() noexcept;
     QwenTokenizer(const QwenTokenizer &) = delete;
@@ -99,14 +108,16 @@ public:
     // longest-first and never split. Qwen3.5 adds no BOS/EOS automatically:
     // `add_special_tokens` is accepted for interface parity and adds nothing.
     [[nodiscard]] Result<luisa::vector<uint32_t>> encode(
-        luisa::string_view text, bool add_special_tokens = false) const;
+        luisa::string_view text, bool add_special_tokens = false
+    ) const;
 
     // Decode token IDs to text (GPT-2 byte decoding). Special tokens are
     // skipped when `skip_special_tokens`; unknown IDs are rejected. The
     // result must be complete UTF-8 unless `allow_partial_utf8` is set.
     [[nodiscard]] Result<luisa::string> decode(
         luisa::span<const uint32_t> ids, bool skip_special_tokens = true,
-        bool allow_partial_utf8 = false) const;
+        bool allow_partial_utf8 = false
+    ) const;
 
     // Incremental detokenizer (reuses ocr::IncrementalDetokenizer): buffers
     // incomplete multi-byte UTF-8 across token boundaries and stops on the
@@ -143,7 +154,6 @@ public:
     // check. No device, no model file needed.
     [[nodiscard]] static Status self_test(luisa::vector<luisa::string> *report = nullptr);
 
-
 private:
     QwenTokenizer() noexcept = default;
 
@@ -163,6 +173,9 @@ private:
     };
     luisa::vector<SpecialEntry> _specials;// longest-first, stable by id
     luisa::vector<bool> _is_special;      // indexed by id (CONTROL/USER_DEFINED)
+    // qwen4 only: emit a pre-token whose whole GPT-2 byte-encoded spelling is a
+    // vocabulary entry as that single token (llama.cpp ignore_merges, 74e7f4465).
+    bool _ignore_merges{ false };
 };
 
 }// namespace luisa::qwen

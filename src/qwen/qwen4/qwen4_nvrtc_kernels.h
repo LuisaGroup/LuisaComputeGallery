@@ -31,7 +31,8 @@
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
 
-namespace luisa::qwen4 {
+namespace luisa::qwen4
+{
 
 // ---------------------------------------------------------------------------
 // Kernel descriptor table. `entry` is the __global__ name (also the NVRTC
@@ -709,17 +710,21 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_hc_post_inject(
 }
 )CUDA";
 
-// 11. ple_kv_norm_gate: one warp per (token, stream).
+// 11. ple_kv_norm_gate: one warp per (token, stream). w_k/w_q are per-stream
+//     gammas (gamma_stride = hidden, w_k[c*hidden + i]) for the real qwen4exp
+//     checkpoint, or one shared [hidden] gamma broadcast over the streams
+//     (gamma_stride = 0) for the legacy canonical manifest.
 inline constexpr char qwen4_nvrtc_body_ple_kv_norm_gate[] = R"CUDA(
 extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_ple_kv_norm_gate(
     const float *X, const float *K, const float *V, const float *w_k, const float *w_q,
-    float *gv, u32 tokens, u32 streams, u32 hidden, float eps, u32 one_plus_w) {
+    float *gv, u32 tokens, u32 streams, u32 hidden, float eps, u32 one_plus_w, u32 gamma_stride) {
     u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
     u32 lane = threadIdx.x & 31u;
     if (warp >= tokens * streams) { return; }
     u32 t = warp / streams;
     u32 c = warp % streams;
     u64 xc_base = (u64)t * (streams * hidden) + (u64)c * hidden;
+    u32 g_base = c * gamma_stride;
     u64 v_base = (u64)t * hidden;
     float sk = 0.0f;
     float sx = 0.0f;
@@ -735,8 +740,8 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_ple_kv_norm_gate(
     float rx = rsqrtf(sx / (float)hidden + eps);
     float dot = 0.0f;
     for (u32 i = lane; i < hidden; i += 32u) {
-        float wke = w_k[i];
-        float wqe = w_q[i];
+        float wke = w_k[g_base + i];
+        float wqe = w_q[g_base + i];
         if (one_plus_w != 0u) {
             wke += 1.0f;
             wqe += 1.0f;
@@ -1772,9 +1777,56 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_argmax_f32(
 )CUDA";
 
 // ---------------------------------------------------------------------------
+// 12. mtp_fc_combine: NextN/MTP FC input combine (per HC stream).
+//     out[t, c*H + d] = h_proj[t, c*H + d] + e_proj[t, d]: nextn.eh_proj is
+//     [e_norm(H) ; h_norm_stream(H)] -> H for EACH stream, so the embedding
+//     half is broadcast and the hidden half stays in its own stream.
+// ---------------------------------------------------------------------------
+inline constexpr char qwen4_nvrtc_body_mtp_fc_combine[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_mtp_fc_combine(
+    const float *h_proj, const float *e_proj, float *out, u32 tokens, u32 streams, u32 hidden) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 sw = (u64)streams * hidden;
+    if (hidden == 0u || i >= (u64)tokens * sw) { return; }
+    u64 t = i / sw;
+    u64 d = i % (u64)hidden;
+    out[i] = h_proj[i] + e_proj[t * (u64)hidden + d];
+}
+)CUDA";
+
+// ---------------------------------------------------------------------------
+// 13. mtp_hidden_rmsnorm_flat: ONE RMS over the whole C*H hidden row with the
+//     [C*H] gamma (the golden checkpoint's nextn.hnorm), one warp per token. The
+//     lane-strided fold and q4_warp_sum order match every other norm kernel.
+// ---------------------------------------------------------------------------
+inline constexpr char qwen4_nvrtc_body_mtp_flat_rmsnorm[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_mtp_flat_rmsnorm(
+    const float *X, const float *w, float *norm_out, u32 tokens, u32 width, float eps,
+    u32 one_plus_w) {
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    if (warp >= tokens || width == 0u) { return; }
+    u64 base = (u64)warp * width;
+    float ss = 0.0f;
+    for (u32 i = lane; i < width; i += 32u) {
+        float v = X[base + i];
+        ss += v * v;
+    }
+    ss = q4_warp_sum(ss);
+    float inv = rsqrtf(ss / (float)width + eps);
+    for (u32 i = lane; i < width; i += 32u) {
+        float we = w[i];
+        if (one_plus_w != 0u) { we += 1.0f; }
+        norm_out[base + i] = X[base + i] * inv * we;
+    }
+}
+)CUDA";
+
+// ---------------------------------------------------------------------------
 // The kernel table (order is the compile order of Qwen4NvrtcOps::create()).
 // ---------------------------------------------------------------------------
-[[nodiscard]] inline luisa::span<const Qwen4NvrtcKernelDesc> qwen4_nvrtc_kernel_table() noexcept {
+[[nodiscard]] inline luisa::span<const Qwen4NvrtcKernelDesc> qwen4_nvrtc_kernel_table() noexcept
+{
     static const Qwen4NvrtcKernelDesc table[] = {
         {"qwen4_nvrtc_embed_replicate4", qwen4_nvrtc_body_embed_replicate4, 128u, 4u},
         {"qwen4_nvrtc_gemv", qwen4_nvrtc_body_gemv, 128u, 5u},
@@ -1808,17 +1860,22 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_argmax_f32(
         {"qwen4_nvrtc_moe_scatter_to_slots", qwen4_nvrtc_body_moe_scatter_to_slots, 128u, 4u},
         {"qwen4_nvrtc_moe_reduce_add_shared", qwen4_nvrtc_body_moe_reduce_add_shared, 128u, 5u},
         {"qwen4_nvrtc_argmax_f32", qwen4_nvrtc_body_argmax_f32, 128u, 2u},
-        // Appended last so the slot indices of every earlier kernel are stable.
+        // Appended after argmax so the slot indices of every earlier kernel are stable.
         {"qwen4_nvrtc_swiglu_split", qwen4_nvrtc_body_swiglu_split, 128u, 3u},
+        { "qwen4_nvrtc_mtp_fc_combine", qwen4_nvrtc_body_mtp_fc_combine, 128u, 3u },
+        { "qwen4_nvrtc_mtp_flat_rmsnorm", qwen4_nvrtc_body_mtp_flat_rmsnorm, 128u, 3u },
     };
     return {table, sizeof(table) / sizeof(table[0])};
 }
 
 // Composes the full translation unit of one kernel (prelude + body); empty
 // string for an unknown entry.
-[[nodiscard]] inline luisa::string qwen4_nvrtc_compose_source(luisa::string_view entry) noexcept {
-    for (auto &&desc : qwen4_nvrtc_kernel_table()) {
-        if (desc.entry == entry) {
+[[nodiscard]] inline luisa::string qwen4_nvrtc_compose_source(luisa::string_view entry) noexcept
+{
+    for (auto&& desc : qwen4_nvrtc_kernel_table())
+    {
+        if (desc.entry == entry)
+        {
             luisa::string source{qwen4_nvrtc_prelude};
             source.append(desc.body);
             return source;

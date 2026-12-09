@@ -6,7 +6,8 @@
 // - exact Q5_1 / IQ4_NL split-half block dequantizers (hand-computed vectors),
 //   the deterministic GGML-reference block quantizers (Q5_1 / IQ4_NL / Q8_0)
 //   and their round-trip bounds;
-// - GGUF Q5_1 / IQ4_NL payload-size validation and the explicit dequantizing
+// - GGUF Q5_1 / IQ4_NL payload-size validation and the explicit dequantizing reads,
+//   plus F16 payload detection/decoding (the real Q8_0 trunk uses F16 for the PLE conv);
 //   reads (F16 stays unsupported);
 // - Qwen4Geometry canonical/mock invariants, derived widths and fail-closed
 //   validation;
@@ -18,7 +19,8 @@
 //   budgets, the Vulkan <= 3072 heap cap and page-hint validation;
 // - the deterministic mock checkpoint: two-file split write + GgufSplitSet
 //   open + Qwen4Model strict validation in every PLE format, the --ple
-//   override, fail-closed missing split 2, single-file tables, MTP fail-closed
+// the --ple override, fail-closed missing split 2, single-file tables, N-shard sets
+// (3-file BF16 layout), external-MTP composition/rejection, MTP fail-closed
 //   behavior, and manifest mutation rejection.
 #include "ut/ut.hpp"
 
@@ -42,16 +44,19 @@ using namespace luisa::qwen4;
 using namespace boost::ut;
 using namespace boost::ut::literals;
 
-namespace {
+namespace
+{
 
 struct TempDir {
     luisa::filesystem::path path;
-    TempDir() {
+    TempDir()
+    {
         path = luisa::filesystem::temp_directory_path() /
                ("lcqwen4_model_weights_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
         luisa::filesystem::create_directories(path);
     }
-    ~TempDir() {
+    ~TempDir()
+    {
         std::error_code ec;
         luisa::filesystem::remove_all(path, ec);
     }
@@ -67,98 +72,160 @@ struct MiniGguf {
         luisa::string name;
         uint32_t type;
         luisa::vector<uint64_t> dims;
+        // Explicit payload bytes; empty means a zero fill of the default
+        // element size (F32=4, F16/BF16=2, Q8_0=(elements/32)*34).
+        luisa::vector<std::byte> payload{};
     };
     luisa::vector<Tensor> tensors;
 
-    void meta_u16(luisa::string_view key, uint16_t v) {
+    void meta_u16(luisa::string_view key, uint16_t v)
+    {
         luisa::vector<std::byte> b;
         put_u32(b, 2u);
         put_u16(b, v);
         metas.emplace_back(luisa::string{key}, std::move(b));
     }
-    void meta_u32(luisa::string_view key, uint32_t v) {
+    void meta_u32(luisa::string_view key, uint32_t v)
+    {
         luisa::vector<std::byte> b;
         put_u32(b, 4u);
         put_u32(b, v);
         metas.emplace_back(luisa::string{key}, std::move(b));
     }
-    void meta_u64(luisa::string_view key, uint64_t v) {
+    void meta_u64(luisa::string_view key, uint64_t v)
+    {
         luisa::vector<std::byte> b;
         put_u32(b, 10u);
         put_u64(b, v);
         metas.emplace_back(luisa::string{key}, std::move(b));
     }
-    void meta_bool(luisa::string_view key, bool v) {
+    void meta_bool(luisa::string_view key, bool v)
+    {
         luisa::vector<std::byte> b;
         put_u32(b, 7u);
         b.emplace_back(static_cast<std::byte>(v ? 1u : 0u));
         metas.emplace_back(luisa::string{key}, std::move(b));
     }
-    void meta_string(luisa::string_view key, luisa::string_view v) {
+    void meta_string(luisa::string_view key, luisa::string_view v)
+    {
         luisa::vector<std::byte> b;
         put_u32(b, 8u);
         put_str(b, v);
         metas.emplace_back(luisa::string{key}, std::move(b));
     }
-    static void put_u16(luisa::vector<std::byte> &v, uint16_t x) {
+    static uint64_t default_payload_bytes(const Tensor& t)
+    {
+        uint64_t elements = 1;
+        for (const auto d : t.dims)
+        {
+            elements *= d;
+        }
+        switch (t.type)
+        {
+        case 0u:
+            return elements * 4u; // F32
+        case 1u:                  // F16
+        case 30u:
+            return elements * 2u; // BF16
+        case 8u:
+            return (elements / 32u) * 34u; // Q8_0
+        default:
+            return elements * 2u;
+        }
+    }
+    static uint64_t stored_bytes(const Tensor& t)
+    {
+        return t.payload.empty() ? default_payload_bytes(t) : t.payload.size();
+    }
+
+    static void put_u16(luisa::vector<std::byte>& v, uint16_t x)
+    {
         v.emplace_back(static_cast<std::byte>(x & 0xffu));
         v.emplace_back(static_cast<std::byte>((x >> 8u) & 0xffu));
     }
-    static void put_u32(luisa::vector<std::byte> &v, uint32_t x) {
-        for (uint32_t i = 0; i < 4u; ++i) { v.emplace_back(static_cast<std::byte>((x >> (8u * i)) & 0xffu)); }
+    static void put_u32(luisa::vector<std::byte>& v, uint32_t x)
+    {
+        for (uint32_t i = 0; i < 4u; ++i)
+        {
+            v.emplace_back(static_cast<std::byte>((x >> (8u * i)) & 0xffu));
     }
-    static void put_u64(luisa::vector<std::byte> &v, uint64_t x) {
-        for (uint32_t i = 0; i < 8u; ++i) { v.emplace_back(static_cast<std::byte>((x >> (8u * i)) & 0xffu)); }
     }
-    static void put_str(luisa::vector<std::byte> &v, luisa::string_view s) {
+    static void put_u64(luisa::vector<std::byte>& v, uint64_t x)
+    {
+        for (uint32_t i = 0; i < 8u; ++i)
+        {
+            v.emplace_back(static_cast<std::byte>((x >> (8u * i)) & 0xffu));
+        }
+    }
+    static void put_str(luisa::vector<std::byte>& v, luisa::string_view s)
+    {
         put_u64(v, s.size());
-        for (auto c : s) { v.emplace_back(static_cast<std::byte>(c)); }
+        for (auto c : s)
+        {
+            v.emplace_back(static_cast<std::byte>(c));
+        }
     }
 
-    [[nodiscard]] luisa::vector<std::byte> finish() const {
+    [[nodiscard]] luisa::vector<std::byte> finish() const
+    {
         luisa::vector<std::byte> out;
         put_u32(out, 0x46554747u);
         put_u32(out, 3u);
         put_u64(out, tensors.size());
         put_u64(out, metas.size());
-        for (const auto &[key, value] : metas) {
+        for (const auto& [key, value] : metas)
+        {
             put_str(out, key);
             out.insert(out.end(), value.begin(), value.end());
         }
         uint64_t rel = 0;
         luisa::vector<uint64_t> offsets;
-        for (const auto &t : tensors) {
+        for (const auto& t : tensors)
+        {
             offsets.emplace_back(rel);
-            uint64_t elements = 1;
-            for (const auto d : t.dims) { elements *= d; }
-            const uint64_t unit = t.type == 0u ? 4u : 2u; // f32 or bf16
-            rel += elements * unit;
+            rel += stored_bytes(t);
             rel = (rel + 31u) & ~31ull;
         }
-        for (size_t i = 0; i < tensors.size(); ++i) {
+        for (size_t i = 0; i < tensors.size(); ++i)
+        {
             const auto &t = tensors[i];
             put_str(out, t.name);
             put_u32(out, static_cast<uint32_t>(t.dims.size()));
-            for (const auto d : t.dims) { put_u64(out, d); }
+            for (const auto d : t.dims)
+            {
+                put_u64(out, d);
+            }
             put_u32(out, t.type);
             put_u64(out, offsets[i]);
         }
-        while (out.size() % 32u != 0u) { out.emplace_back(std::byte{0}); }
+        while (out.size() % 32u != 0u)
+        {
+            out.emplace_back(std::byte{ 0 });
+        }
         const uint64_t data_start = out.size();
-        for (size_t i = 0; i < tensors.size(); ++i) {
+        for (size_t i = 0; i < tensors.size(); ++i)
+        {
             const auto &t = tensors[i];
-            uint64_t elements = 1;
-            for (const auto d : t.dims) { elements *= d; }
-            const uint64_t unit = t.type == 0u ? 4u : 2u;
             const uint64_t abs = data_start + offsets[i];
-            while (out.size() < abs) { out.emplace_back(std::byte{0}); }
-            out.resize(out.size() + static_cast<size_t>(elements * unit), std::byte{0});
+            while (out.size() < abs)
+            {
+                out.emplace_back(std::byte{ 0 });
+            }
+            if (!t.payload.empty())
+            {
+                out.insert(out.end(), t.payload.begin(), t.payload.end());
+            }
+            else
+            {
+                out.resize(out.size() + static_cast<size_t>(stored_bytes(t)), std::byte{ 0 });
+            }
         }
         return out;
     }
 };
 
-void write_file(const luisa::filesystem::path &p, luisa::span<const std::byte> data) {
+void write_file(const luisa::filesystem::path& p, luisa::span<const std::byte> data)
+{
     std::ofstream f(p, std::ios::binary);
     f.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
 }
@@ -166,13 +233,10 @@ void write_file(const luisa::filesystem::path &p, luisa::span<const std::byte> d
 // Write a complete (zero-valued) mock-geometry checkpoint into one file,
 // optionally dropping/renaming tensors or adding extras. `with_table` appends
 // per_layer_token_embd.weight (BF16).
-void write_custom_checkpoint(const luisa::filesystem::path &path, const Qwen4Geometry &g,
-                             bool include_mtp, luisa::string_view drop_name = {},
-                             bool with_table = true,
-                             luisa::span<const luisa::string> extra = {},
-                             luisa::string_view wrong_shape_name = {}) {
+void write_custom_checkpoint(const luisa::filesystem::path& path, const Qwen4Geometry& g, bool include_mtp, luisa::string_view drop_name = {}, bool with_table = true, luisa::span<const luisa::string> extra = {}, luisa::string_view wrong_shape_name = {}, luisa::string_view architecture = "qwen4")
+{
     MiniGguf b;
-    b.meta_string("general.architecture", "qwen4");
+    b.meta_string("general.architecture", architecture);
     b.meta_u32("qwen4.hidden_size", g.hidden_size);
     b.meta_u32("qwen4.hc_streams", g.hc_streams);
     b.meta_u32("qwen4.hc_bottleneck", g.hc_bottleneck);
@@ -209,41 +273,385 @@ void write_custom_checkpoint(const luisa::filesystem::path &path, const Qwen4Geo
         if (name == wrong_shape_name) { dims = {7u, 7u}; }
         b.tensors.push_back(MiniGguf::Tensor{std::move(name), 0u, std::move(dims)});
     };
-    for (const auto &req : qwen4_required_persistent_tensors(g, include_mtp)) {
+    for (const auto& req : qwen4_required_persistent_tensors(g, include_mtp))
+    {
         add(qwen4_persistent_tensor_name(req.role, req.layer), req.dims);
     }
-    for (uint32_t layer = 0u; layer < g.num_layers; ++layer) {
-        for (uint32_t e = 0u; e < g.moe_num_experts; ++e) {
-            for (const auto *part : {"gate", "up", "down"}) {
+    for (uint32_t layer = 0u; layer < g.num_layers; ++layer)
+    {
+        for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+        {
+            for (const auto* part : { "gate", "up", "down" })
+            {
                 const bool is_down = part[0] == 'd';
                 add(qwen4_routed_expert_tensor_name(layer, false, e, part),
-                    is_down ? luisa::vector<uint64_t>{g.moe_intermediate_size, g.hidden_size}
-                            : luisa::vector<uint64_t>{g.hidden_size, g.moe_intermediate_size});
+                    is_down ? luisa::vector<uint64_t>{ g.moe_intermediate_size, g.hidden_size } : luisa::vector<uint64_t>{ g.hidden_size, g.moe_intermediate_size });
             }
         }
     }
-    if (include_mtp) {
-        for (uint32_t e = 0u; e < g.moe_num_experts; ++e) {
-            for (const auto *part : {"gate", "up", "down"}) {
+    if (include_mtp)
+    {
+        for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+        {
+            for (const auto* part : { "gate", "up", "down" })
+            {
                 const bool is_down = part[0] == 'd';
                 add(qwen4_routed_expert_tensor_name(0u, true, e, part),
-                    is_down ? luisa::vector<uint64_t>{g.moe_intermediate_size, g.hidden_size}
-                            : luisa::vector<uint64_t>{g.hidden_size, g.moe_intermediate_size});
+                    is_down ? luisa::vector<uint64_t>{ g.moe_intermediate_size, g.hidden_size } : luisa::vector<uint64_t>{ g.hidden_size, g.moe_intermediate_size });
             }
         }
     }
-    for (const auto &name : extra) { add(name, {4u}); }
-    if (with_table) {
-        b.tensors.push_back(MiniGguf::Tensor{luisa::string{kQwen4PleTensorName}, 30u,
-                                             {g.ple_head_dim, g.ple_table_rows}});
+    for (const auto& name : extra)
+    {
+        add(name, { 4u });
+    }
+    if (with_table)
+    {
+        b.tensors.push_back(MiniGguf::Tensor{ luisa::string{ kQwen4PleTensorName }, 30u, { g.ple_head_dim, g.ple_table_rows } });
     }
     write_file(path, b.finish());
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Multi-shard / external-MTP fixtures
+// ---------------------------------------------------------------------------
+// Write the qwen4.* geometry block the mock writer emits (single-file fixtures
+// and every shard of a synthetic split set use it for clarity).
+void write_geometry_meta(MiniGguf& b, const Qwen4Geometry& g)
+{
+    b.meta_u32("qwen4.hidden_size", g.hidden_size);
+    b.meta_u32("qwen4.hc_streams", g.hc_streams);
+    b.meta_u32("qwen4.hc_bottleneck", g.hc_bottleneck);
+    b.meta_u32("qwen4.num_layers", g.num_layers);
+    b.meta_u32("qwen4.qsa_interval", g.qsa_interval);
+    b.meta_u32("qwen4.ple_layer", g.ple_layer);
+    b.meta_u32("qwen4.vocab_size", g.vocab_size);
+    b.meta_u64("qwen4.max_context_native", g.max_context_native);
+    b.meta_u32("qwen4.gdn_qk_heads", g.gdn_qk_heads);
+    b.meta_u32("qwen4.gdn_v_heads", g.gdn_v_heads);
+    b.meta_u32("qwen4.gdn_head_dim", g.gdn_head_dim);
+    b.meta_u32("qwen4.gdn_conv_kernel", g.gdn_conv_kernel);
+    b.meta_u32("qwen4.qsa_q_heads", g.qsa_q_heads);
+    b.meta_u32("qwen4.qsa_kv_heads", g.qsa_kv_heads);
+    b.meta_u32("qwen4.qsa_head_dim", g.qsa_head_dim);
+    b.meta_u32("qwen4.qsa_rope_dims", g.qsa_rope_dims);
+    b.meta_u32("qwen4.qsa_idx_q_heads", g.qsa_idx_q_heads);
+    b.meta_u32("qwen4.qsa_idx_head_dim", g.qsa_idx_head_dim);
+    b.meta_u32("qwen4.qsa_block_size", g.qsa_block_size);
+    b.meta_u32("qwen4.qsa_top_k_blocks", g.qsa_top_k_blocks);
+    b.meta_u32("qwen4.moe_num_experts", g.moe_num_experts);
+    b.meta_u32("qwen4.moe_top_k", g.moe_top_k);
+    b.meta_u32("qwen4.moe_intermediate_size", g.moe_intermediate_size);
+    b.meta_u32("qwen4.moe_shared_intermediate_size", g.moe_shared_intermediate_size);
+    b.meta_u32("qwen4.ple_bigram_heads", g.ple_bigram_heads);
+    b.meta_u32("qwen4.ple_trigram_heads", g.ple_trigram_heads);
+    b.meta_u32("qwen4.ple_head_dim", g.ple_head_dim);
+    b.meta_u64("qwen4.ple_table_rows", g.ple_table_rows);
+    b.meta_u32("qwen4.ple_conv_kernel", g.ple_conv_kernel);
+    b.meta_u32("qwen4.ple_conv_dilation", g.ple_conv_dilation);
+    b.meta_bool("qwen4.has_mtp", g.has_mtp);
+}
+
+// Every canonical tensor of a geometry. `q8_matrices` stores all matrices as
+// Q8_0 (zero-filled blocks) and leaves 1-D/conv tensors F32, exactly like the
+// real Q8_0 trunk; otherwise matrices are BF16 like the real BF16 trunk.
+luisa::vector<MiniGguf::Tensor> canonical_tensors(const Qwen4Geometry& g, bool include_mtp, bool with_table, bool q8_matrices = false)
+{
+    luisa::vector<MiniGguf::Tensor> out;
+    const auto                      matrix_type = [q8_matrices]() { return q8_matrices ? 8u : 30u; };
+    for (const auto& req : qwen4_required_persistent_tensors(g, include_mtp))
+    {
+        out.push_back(MiniGguf::Tensor{ qwen4_persistent_tensor_name(req.role, req.layer), req.is_matrix ? matrix_type() : 0u, req.dims, {} });
+    }
+    for (uint32_t layer = 0u; layer < g.num_layers; ++layer)
+    {
+        for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+        {
+            for (const auto* part : { "gate", "up", "down" })
+            {
+                const bool is_down = part[0] == 'd';
+                out.push_back(MiniGguf::Tensor{ qwen4_routed_expert_tensor_name(layer, false, e, part), matrix_type(), is_down ? luisa::vector<uint64_t>{ g.moe_intermediate_size, g.hidden_size } : luisa::vector<uint64_t>{ g.hidden_size, g.moe_intermediate_size }, {} });
+            }
+        }
+    }
+    if (include_mtp)
+    {
+        for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+        {
+            for (const auto* part : { "gate", "up", "down" })
+            {
+                const bool is_down = part[0] == 'd';
+                out.push_back(MiniGguf::Tensor{ qwen4_routed_expert_tensor_name(0u, true, e, part), matrix_type(), is_down ? luisa::vector<uint64_t>{ g.moe_intermediate_size, g.hidden_size } : luisa::vector<uint64_t>{ g.hidden_size, g.moe_intermediate_size }, {} });
+            }
+        }
+    }
+    if (with_table)
+    {
+        out.push_back(MiniGguf::Tensor{ luisa::string{ kQwen4PleTensorName }, 30u, { g.ple_head_dim, g.ple_table_rows }, {} });
+    }
+    return out;
+}
+
+struct ShardStamp {
+    uint32_t split_no{ 0u };
+    uint32_t split_count{ 0u };           // 0 = single-file, no split metadata
+    uint32_t meta_split_no{ UINT32_MAX }; // override for corruption fixtures
+    uint32_t meta_split_count{ UINT32_MAX };
+    uint64_t declared_total{ 0u }; // 0 = do not declare split.tensors.count
+    bool     with_geometry{ false };
+};
+
+void write_tensor_file(const luisa::filesystem::path& path, const Qwen4Geometry& g, luisa::span<const MiniGguf::Tensor> tensors, const ShardStamp& stamp)
+{
+    MiniGguf b;
+    if (stamp.with_geometry)
+    {
+        b.meta_string("general.architecture", "qwen4");
+        write_geometry_meta(b, g);
+    }
+    if (stamp.split_count != 0u)
+    {
+        b.meta_u16("split.no", stamp.meta_split_no == UINT32_MAX ? stamp.split_no : stamp.meta_split_no);
+        b.meta_u16("split.count", stamp.meta_split_count == UINT32_MAX ? stamp.split_count : stamp.meta_split_count);
+        if (stamp.declared_total != 0u)
+        {
+            b.meta_u64("split.tensors.count", stamp.declared_total);
+        }
+    }
+    for (const auto& t : tensors)
+    {
+        b.tensors.push_back(t);
+    }
+    write_file(path, b.finish());
+}
+
+luisa::string split_filename(luisa::string_view prefix, uint32_t no, uint32_t count)
+{
+    char no_buf[16];
+    char count_buf[16];
+    std::snprintf(no_buf, sizeof(no_buf), "%05u", no + 1u);
+    std::snprintf(count_buf, sizeof(count_buf), "%05u", count);
+    luisa::string out{ prefix };
+    out += "-";
+    out += no_buf;
+    out += "-of-";
+    out += count_buf;
+    out += ".gguf";
+    return out;
+}
+
+// Write a split set of `count` files, partitioning `parts` (one entry per
+// shard) exactly as given.
+void write_split_set(const luisa::filesystem::path& dir, luisa::string_view prefix, const Qwen4Geometry& g, luisa::span<const luisa::vector<MiniGguf::Tensor>> parts, uint64_t declared_total = 0u)
+{
+    for (uint32_t i = 0u; i < parts.size(); ++i)
+    {
+        ShardStamp stamp;
+        stamp.split_no       = i;
+        stamp.split_count    = static_cast<uint32_t>(parts.size());
+        stamp.declared_total = declared_total;
+        stamp.with_geometry  = i == 0u;
+        write_tensor_file(dir / split_filename(prefix, i, stamp.split_count), g, parts[i], stamp);
+    }
+}
+
+luisa::vector<MiniGguf::Tensor> mtp_tensors(const Qwen4Geometry& g, luisa::string_view drop_name = {})
+{
+    luisa::vector<MiniGguf::Tensor> out;
+    for (const auto& req : qwen4_required_persistent_tensors(g, true))
+    {
+        if (req.scope != Qwen4TensorScope::mtp) { continue; }
+        const auto name = qwen4_persistent_tensor_name(req.role, req.layer);
+        if (name == drop_name) { continue; }
+        out.push_back(MiniGguf::Tensor{ name, req.is_matrix ? 30u : 0u, req.dims, {} });
+    }
+    for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+    {
+        for (const auto* part : { "gate", "up", "down" })
+        {
+            const auto name = qwen4_routed_expert_tensor_name(0u, true, e, part);
+            if (name == drop_name) { continue; }
+            const bool is_down = part[0] == 'd';
+            out.push_back(MiniGguf::Tensor{ name, 30u, is_down ? luisa::vector<uint64_t>{ g.moe_intermediate_size, g.hidden_size } : luisa::vector<uint64_t>{ g.hidden_size, g.moe_intermediate_size }, {} });
+        }
+    }
+    return out;
+}
+
+struct MtpFixtureOptions {
+    luisa::string_view drop_name{};
+    bool               with_nextn{ false };
+    bool               with_extra{ false };
+    uint32_t           hidden_delta{ 0u };
+    luisa::string_view architecture{ "qwen4" };
+};
+
+void write_mtp_file(const luisa::filesystem::path& path, const Qwen4Geometry& g, const MtpFixtureOptions& opts = {})
+{
+    MiniGguf b;
+    auto     geometry = g;
+    geometry.hidden_size += opts.hidden_delta;
+    write_geometry_meta(b, geometry);
+    b.meta_string("general.architecture", opts.architecture);
+    if (opts.with_nextn)
+    {
+        b.tensors.push_back(MiniGguf::Tensor{ "blk.40.nextn.eh_proj.weight", 0u, { geometry.stream_width(), geometry.hidden_size }, {} });
+        b.tensors.push_back(MiniGguf::Tensor{ "blk.40.nextn.enorm.weight", 0u, { geometry.hidden_size }, {} });
+        write_file(path, b.finish());
+        return;
+    }
+    for (auto& t : mtp_tensors(g, opts.drop_name))
+    {
+        b.tensors.push_back(t);
+    }
+    if (opts.with_extra)
+    {
+        b.tensors.push_back(MiniGguf::Tensor{ "mystery.weight", 0u, { 4u }, {} });
+    }
+    write_file(path, b.finish());
+}
+
+[[nodiscard]] luisa::vector<std::byte> fp16_payload(std::initializer_list<uint16_t> codes)
+{
+    luisa::vector<std::byte> out;
+    for (const uint16_t code : codes)
+    {
+        out.emplace_back(static_cast<std::byte>(code & 0xffu));
+        out.emplace_back(static_cast<std::byte>((code >> 8u) & 0xffu));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Raw Q8_0 source packing helpers (H2)
+// ---------------------------------------------------------------------------
+struct RawQ8Expected {
+    luisa::vector<uint32_t> words;
+    luisa::vector<float>    scales;
+};
+
+[[nodiscard]] luisa::vector<std::byte> make_q8_payload(uint64_t rows, uint64_t cols, uint32_t seed)
+{
+    const uint64_t           blocks_per_row = cols / 32u;
+    luisa::vector<std::byte> out(static_cast<size_t>(rows * blocks_per_row * kQ8_0BlockBytes));
+    for (uint64_t r = 0; r < rows; ++r)
+    {
+        for (uint64_t b = 0; b < blocks_per_row; ++b)
+        {
+            const uint64_t block_index = r * blocks_per_row + b;
+            std::byte*     block       = out.data() + block_index * kQ8_0BlockBytes;
+            // A nontrivial scale and codes in [-100, 100]: no code is +/-127,
+            // so any dequantize/re-quantize path would change the block.
+            const uint16_t scale_bits =
+                static_cast<uint16_t>(0x3000u + ((block_index + seed) % 16u));
+            std::memcpy(block, &scale_bits, 2u);
+            for (uint32_t j = 0; j < 32u; ++j)
+            {
+                const int v   = static_cast<int>((block_index * 37u + j * 11u + seed) % 201u) - 100;
+                block[2u + j] = static_cast<std::byte>(static_cast<uint8_t>(static_cast<int8_t>(v)));
+            }
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] uint64_t raw_expected_v_head_source(uint64_t canonical, uint32_t n_k, uint32_t per_k)
+{
+    return (canonical % per_k) * n_k + canonical / per_k;
+}
+
+[[nodiscard]] RawQ8Expected expected_q8(const luisa::vector<std::byte>& payload, uint64_t src_cols, uint64_t rows, uint64_t cols, uint64_t row_offset, uint64_t col_offset, bool v_rows, bool v_cols, const Qwen4Geometry& g)
+{
+    RawQ8Expected  out;
+    const uint64_t src_blocks = src_cols / 32u;
+    const uint64_t dst_blocks = cols / 32u;
+    out.words.resize(static_cast<size_t>(rows * dst_blocks * 8u));
+    out.scales.resize(static_cast<size_t>(rows * dst_blocks));
+    const uint32_t per_k           = g.gdn_v_heads / g.gdn_qk_heads;
+    const uint64_t row_head_dim    = rows / g.gdn_v_heads;
+    const uint64_t col_head_blocks = (cols / g.gdn_v_heads) / 32u;
+    for (uint64_t r = 0; r < rows; ++r)
+    {
+        uint64_t src_row = row_offset + r;
+        if (v_rows)
+        {
+            const uint64_t head   = r / row_head_dim;
+            const uint64_t within = r % row_head_dim;
+            src_row               = row_offset + raw_expected_v_head_source(head, g.gdn_qk_heads, per_k) * row_head_dim + within;
+        }
+        for (uint64_t b = 0; b < dst_blocks; ++b)
+        {
+            uint64_t src_block = col_offset / 32u + b;
+            if (v_cols)
+            {
+                const uint64_t head   = b / col_head_blocks;
+                const uint64_t within = b % col_head_blocks;
+                src_block             = col_offset / 32u +
+                                        raw_expected_v_head_source(head, g.gdn_qk_heads, per_k) *
+                                            col_head_blocks +
+                                        within;
+            }
+            const std::byte* block =
+                payload.data() + (src_row * src_blocks + src_block) * kQ8_0BlockBytes;
+            uint16_t bits = 0u;
+            std::memcpy(&bits, block, 2u);
+            const uint64_t dst_block = r * dst_blocks + b;
+            out.scales[dst_block]    = luisa::qwen::fp16_to_f32(bits);
+            for (uint32_t w = 0u; w < 8u; ++w)
+            {
+                uint32_t word = 0u;
+                for (uint32_t j = 0u; j < 4u; ++j)
+                {
+                    word |= static_cast<uint32_t>(static_cast<uint8_t>(block[2u + 4u * w + j]))
+                            << (8u * j);
+                }
+                out.words[dst_block * 8u + w] = word;
+            }
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] RawQ8Expected concat_q8(const RawQ8Expected& a, const RawQ8Expected& b)
+{
+    RawQ8Expected out;
+    out.words = a.words;
+    out.words.insert(out.words.end(), b.words.begin(), b.words.end());
+    out.scales = a.scales;
+    out.scales.insert(out.scales.end(), b.scales.begin(), b.scales.end());
+    return out;
+}
+
+[[nodiscard]] bool exact_q8(const RawQ8Expected& got, const RawQ8Expected& want);
+
+[[nodiscard]] bool exact_q8(const Qwen4RawQ8Matrix& got, const RawQ8Expected& want)
+{
+    return exact_q8(RawQ8Expected{ got.words, got.scales }, want);
+}
+
+[[nodiscard]] bool exact_q8(const RawQ8Expected& got, const RawQ8Expected& want)
+{
+    if (got.words.size() != want.words.size() || got.scales.size() != want.scales.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < got.words.size(); ++i)
+    {
+        if (got.words[i] != want.words[i]) { return false; }
+    }
+    for (size_t i = 0; i < got.scales.size(); ++i)
+    {
+        if (std::memcmp(&got.scales[i], &want.scales[i], sizeof(float)) != 0) { return false; }
+    }
+    return true;
+}
+
 // Block codecs
 // ---------------------------------------------------------------------------
-void test_q5_1_block() {
+void test_q5_1_block()
+{
     // d = 0.5 (fp16 0x3800), m = -1.0 (fp16 0xBC00); qs[j] = j | (j << 4);
     // qh = 0x0000FFFF (elements 0..15 carry the 5th bit).
     std::byte block[kQ5_1BlockBytes];
@@ -253,35 +661,45 @@ void test_q5_1_block() {
     block[3] = std::byte{0xBC};
     const uint32_t qh = 0x0000FFFFu;
     std::memcpy(block + 4, &qh, 4u);
-    for (uint32_t j = 0; j < 16u; ++j) {
+    for (uint32_t j = 0; j < 16u; ++j)
+    {
         block[8u + j] = static_cast<std::byte>(j | (j << 4u));
     }
     float out[32];
     dequantize_q5_1_block(block, out);
-    for (uint32_t j = 0; j < 16u; ++j) {
+    for (uint32_t j = 0; j < 16u; ++j)
+    {
         // x0 = j | 16, x1 = j | 0; value = x * 0.5 - 1.
         expect(out[j] == (16.0f + static_cast<float>(j)) * 0.5f - 1.0f);
         expect(out[j + 16u] == static_cast<float>(j) * 0.5f - 1.0f);
     }
     // Exact round trip: values min + q * d with fp16-exact d = 1, m = -1.
     float exact[32];
-    for (uint32_t j = 0; j < 32u; ++j) { exact[j] = -1.0f + static_cast<float>((j * 7u) % 32u); }
+    for (uint32_t j = 0; j < 32u; ++j)
+    {
+        exact[j] = -1.0f + static_cast<float>((j * 7u) % 32u);
+    }
     std::byte qblock[kQ5_1BlockBytes];
     expect(quantize_q5_1_block(exact, qblock).ok());
     float deq[32];
     dequantize_q5_1_block(qblock, deq);
-    for (uint32_t j = 0; j < 32u; ++j) { expect(deq[j] == exact[j]); }
+    for (uint32_t j = 0; j < 32u; ++j)
+    {
+        expect(deq[j] == exact[j]);
+    }
     // Bounded round trip on a pseudo-random block.
     float rnd[32];
     uint64_t s = 0x12345678ull;
-    for (auto &v : rnd) {
+    for (auto& v : rnd)
+    {
         s = s * 6364136223846793005ull + 1442695040888963407ull;
         v = -2.0f + 5.0f * (static_cast<float>(s >> 33u) / 4294967296.0f);
     }
     expect(quantize_q5_1_block(rnd, qblock).ok());
     dequantize_q5_1_block(qblock, deq);
     const float d = (5.0f) / 31.0f;
-    for (uint32_t j = 0; j < 32u; ++j) {
+    for (uint32_t j = 0; j < 32u; ++j)
+    {
         expect(std::fabs(deq[j] - rnd[j]) <= d * 0.75f + 1e-3f);
     }
     // Non-finite input rejected.
@@ -289,17 +707,20 @@ void test_q5_1_block() {
     expect(!quantize_q5_1_block(rnd, qblock).ok());
 }
 
-void test_iq4_nl_block() {
+void test_iq4_nl_block()
+{
     // d = 0.25 (fp16 0x3400); qs[j] low nibble j, high nibble 15 - j.
     std::byte block[kIQ4_NLBlockBytes];
     block[0] = std::byte{0x00};
     block[1] = std::byte{0x34};
-    for (uint32_t j = 0; j < 16u; ++j) {
+    for (uint32_t j = 0; j < 16u; ++j)
+    {
         block[2u + j] = static_cast<std::byte>(j | ((15u - j) << 4u));
     }
     float out[32];
     dequantize_iq4_nl_block(block, out);
-    for (uint32_t j = 0; j < 16u; ++j) {
+    for (uint32_t j = 0; j < 16u; ++j)
+    {
         expect(out[j] == 0.25f * static_cast<float>(kValuesIQ4NL[j]));
         expect(out[j + 16u] == 0.25f * static_cast<float>(kValuesIQ4NL[15u - j]));
     }
@@ -307,22 +728,30 @@ void test_iq4_nl_block() {
     // -127) forces id = 2, so every table value maps back to its own index.
     float exact[32];
     exact[0] = -63.5f;
-    for (uint32_t j = 1; j < 32u; ++j) {
+    for (uint32_t j = 1; j < 32u; ++j)
+    {
         exact[j] = 0.5f * static_cast<float>(kValuesIQ4NL[j % 16u]);
     }
     std::byte qblock[kIQ4_NLBlockBytes];
     expect(quantize_iq4_nl_block(exact, qblock).ok());
     float deq[32];
     dequantize_iq4_nl_block(qblock, deq);
-    for (uint32_t j = 0; j < 32u; ++j) { expect(deq[j] == exact[j]); }
+    for (uint32_t j = 0; j < 32u; ++j)
+    {
+        expect(deq[j] == exact[j]);
+    }
     // Non-finite input rejected.
     exact[5] = std::numeric_limits<float>::infinity();
     expect(!quantize_iq4_nl_block(exact, qblock).ok());
 }
 
-void test_q8_0_block_quantizer() {
+void test_q8_0_block_quantizer()
+{
     float values[32];
-    for (uint32_t j = 0; j < 32u; ++j) { values[j] = 0.5f * (static_cast<float>(j) - 16.0f); }
+    for (uint32_t j = 0; j < 32u; ++j)
+    {
+        values[j] = 0.5f * (static_cast<float>(j) - 16.0f);
+    }
     std::byte block[kQ8_0BlockBytes];
     expect(quantize_q8_0_block(values, block).ok());
     uint16_t bits = 0;
@@ -330,7 +759,8 @@ void test_q8_0_block_quantizer() {
     const float d = fp16_to_f32(bits);
     const float d_exact = 8.0f / 127.0f;
     expect(std::fabs(d - d_exact) < 1e-3f);
-    for (uint32_t j = 0; j < 32u; ++j) {
+    for (uint32_t j = 0; j < 32u; ++j)
+    {
         const float dq = d * static_cast<float>(static_cast<int8_t>(block[2u + j]));
         expect(std::fabs(dq - values[j]) <= d_exact * 0.51f + 1e-3f);
     }
@@ -341,11 +771,15 @@ void test_q8_0_block_quantizer() {
 // ---------------------------------------------------------------------------
 // GGUF Q5_1 / IQ4_NL reads
 // ---------------------------------------------------------------------------
-void test_gguf_q5_1_iq4_nl() {
+void test_gguf_q5_1_iq4_nl()
+{
     TempDir tmp;
     // One Q5_1 tensor and one IQ4_NL tensor, 64 elements each (2 blocks).
     float values[64];
-    for (uint32_t j = 0; j < 64u; ++j) { values[j] = 0.25f * (static_cast<float>(j) - 20.0f); }
+    for (uint32_t j = 0; j < 64u; ++j)
+    {
+        values[j] = 0.25f * (static_cast<float>(j) - 20.0f);
+    }
     luisa::vector<std::byte> q5_payload(2u * kQ5_1BlockBytes);
     luisa::vector<std::byte> iq4_payload(2u * kIQ4_NLBlockBytes);
     expect(quantize_q5_1_block(values, q5_payload.data()).ok());
@@ -382,9 +816,15 @@ void test_gguf_q5_1_iq4_nl() {
         MiniGguf::put_u32(out, 20u);
         // The iq4 payload follows the q5 payload at the next 32-byte boundary.
         MiniGguf::put_u64(out, (q5_payload.size() + 31u) & ~31ull);
-        while (out.size() % 32u != 0u) { out.emplace_back(std::byte{0}); }
+        while (out.size() % 32u != 0u)
+        {
+            out.emplace_back(std::byte{ 0 });
+        }
         out.insert(out.end(), q5_payload.begin(), q5_payload.end());
-        while (out.size() % 32u != 0u) { out.emplace_back(std::byte{0}); }
+        while (out.size() % 32u != 0u)
+        {
+            out.emplace_back(std::byte{ 0 });
+        }
         out.insert(out.end(), iq4_payload.begin(), iq4_payload.end());
         bytes = std::move(out);
     }
@@ -404,30 +844,29 @@ void test_gguf_q5_1_iq4_nl() {
     float want[64];
     dequantize_q5_1_block(q5_payload.data(), want);
     dequantize_q5_1_block(q5_payload.data() + kQ5_1BlockBytes, want + 32);
-    for (uint32_t j = 0; j < 64u; ++j) { expect(out[j] == want[j]); }
+    for (uint32_t j = 0; j < 64u; ++j)
+    {
+        expect(out[j] == want[j]);
+    }
     expect(reader.read_tensor_iq4_nl_f32(*iq4, out).ok());
     dequantize_iq4_nl_block(iq4_payload.data(), want);
     dequantize_iq4_nl_block(iq4_payload.data() + kIQ4_NLBlockBytes, want + 32);
-    for (uint32_t j = 0; j < 64u; ++j) { expect(out[j] == want[j]); }
+    for (uint32_t j = 0; j < 64u; ++j)
+    {
+        expect(out[j] == want[j]);
+    }
     // Cross-type reads fail closed.
     expect(!reader.read_tensor_q5_1_f32(*iq4, out).ok());
     expect(!reader.read_tensor_iq4_nl_f32(*q5, out).ok());
     expect(!reader.read_tensor_f32(*q5, out).ok());
     expect(!reader.read_tensor_q8_0_f32(*q5, out).ok());
-    // F16 stays unsupported at open time.
-    MiniGguf b2;
-    b2.tensors.push_back(MiniGguf::Tensor{"w", 1u, {2u}});
-    const auto f16_file = tmp.path / "f16.gguf";
-    write_file(f16_file, b2.finish());
-    auto r2 = GgufReader::open(f16_file);
-    expect(!r2.ok());
-    if (!r2.ok()) { expect(r2.status.code == StatusCode::unsupported); }
 }
 
 // ---------------------------------------------------------------------------
 // Geometry + hash params
 // ---------------------------------------------------------------------------
-void test_geometry() {
+void test_geometry()
+{
     const auto canonical = Qwen4Geometry::canonical();
     expect(canonical.validate().ok());
     expect(canonical.stream_width() == 8192u);
@@ -475,20 +914,29 @@ void test_geometry() {
     expect(bad([] { auto g = Qwen4Geometry::mock_small(); g.gdn_v_heads = 5; return g; }()));
 }
 
-void test_ple_hash_params() {
+void test_ple_hash_params()
+{
     const auto canonical = Qwen4Geometry::canonical();
     const auto p = Qwen4PleHashParams::default_for_geometry(canonical);
     expect(p.validate(canonical).ok());
-    for (const auto m : p.multipliers) { expect((m & 1ull) == 1ull); }
+    for (const auto m : p.multipliers)
+    {
+        expect((m & 1ull) == 1ull);
+    }
     uint64_t sum = 0;
-    for (uint32_t i = 0; i < 16u; ++i) {
+    for (uint32_t i = 0; i < 16u; ++i)
+    {
         expect(p.primes[i] >= 2 && p.primes[i] < (1ll << 24));
         sum += static_cast<uint64_t>(p.primes[i]);
-        for (uint32_t j = 0; j < i; ++j) { expect(p.primes[j] != p.primes[i]); }
+        for (uint32_t j = 0; j < i; ++j)
+        {
+            expect(p.primes[j] != p.primes[i]);
+        }
     }
     expect(sum <= canonical.ple_table_rows);
     uint64_t acc = 0;
-    for (uint32_t i = 0; i < 16u; ++i) {
+    for (uint32_t i = 0; i < 16u; ++i)
+    {
         expect(p.offsets[i] == acc);
         acc += static_cast<uint64_t>(p.primes[i]);
     }
@@ -523,37 +971,42 @@ void test_ple_hash_params() {
     Qwen4Geometry tiny = Qwen4Geometry::mock_small();
     tiny.ple_table_rows = 100u;
     expect(!p.validate(tiny).ok());
+    // Device row ids are uint32: the table itself must stay <= INT32_MAX.
+    Qwen4Geometry huge_table  = small;
+    huge_table.ple_table_rows = 0x80000000ull;
+    expect(!ps.validate(huge_table).ok());
     (void)broken;
 }
 
 // ---------------------------------------------------------------------------
 // Matrix pack/dequant round trips
 // ---------------------------------------------------------------------------
-void test_matrix_pack_roundtrip() {
+void test_matrix_pack_roundtrip()
+{
     constexpr uint64_t k = 128u, n = 8u;
     luisa::vector<float> values(k * n);
     uint64_t s = 0xABCDEFull;
-    for (auto &v : values) {
+    for (auto& v : values)
+    {
         s = s * 6364136223846793005ull + 1442695040888963407ull;
         v = -1.0f + 2.0f * (static_cast<float>(s >> 33u) / 4294967296.0f);
     }
     const auto roundtrip = [&](Qwen4WeightFormat fmt, uint32_t group, float tol) {
         const uint64_t words_n =
-            fmt == Qwen4WeightFormat::bf16    ? (k * n + 1u) / 2u
-            : fmt == Qwen4WeightFormat::fp8_e4m3 ? (k * n + 3u) / 4u
-            : fmt == Qwen4WeightFormat::q8_0  ? k * n / 4u
-                                              : k * n / 8u;
+            fmt == Qwen4WeightFormat::bf16 ? (k * n + 1u) / 2u : fmt == Qwen4WeightFormat::fp8_e4m3 ? (k * n + 3u) / 4u :
+                                                             fmt == Qwen4WeightFormat::q8_0         ? k * n / 4u :
+                                                                                                      k * n / 8u;
         const uint64_t scales_n =
-            fmt == Qwen4WeightFormat::bf16    ? 0u
-            : fmt == Qwen4WeightFormat::fp8_e4m3 ? n * ((k + 63u) / 64u)
-            : fmt == Qwen4WeightFormat::q8_0  ? n * (k / 32u)
-                                              : n * (k / group);
+            fmt == Qwen4WeightFormat::bf16 ? 0u : fmt == Qwen4WeightFormat::fp8_e4m3 ? n * ((k + 63u) / 64u) :
+                                              fmt == Qwen4WeightFormat::q8_0         ? n * (k / 32u) :
+                                                                                       n * (k / group);
         luisa::vector<uint32_t> words(words_n);
         luisa::vector<float> scales(scales_n);
         expect(qwen4_pack_matrix_f32(values, k, n, fmt, group, words, scales).ok());
         luisa::vector<float> out(k * n);
         expect(qwen4_dequant_matrix_f32(words, scales, k, n, fmt, group, out).ok());
-        for (uint64_t i = 0; i < k * n; ++i) {
+        for (uint64_t i = 0; i < k * n; ++i)
+        {
             expect(std::fabs(out[i] - values[i]) <= tol);
         }
     };
@@ -566,27 +1019,25 @@ void test_matrix_pack_roundtrip() {
     // Shape/geometry violations fail closed.
     luisa::vector<uint32_t> words(4u);
     luisa::vector<float> scales(4u);
-    expect(!qwen4_pack_matrix_f32(values, k, n, Qwen4WeightFormat::q8_0, 32u,
-                                  luisa::span<uint32_t>{words.data(), 3u}, scales)
+    expect(!qwen4_pack_matrix_f32(values, k, n, Qwen4WeightFormat::q8_0, 32u, luisa::span<uint32_t>{ words.data(), 3u }, scales)
                 .ok());
     luisa::vector<float> bad_values(values);
     bad_values[0] = std::nanf("");
-    expect(!qwen4_pack_matrix_f32(bad_values, k, n, Qwen4WeightFormat::bf16, 0u,
-                                  luisa::span<uint32_t>{words.data(), words.size()}, {})
+    expect(!qwen4_pack_matrix_f32(bad_values, k, n, Qwen4WeightFormat::bf16, 0u, luisa::span<uint32_t>{ words.data(), words.size() }, {})
                 .ok());
     // W4 with a K that is not a multiple of the group fails closed.
     luisa::vector<float> odd(48u * 2u, 0.5f);
     luisa::vector<uint32_t> odd_words(12u);
     luisa::vector<float> odd_scales(2u);
-    expect(!qwen4_pack_matrix_f32(odd, 48u, 2u, Qwen4WeightFormat::w4_a16, 64u, odd_words,
-                                  odd_scales)
+    expect(!qwen4_pack_matrix_f32(odd, 48u, 2u, Qwen4WeightFormat::w4_a16, 64u, odd_words, odd_scales)
                 .ok());
 }
 
 // ---------------------------------------------------------------------------
 // Expert layout (canonical byte sizes, Plan 01 section 3.1)
 // ---------------------------------------------------------------------------
-void test_expert_layout() {
+void test_expert_layout()
+{
     const auto g = Qwen4Geometry::canonical();
     const auto check = [&](Qwen4WeightFormat fmt, uint32_t group, uint64_t total) {
         auto L = Qwen4ExpertLayout::compute(g, fmt, group);
@@ -606,8 +1057,7 @@ void test_expert_layout() {
     // Canonical K (2048/512) accepts every legal W4 group.
     expect(Qwen4ExpertLayout::compute(g, Qwen4WeightFormat::w4_a16, 128u).ok());
     // mock_small's down projection K = 64 rejects a 128 group (fail closed).
-    expect(!Qwen4ExpertLayout::compute(Qwen4Geometry::mock_small(), Qwen4WeightFormat::w4_a16,
-                                       128u)
+    expect(!Qwen4ExpertLayout::compute(Qwen4Geometry::mock_small(), Qwen4WeightFormat::w4_a16, 128u)
                 .ok());
     // An illegal group fails closed outright.
     expect(!Qwen4ExpertLayout::compute(g, Qwen4WeightFormat::w4_a16, 48u).ok());
@@ -616,7 +1066,8 @@ void test_expert_layout() {
 // ---------------------------------------------------------------------------
 // compute_schedule_config budgets
 // ---------------------------------------------------------------------------
-void test_schedule_config() {
+void test_schedule_config()
+{
     const auto g = Qwen4Geometry::mock_offload_stress(false);
     Qwen4WeightConfig cfg;
     cfg.format = Qwen4WeightFormat::bf16;
@@ -631,70 +1082,60 @@ void test_schedule_config() {
 
     // 100% budget: every expert page fits.
     cfg.max_reserved_bytes = persistent + total_experts * blob + 16ull * 1024ull * 1024ull;
-    auto r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                       persistent, blob, false);
+    auto r                 = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(r.ok());
-    if (r.ok()) {
+    if (r.ok())
+    {
         expect(r.value->page_bytes_hint == page);
         expect(r.value->page_bytes_hint % tile == 0u);
     }
     // 50% budget still plans.
     cfg.max_reserved_bytes = persistent + total_experts * blob / 2u;
-    expect(Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                     persistent, blob, false)
-               .ok());
+    expect(Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false).ok());
     // 1-wave budget: exactly one page beyond persistent.
     cfg.max_reserved_bytes = persistent + page;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, false);
+    r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(r.ok());
     // OOM: one byte short of a page.
     cfg.max_reserved_bytes = persistent + page - 1u;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, false);
+    r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(!r.ok() && r.status.code == StatusCode::out_of_memory);
     // OOM: budget below persistent.
     cfg.max_reserved_bytes = persistent - 1u;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, false);
+    r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(!r.ok() && r.status.code == StatusCode::out_of_memory);
     // Vulkan heap cap: a huge budget grows the page instead of exceeding 3072.
     cfg.max_reserved_bytes = persistent + 16384ull * page; // 16384 pages at 2 MiB
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, true);
+    r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, true);
     expect(r.ok());
-    if (r.ok()) {
+    if (r.ok())
+    {
         const uint64_t avail = cfg.max_reserved_bytes - persistent;
         expect(avail / r.value->page_bytes_hint <= 3072u);
         expect(r.value->page_bytes_hint % tile == 0u);
     }
     // ...while CUDA accepts the same budget at the default page.
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, false);
+    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(r.ok());
     if (r.ok()) { expect(r.value->page_bytes_hint == page); }
     // Explicit hint that is not a tile multiple fails closed.
     cfg.page_bytes_hint = page + 12345u;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, false);
+    r                   = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(!r.ok() && r.status.code == StatusCode::invalid_argument);
     // Explicit hint that breaks the Vulkan cap fails closed.
     cfg.page_bytes_hint = page;
     cfg.max_reserved_bytes = persistent + 4096ull * page;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, true);
+    r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, true);
     expect(!r.ok() && r.status.code == StatusCode::invalid_argument);
     // 2 MiB tile (CUDA): page stays an exact multiple.
     cfg.page_bytes_hint = 0u;
     cfg.max_reserved_bytes = persistent + 64ull * page;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, 2u * 1024u * 1024u, persistent, blob,
-                                                  false);
+    r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, 2u * 1024u * 1024u, persistent, blob, false);
     expect(r.ok());
     if (r.ok()) { expect(r.value->page_bytes_hint % (2ull * 1024ull * 1024ull) == 0u); }
     // disable_offload never plans sparse pages.
     cfg.disable_offload = true;
-    r = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile),
-                                                  persistent, blob, false);
+    r                   = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
     expect(r.ok());
     if (r.ok()) { expect(r.value->page_bytes_hint == 0u); }
 }
@@ -702,10 +1143,12 @@ void test_schedule_config() {
 // ---------------------------------------------------------------------------
 // Mock checkpoint round trips (every PLE format)
 // ---------------------------------------------------------------------------
-void test_mock_roundtrip() {
+void test_mock_roundtrip()
+{
     const auto g = Qwen4Geometry::mock_small(true);
     for (const auto fmt : {Qwen4PleFormat::bf16, Qwen4PleFormat::q8_0, Qwen4PleFormat::q5_1,
-                           Qwen4PleFormat::iq4_nl}) {
+                            Qwen4PleFormat::iq4_nl })
+    {
         TempDir tmp;
         auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, fmt);
         expect(mock.ok());
@@ -735,10 +1178,17 @@ void test_mock_roundtrip() {
         expect(info != nullptr);
         luisa::vector<float> table(static_cast<size_t>(g.ple_table_rows) * g.ple_head_dim);
         Status s = Status::success();
-        switch (fmt) {
-            case Qwen4PleFormat::bf16: s = ple_reader.read_tensor_f32(*info, table); break;
-            case Qwen4PleFormat::q8_0: s = ple_reader.read_tensor_q8_0_f32(*info, table); break;
-            case Qwen4PleFormat::q5_1: s = ple_reader.read_tensor_q5_1_f32(*info, table); break;
+        switch (fmt)
+        {
+        case Qwen4PleFormat::bf16:
+            s = ple_reader.read_tensor_f32(*info, table);
+            break;
+        case Qwen4PleFormat::q8_0:
+            s = ple_reader.read_tensor_q8_0_f32(*info, table);
+            break;
+        case Qwen4PleFormat::q5_1:
+            s = ple_reader.read_tensor_q5_1_f32(*info, table);
+            break;
             case Qwen4PleFormat::iq4_nl:
                 s = ple_reader.read_tensor_iq4_nl_f32(*info, table);
                 break;
@@ -747,8 +1197,13 @@ void test_mock_roundtrip() {
         const auto &want = (*mock.value).ple_table_f32;
         expect(table.size() == want.size());
         bool exact = true;
-        for (size_t i = 0; i < table.size(); ++i) {
-            if (std::memcmp(&table[i], &want[i], sizeof(float)) != 0) { exact = false; break; }
+        for (size_t i = 0; i < table.size(); ++i)
+        {
+            if (std::memcmp(&table[i], &want[i], sizeof(float)) != 0)
+            {
+                exact = false;
+                break;
+            }
         }
         expect(exact);
         // The geometry metadata round-trips exactly.
@@ -763,10 +1218,12 @@ void test_mock_roundtrip() {
         expect(embd != nullptr);
         const auto *embd_info = (*gguf.value).primary().find("token_embd.weight");
         expect(embd_info != nullptr && embd_info->type == 30u);
-        if (embd != nullptr && embd_info != nullptr) {
+        if (embd != nullptr && embd_info != nullptr)
+        {
             std::byte raw[16];
             expect((*gguf.value).primary().read_tensor_bytes_at(*embd_info, 0u, raw).ok());
-            for (uint32_t i = 0; i < 8u; ++i) {
+            for (uint32_t i = 0; i < 8u; ++i)
+            {
                 uint16_t code = 0;
                 std::memcpy(&code, raw + 2u * i, 2u);
                 expect(bf16_to_f32(code) == bf16_to_f32(f32_to_bf16((*embd).values[i])));
@@ -778,7 +1235,8 @@ void test_mock_roundtrip() {
 // ---------------------------------------------------------------------------
 // Split behavior: --ple override, missing split 2, single-file, bad splits
 // ---------------------------------------------------------------------------
-void test_split_behavior() {
+void test_split_behavior()
+{
     const auto g = Qwen4Geometry::mock_small(false);
     TempDir tmp;
     auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::q8_0);
@@ -801,7 +1259,8 @@ void test_split_behavior() {
     {
         auto r = GgufSplitSet::open(split1, standalone);
         expect(r.ok());
-        if (r.ok()) {
+        if (r.ok())
+        {
             expect((*r.value).ple_is_override());
             const auto *t = (*r.value).ple_tensor();
             expect(t != nullptr && t->type == 7u); // Q5_1 override table
@@ -812,7 +1271,8 @@ void test_split_behavior() {
     {
         auto r = GgufSplitSet::open(split1, standalone);
         expect(r.ok());
-        if (r.ok()) {
+        if (r.ok())
+        {
             const auto *t = (*r.value).ple_tensor();
             expect(t != nullptr && t->type == 7u);
             // The bundled split-2 table is Q8_0; the override is Q5_1.
@@ -833,7 +1293,8 @@ void test_split_behavior() {
         write_custom_checkpoint(single, g, false, {}, true);
         auto r = GgufSplitSet::open(single);
         expect(r.ok());
-        if (r.ok()) {
+        if (r.ok())
+        {
             expect((*r.value).ple_tensor() != nullptr);
             expect(&(*r.value).ple_reader() == &(*r.value).primary());
             auto model = Qwen4Model::load(*r.value, false);
@@ -861,7 +1322,8 @@ void test_split_behavior() {
 // ---------------------------------------------------------------------------
 // Qwen4Model strict validation
 // ---------------------------------------------------------------------------
-void test_model_validation() {
+void test_model_validation()
+{
     const auto g = Qwen4Geometry::mock_small(true);
     TempDir tmp;
     // MTP requested but the checkpoint has none -> not_found.
@@ -870,7 +1332,8 @@ void test_model_validation() {
         write_custom_checkpoint(file, g, false, {}, true);
         auto gguf = GgufSplitSet::open(file);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             auto model = Qwen4Model::load(*gguf.value, true);
             expect(!model.ok());
             if (!model.ok()) { expect(model.status.code == StatusCode::not_found); }
@@ -886,10 +1349,12 @@ void test_model_validation() {
         write_custom_checkpoint(file, g, true, "blk.2.gdn_qkv.weight");
         auto gguf = GgufSplitSet::open(file);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             auto model = Qwen4Model::load(*gguf.value, true);
             expect(!model.ok());
-            if (!model.ok()) {
+            if (!model.ok())
+            {
                 expect(model.status.code == StatusCode::not_found);
                 expect(model.status.detail == "blk.2.gdn_qkv.weight");
             }
@@ -901,7 +1366,8 @@ void test_model_validation() {
         write_custom_checkpoint(file, g, true, "blk.1.expert.7.down.weight");
         auto gguf = GgufSplitSet::open(file);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             auto model = Qwen4Model::load(*gguf.value, true);
             expect(!model.ok());
             if (!model.ok()) { expect(model.status.code == StatusCode::not_found); }
@@ -916,7 +1382,8 @@ void test_model_validation() {
         write_custom_checkpoint(file, g, true, {}, true, extra);
         auto gguf = GgufSplitSet::open(file);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             auto model = Qwen4Model::load(*gguf.value, true);
             expect(!model.ok());
             if (!model.ok()) { expect(model.status.code == StatusCode::invalid_argument); }
@@ -929,7 +1396,8 @@ void test_model_validation() {
         write_custom_checkpoint(file, g, true, {}, true, extra);
         auto gguf = GgufSplitSet::open(file);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             auto model = Qwen4Model::load(*gguf.value, true, true);
             expect(model.ok());
             auto strict = Qwen4Model::load(*gguf.value, true, false);
@@ -943,10 +1411,12 @@ void test_model_validation() {
         write_custom_checkpoint(file, g, true, {}, true, {}, "token_embd.weight");
         auto gguf = GgufSplitSet::open(file);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             auto model = Qwen4Model::load(*gguf.value, true);
             expect(!model.ok());
-            if (!model.ok()) {
+            if (!model.ok())
+            {
                 expect(model.status.code == StatusCode::invalid_argument);
                 expect(model.status.detail == "token_embd.weight");
             }
@@ -962,28 +1432,1320 @@ void test_model_validation() {
         expect((*mock.value).write_gguf_split(tmp.path, "arch", &s1, &s2).ok());
         auto gguf = GgufSplitSet::open(s1);
         expect(gguf.ok());
-        if (gguf.ok()) {
+        if (gguf.ok())
+        {
             expect(Qwen4Model::load(*gguf.value, true).ok());
         }
     }
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// N-shard checkpoint sets (the real BF16 layout is trunk + trunk + table).
+// ---------------------------------------------------------------------------
+void test_multi_split_load()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    const auto all = canonical_tensors(g, false, true);
+    expect(all.size() > 10u);
+    luisa::vector<luisa::vector<MiniGguf::Tensor>> parts(3u);
+    uint32_t                                       trunk_index = 0u;
+    for (const auto& t : all)
+    {
+        if (t.name == kQwen4PleTensorName)
+        {
+            parts[2].push_back(t);
+        }
+        else if (trunk_index++ % 2u == 0u)
+        {
+            parts[0].push_back(t);
+        }
+        else
+        {
+            parts[1].push_back(t);
+        }
+    }
+    expect(!parts[0].empty() && !parts[1].empty() && parts[2].size() == 1u);
+    write_split_set(tmp.path, "multi", g, parts, all.size());
+    const auto p0 = tmp.path / split_filename("multi", 0u, 3u);
+    const auto p1 = tmp.path / split_filename("multi", 1u, 3u);
+    const auto p2 = tmp.path / split_filename("multi", 2u, 3u);
+    expect(luisa::filesystem::exists(p0) && luisa::filesystem::exists(p1) && luisa::filesystem::exists(p2));
+
+    auto r = GgufSplitSet::open(p0);
+    expect(r.ok());
+    if (!r.ok()) { return; }
+    expect((*r.value).shard_count() == 3u);
+    expect((*r.value).split_count() == 3u);
+    expect(!(*r.value).has_external_mtp());
+    expect((*r.value).ple_is_shard());
+    expect(&(*r.value).ple_reader() == &(*r.value).shard(2u));
+    expect((*r.value).ple_tensor() != nullptr);
+    {
+        auto [reader, info] = (*r.value).find_tensor(parts[1].front().name);
+        expect(reader == &(*r.value).shard(1u));
+        expect(info != nullptr);
+        auto [reader0, info0] = (*r.value).find_tensor("token_embd.weight");
+        expect(info0 != nullptr);
+        expect(reader0 == &(*r.value).shard(0u) || reader0 == &(*r.value).shard(1u));
+    }
+    auto model = Qwen4Model::load(*r.value, false);
+    expect(model.ok());
+    if (model.ok())
+    {
+        expect(model.value->persistent_tensors().size() == qwen4_required_persistent_tensors(g, false).size());
+        expect(model.value->expert_tensors().size() == static_cast<size_t>(g.num_layers) * g.moe_num_experts * 3u);
+        expect(model.value->find(Qwen4TensorRole::token_embd) != nullptr);
+        expect(model.value->find(Qwen4TensorRole::qsa_o_proj, g.num_layers - 1u) != nullptr);
+    }
+
+    // The table may share a shard with trunk tensors (no dedicated table file).
+    {
+        const auto                                     prefix = "mixed";
+        luisa::vector<luisa::vector<MiniGguf::Tensor>> mixed(2u);
+        uint32_t                                       index = 0u;
+        for (const auto& t : all)
+        {
+            if (t.name == kQwen4PleTensorName)
+            {
+                mixed[1].push_back(t);
+            }
+            else if (index++ % 2u == 0u)
+            {
+                mixed[0].push_back(t);
+            }
+            else
+            {
+                mixed[1].push_back(t);
+            }
+        }
+        expect(!mixed[0].empty() && mixed[1].size() > 1u);
+        write_split_set(tmp.path, prefix, g, mixed, all.size());
+        auto set = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 2u));
+        expect(set.ok());
+        if (set.ok())
+        {
+            expect(&(*set.value).ple_reader() == &(*set.value).shard(1u));
+            expect(Qwen4Model::load(*set.value, false).ok());
+        }
+    }
+    // A missing table shard fails closed; an explicit --ple restores the
+    // historical standalone-table workflow without requiring that shard.
+    const auto backup = tmp.path / "multi-00003-of-00003.bak";
+    luisa::filesystem::rename(p2, backup);
+    {
+        auto missing = GgufSplitSet::open(p0);
+        expect(!missing.ok());
+        if (!missing.ok()) { expect(missing.status.code == StatusCode::not_found); }
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::q8_0);
+        expect(mock.ok());
+        if (mock.ok())
+        {
+            const auto table = tmp.path / "multi-table.gguf_file";
+            expect((*mock.value).write_standalone_ple_gguf(table, Qwen4PleFormat::q8_0).ok());
+            auto over = GgufSplitSet::open(p0, table);
+            expect(over.ok());
+            if (over.ok())
+            {
+                expect((*over.value).ple_is_override());
+                expect((*over.value).shard_count() == 2u);
+                auto over_model = Qwen4Model::load(*over.value, false);
+                expect(over_model.ok());
+            }
+        }
+    }
+    luisa::filesystem::rename(backup, p2);
+
+    // A non-first shard cannot be opened as the model.
+    {
+        auto bad = GgufSplitSet::open(p1);
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+    // A sibling with the wrong split.no fails closed.
+    {
+        const auto prefix = "badno";
+        write_tensor_file(tmp.path / split_filename(prefix, 0u, 3u), g, parts[0], ShardStamp{ 0u, 3u, UINT32_MAX, UINT32_MAX, all.size(), true });
+        ShardStamp stamp;
+        stamp.split_no       = 1u;
+        stamp.split_count    = 3u;
+        stamp.meta_split_no  = 0u;
+        stamp.declared_total = all.size();
+        write_tensor_file(tmp.path / split_filename(prefix, 1u, 3u), g, parts[1], stamp);
+        write_tensor_file(tmp.path / split_filename(prefix, 2u, 3u), g, parts[2], ShardStamp{ 2u, 3u, UINT32_MAX, UINT32_MAX, all.size(), false });
+        auto bad = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 3u));
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+    // A sibling with an inconsistent split.count fails closed.
+    {
+        const auto prefix = "badcount";
+        write_tensor_file(tmp.path / split_filename(prefix, 0u, 3u), g, parts[0], ShardStamp{ 0u, 3u, UINT32_MAX, UINT32_MAX, all.size(), true });
+        ShardStamp stamp;
+        stamp.split_no         = 1u;
+        stamp.split_count      = 3u;
+        stamp.meta_split_count = 2u;
+        stamp.declared_total   = all.size();
+        write_tensor_file(tmp.path / split_filename(prefix, 1u, 3u), g, parts[1], stamp);
+        write_tensor_file(tmp.path / split_filename(prefix, 2u, 3u), g, parts[2], ShardStamp{ 2u, 3u, UINT32_MAX, UINT32_MAX, all.size(), false });
+        auto bad = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 3u));
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+    // A declared split.tensors.count that does not match the shard sum fails.
+    {
+        const auto prefix = "badtotal";
+        write_split_set(tmp.path, prefix, g, parts, all.size() + 1u);
+        auto bad = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 3u));
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+    // A tensor declared by two shards fails closed.
+    {
+        const auto prefix    = "dup";
+        auto       dup_parts = parts;
+        dup_parts[1].push_back(parts[0].front());
+        write_split_set(tmp.path, prefix, g, dup_parts, all.size() + 1u);
+        auto bad = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 3u));
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+    // The table declared by two shards fails closed.
+    {
+        const auto prefix    = "duptable";
+        auto       dup_parts = parts;
+        dup_parts[0].push_back(parts[2].front());
+        write_split_set(tmp.path, prefix, g, dup_parts, all.size() + 1u);
+        auto bad = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 3u));
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+    // The filename's declared split count must agree with split.count.
+    {
+        const auto prefix = "badname";
+        write_tensor_file(tmp.path / split_filename(prefix, 0u, 3u), g, parts[0], ShardStamp{ 0u, 2u, UINT32_MAX, UINT32_MAX, 0u, true });
+        auto bad = GgufSplitSet::open(tmp.path / split_filename(prefix, 0u, 3u));
+        expect(!bad.ok());
+        if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External MTP composition / rejection.
+// ---------------------------------------------------------------------------
+void test_external_mtp()
+{
+    const auto g = Qwen4Geometry::mock_small(true);
+    TempDir    tmp;
+    const auto trunk = tmp.path / "trunk.gguf";
+    write_custom_checkpoint(trunk, g, false, {}, true);
+    const auto mtp = tmp.path / "mtp.gguf";
+    write_mtp_file(mtp, g);
+
+    auto gguf = GgufSplitSet::open(trunk, {}, mtp);
+    expect(gguf.ok());
+    if (!gguf.ok()) { return; }
+    expect((*gguf.value).has_external_mtp());
+    auto model = Qwen4Model::load(*gguf.value, true);
+    expect(model.ok());
+    if (model.ok())
+    {
+        expect(model.value->has_mtp());
+        expect(model.value->find(Qwen4TensorRole::mtp_fc_hidden) != nullptr);
+        expect(model.value->persistent_tensors().size() == qwen4_required_persistent_tensors(g, true).size());
+        expect(model.value->expert_tensors().size() == (static_cast<size_t>(g.num_layers) + 1u) * g.moe_num_experts * 3u);
+    }
+    // With MTP disabled the external file is not consulted at all.
+    auto no_mtp = Qwen4Model::load(*gguf.value, false);
+    expect(no_mtp.ok());
+    if (no_mtp.ok()) { expect(!no_mtp.value->has_mtp()); }
+
+    // External MTP composes with a multi-shard trunk as well.
+    {
+        const auto                                     all = canonical_tensors(g, false, true);
+        luisa::vector<luisa::vector<MiniGguf::Tensor>> parts(2u);
+        uint32_t                                       index = 0u;
+        for (const auto& t : all)
+        {
+            if (t.name == kQwen4PleTensorName)
+            {
+                parts[1].push_back(t);
+            }
+            else if (index++ % 2u == 0u)
+            {
+                parts[0].push_back(t);
+            }
+            else
+            {
+                parts[1].push_back(t);
+            }
+        }
+        write_split_set(tmp.path, "mtpshards", g, parts, all.size());
+        auto set = GgufSplitSet::open(tmp.path / split_filename("mtpshards", 0u, 2u), {}, mtp);
+        expect(set.ok());
+        if (set.ok())
+        {
+            expect((*set.value).has_external_mtp());
+            expect((*set.value).shard_count() == 2u);
+            expect(Qwen4Model::load(*set.value, true).ok());
+        }
+    }
+    // Without an external MTP file the same trunk cannot satisfy --mtp.
+    {
+        auto plain = GgufSplitSet::open(trunk);
+        expect(plain.ok());
+        if (plain.ok())
+        {
+            auto missing = Qwen4Model::load(*plain.value, true);
+            expect(!missing.ok());
+            if (!missing.ok()) { expect(missing.status.code == StatusCode::not_found); }
+        }
+    }
+    // A missing MTP tensor is reported; there is no trunk fallback.
+    {
+        MtpFixtureOptions opts;
+        opts.drop_name     = "mtp.fc_hidden.weight";
+        const auto dropped = tmp.path / "mtp_dropped.gguf";
+        write_mtp_file(dropped, g, opts);
+        auto set = GgufSplitSet::open(trunk, {}, dropped);
+        expect(set.ok());
+        if (set.ok())
+        {
+            auto missing = Qwen4Model::load(*set.value, true);
+            expect(!missing.ok());
+            if (!missing.ok())
+            {
+                expect(missing.status.code == StatusCode::not_found);
+                expect(missing.status.detail == "mtp.fc_hidden.weight");
+            }
+        }
+    }
+    // An unknown tensor in the external MTP file fails closed.
+    {
+        MtpFixtureOptions opts;
+        opts.with_extra  = true;
+        const auto extra = tmp.path / "mtp_extra.gguf";
+        write_mtp_file(extra, g, opts);
+        auto set = GgufSplitSet::open(trunk, {}, extra);
+        expect(set.ok());
+        if (set.ok())
+        {
+            auto bad = Qwen4Model::load(*set.value, true);
+            expect(!bad.ok());
+            if (!bad.ok()) { expect(bad.status.code == StatusCode::invalid_argument); }
+        }
+    }
+    // Geometry mismatch is rejected at open time.
+    {
+        MtpFixtureOptions opts;
+        opts.hidden_delta = 1u;
+        const auto geom   = tmp.path / "mtp_geom.gguf";
+        write_mtp_file(geom, g, opts);
+        auto set = GgufSplitSet::open(trunk, {}, geom);
+        expect(!set.ok());
+        if (!set.ok())
+        {
+            expect(set.status.code == StatusCode::invalid_argument);
+            expect(set.status.detail == "qwen4.hidden_size");
+        }
+    }
+    // Architecture mismatch is rejected at open time.
+    {
+        MtpFixtureOptions opts;
+        opts.architecture = "qwen3";
+        const auto arch   = tmp.path / "mtp_arch.gguf";
+        write_mtp_file(arch, g, opts);
+        auto set = GgufSplitSet::open(trunk, {}, arch);
+        expect(!set.ok());
+        if (!set.ok()) { expect(set.status.code == StatusCode::invalid_argument); }
+    }
+    // The PLE table is not an MTP file.
+    {
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+        expect(mock.ok());
+        if (mock.ok())
+        {
+            const auto table = tmp.path / "table.gguf_file";
+            expect((*mock.value).write_standalone_ple_gguf(table, Qwen4PleFormat::bf16).ok());
+            auto set = GgufSplitSet::open(trunk, {}, table);
+            expect(!set.ok());
+            if (!set.ok()) { expect(set.status.code == StatusCode::invalid_argument); }
+        }
+    }
+    // A split member is not a single-file MTP container.
+    {
+        const auto                                     all = canonical_tensors(g, false, true);
+        luisa::vector<luisa::vector<MiniGguf::Tensor>> parts(2u);
+        for (size_t i = 0u; i < all.size(); ++i)
+        {
+            parts[i % 2u].push_back(all[i]);
+        }
+        write_split_set(tmp.path, "mtpsplit", g, parts, all.size());
+        const auto s0  = tmp.path / split_filename("mtpsplit", 0u, 2u);
+        const auto s1  = tmp.path / split_filename("mtpsplit", 1u, 2u);
+        auto       set = GgufSplitSet::open(s0, {}, s1);
+        expect(!set.ok());
+        if (!set.ok()) { expect(set.status.code == StatusCode::invalid_argument); }
+    }
+    // A canonical mtp.* tensor may not be defined by both sources.
+    {
+        const auto bundled = tmp.path / "trunk_mtp.gguf";
+        write_custom_checkpoint(bundled, g, true, {}, true);
+        auto set = GgufSplitSet::open(bundled, {}, mtp);
+        expect(!set.ok());
+        if (!set.ok()) { expect(set.status.code == StatusCode::invalid_argument); }
+    }
+    // The real converter's NextN file is recognised structurally but cannot
+    // satisfy the canonical mtp.* manifest; the diagnostic says so.
+    {
+        MtpFixtureOptions opts;
+        opts.with_nextn  = true;
+        const auto nextn = tmp.path / "nextn.gguf";
+        write_mtp_file(nextn, g, opts);
+        auto set = GgufSplitSet::open(trunk, {}, nextn);
+        expect(set.ok());
+        if (set.ok())
+        {
+            auto bad = Qwen4Model::load(*set.value, true);
+            expect(!bad.ok());
+            if (!bad.ok())
+            {
+                expect(bad.status.code == StatusCode::unsupported);
+                expect(bad.status.detail == "nextn");
+                // MTP disabled ignores the external file entirely (Rule 3).
+                expect(Qwen4Model::load(*set.value, false).ok());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source/destination weight-format gate.
+// ---------------------------------------------------------------------------
+void test_weight_format_gate()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    // Q8_0 source: only a q8_0 destination is allowed.
+    const auto q8_file = tmp.path / "q8.gguf";
+    write_tensor_file(q8_file, g, canonical_tensors(g, false, true, true), ShardStamp{ 0u, 0u, UINT32_MAX, UINT32_MAX, 0u, true });
+    auto q8_set = GgufSplitSet::open(q8_file);
+    expect(q8_set.ok());
+    if (q8_set.ok())
+    {
+        auto q8_model = Qwen4Model::load(*q8_set.value, false);
+        expect(q8_model.ok());
+        if (q8_model.ok())
+        {
+            expect(qwen4_validate_checkpoint_weight_format(*q8_model.value, Qwen4WeightFormat::q8_0)
+                       .ok());
+            for (const auto format : { Qwen4WeightFormat::bf16, Qwen4WeightFormat::fp8_e4m3,
+                                       Qwen4WeightFormat::w4_a16 })
+            {
+                auto bad = qwen4_validate_checkpoint_weight_format(*q8_model.value, format);
+                expect(!bad.ok());
+                if (!bad.ok()) { expect(bad.code == StatusCode::unsupported); }
+            }
+        }
+    }
+    // BF16 source: native bf16 and explicit host quantization are both allowed.
+    const auto bf16_file = tmp.path / "bf16.gguf";
+    write_tensor_file(bf16_file, g, canonical_tensors(g, false, true, false), ShardStamp{ 0u, 0u, UINT32_MAX, UINT32_MAX, 0u, true });
+    auto bf16_set = GgufSplitSet::open(bf16_file);
+    expect(bf16_set.ok());
+    if (bf16_set.ok())
+    {
+        auto bf16_model = Qwen4Model::load(*bf16_set.value, false);
+        expect(bf16_model.ok());
+        if (bf16_model.ok())
+        {
+            for (const auto format : { Qwen4WeightFormat::bf16, Qwen4WeightFormat::q8_0,
+                                       Qwen4WeightFormat::fp8_e4m3, Qwen4WeightFormat::w4_a16 })
+            {
+                expect(qwen4_validate_checkpoint_weight_format(*bf16_model.value, format).ok());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The real qwen4exp converter layout: one host-side source map decodes every
+// canonical tensor back to the same master values the canonical mock wrote.
+// ---------------------------------------------------------------------------
+[[nodiscard]] bool nearly_equal(luisa::span<const float> a, luisa::span<const float> b)
+{
+    if (a.size() != b.size()) { return false; }
+    for (size_t i = 0u; i < a.size(); ++i)
+    {
+        const float scale = std::max(1.0f, std::max(std::abs(a[i]), std::abs(b[i])));
+        if (std::abs(a[i] - b[i]) > 1e-4f * scale) { return false; }
+    }
+    return true;
+}
+[[nodiscard]] bool bit_equal(luisa::span<const float> a, luisa::span<const float> b)
+{
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size_bytes()) == 0);
+}
+
+void expect_persistent_relayout(GgufSplitSet& set, const Qwen4Model& model, const Qwen4MockCheckpoint& mock)
+{
+    size_t checked = 0u;
+    for (const auto& ref : model.persistent_tensors())
+    {
+        const auto* master = mock.find(ref.role, ref.layer);
+        expect(master != nullptr);
+        if (master == nullptr) { continue; }
+        auto decoded = qwen4_decode_persistent_f32(set, model.geometry(), ref);
+        expect(decoded.ok());
+        if (!decoded.ok()) { continue; }
+        expect(nearly_equal(*decoded.value, master->values));
+        ++checked;
+    }
+    expect(checked == model.persistent_tensors().size());
+}
+
+void expect_expert_relayout(GgufSplitSet& set, const Qwen4Model& model, const Qwen4MockCheckpoint& mock)
+{
+    const auto& g       = model.geometry();
+    size_t      checked = 0u;
+    for (size_t i = 0u; i < model.expert_tensors().size(); ++i)
+    {
+        const auto&    ref    = model.expert_tensors()[i];
+        const bool     is_mtp = ref.scope == Qwen4TensorScope::mtp;
+        const uint32_t expert = static_cast<uint32_t>((i / 3u) % g.moe_num_experts);
+        const uint32_t part   = static_cast<uint32_t>(i % 3u);
+        const auto*    master = mock.find_expert(is_mtp ? 0u : ref.layer, is_mtp, expert);
+        expect(master != nullptr);
+        if (master == nullptr) { continue; }
+        const auto& want    = part == 0u ? master->gate : (part == 1u ? master->up : master->down);
+        auto        decoded = qwen4_decode_expert_f32(set, g, ref);
+        expect(decoded.ok());
+        if (!decoded.ok()) { continue; }
+        expect(nearly_equal(*decoded.value, want));
+        ++checked;
+    }
+    expect(checked == model.expert_tensors().size());
+}
+
+void expect_persistent_exact(GgufSplitSet& set, const Qwen4Model& model, const Qwen4MockCheckpoint& mock, Qwen4TensorRole role, uint32_t layer = kQwen4GlobalLayer)
+{
+    const auto* ref    = model.find(role, layer);
+    const auto* master = mock.find(role, layer);
+    expect(ref != nullptr);
+    expect(master != nullptr);
+    if (ref == nullptr || master == nullptr) { return; }
+    auto decoded = qwen4_decode_persistent_f32(set, model.geometry(), *ref);
+    expect(decoded.ok());
+    if (decoded.ok()) { expect(bit_equal(*decoded.value, master->values)); }
+}
+
+// The qwen4exp manifest must be role-for-role identical to the canonical one.
+void expect_same_manifest(const Qwen4Model& canonical, const Qwen4Model& real)
+{
+    expect(canonical.persistent_tensors().size() == real.persistent_tensors().size());
+    expect(canonical.expert_tensors().size() == real.expert_tensors().size());
+    expect(canonical.persistent_tensors().size() == real.persistent_tensors().size());
+    if (canonical.persistent_tensors().size() != real.persistent_tensors().size()) { return; }
+    for (size_t i = 0u; i < canonical.persistent_tensors().size(); ++i)
+    {
+        const auto& a = canonical.persistent_tensors()[i];
+        const auto& b = real.persistent_tensors()[i];
+        expect(a.role == b.role);
+        expect(a.layer == b.layer);
+        expect(a.scope == b.scope);
+        expect(a.name == b.name);
+        expect(a.dims == b.dims);
+    }
+}
+
+void test_qwen4exp_relayout()
+{
+    const auto g = Qwen4Geometry::mock_small(true);
+    TempDir    tmp;
+    auto       mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+    expect(mock.ok());
+    if (!mock.ok()) { return; }
+    // Canonical reference manifest.
+    luisa::filesystem::path canonical_path;
+    expect((*mock.value).write_gguf_split(tmp.path, "canonical", &canonical_path).ok());
+    auto canonical_set = GgufSplitSet::open(canonical_path);
+    expect(canonical_set.ok());
+    if (!canonical_set.ok()) { return; }
+    auto canonical = Qwen4Model::load(*canonical_set.value, true);
+    expect(canonical.ok());
+    if (!canonical.ok()) { return; }
+    expect(canonical.value->layout() == Qwen4CheckpointLayout::canonical);
+    // The same master values in the real decomposition.
+    luisa::filesystem::path trunk, table;
+    expect((*mock.value)
+               .write_gguf_qwen4exp(tmp.path, "exp", true, false, {}, &trunk, &table)
+               .ok());
+    expect(luisa::filesystem::exists(trunk) && luisa::filesystem::exists(table));
+    auto real_set = GgufSplitSet::open(trunk);
+    expect(real_set.ok());
+    if (!real_set.ok()) { return; }
+    expect((*real_set.value).shard_count() == 3u);
+    auto real = Qwen4Model::load(*real_set.value, true);
+    expect(real.ok());
+    if (!real.ok()) { return; }
+    expect(real.value->layout() == Qwen4CheckpointLayout::qwen4exp);
+    expect(real.value->has_mtp());
+    expect(real.value->geometry().hidden_size == g.hidden_size);
+    expect(real.value->geometry().num_layers == g.num_layers);
+    expect(real.value->geometry().moe_num_experts == g.moe_num_experts);
+    expect(real.value->geometry().ple_table_rows == g.ple_table_rows);
+    expect(real.value->geometry().vocab_size == g.vocab_size);
+    // qwen4exp text-only padding is defined as the PLE EOS; the canonical mock
+    // carries its own pad sentinel. Everything else must match.
+    const auto& real_hash = real.value->hash_params();
+    const auto& mock_hash = (*mock.value).hash_params;
+    expect(std::memcmp(real_hash.multipliers, mock_hash.multipliers, sizeof(real_hash.multipliers)) == 0);
+    expect(std::memcmp(real_hash.primes, mock_hash.primes, sizeof(real_hash.primes)) == 0);
+    expect(std::memcmp(real_hash.offsets, mock_hash.offsets, sizeof(real_hash.offsets)) == 0);
+    expect(real_hash.ple_eos_token_id == mock_hash.ple_eos_token_id);
+    expect(real_hash.ple_pad_token_id == real_hash.ple_eos_token_id);
+    expect_same_manifest(*canonical.value, *real.value);
+    expect_persistent_relayout(*real_set.value, *real.value, *mock.value);
+    expect_expert_relayout(*real_set.value, *real.value, *mock.value);
+    // Exact (no value transform) source kinds: row slice (HC), fused row
+    // concat (qkv+z, beta+alpha), tiled permutation (out), column slice
+    // (idx, eh_proj), stacked experts already checked above.
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::gdn_qkv_proj, 0u);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::gdn_z_proj, 0u);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::gdn_out_proj, 0u);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::gdn_out_norm, 0u);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::qsa_idx_proj, 3u);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::mtp_fc_embedding);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::mtp_fc_hidden);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::attn_hc_down, 0u);
+    expect_persistent_exact(*real_set.value, *real.value, *mock.value, Qwen4TensorRole::attn_hc_inject, 0u);
+    // MTP disabled: the complete bundled NextN layer is ignored, no unknown
+    // tensor error and no MTP refs in the manifest.
+    auto no_mtp = Qwen4Model::load(*real_set.value, false);
+    expect(no_mtp.ok());
+    if (no_mtp.ok())
+    {
+        expect(!no_mtp.value->has_mtp());
+        expect(no_mtp.value->expert_tensors().size() == static_cast<size_t>(g.num_layers) * g.moe_num_experts * 3u);
+    }
+}
+
+void test_qwen4exp_mtp_and_unknowns()
+{
+    const auto g = Qwen4Geometry::mock_small(true);
+    TempDir    tmp;
+    auto       mock = Qwen4MockCheckpoint::generate(g, 0x5157454E35ull, Qwen4PleFormat::bf16);
+    expect(mock.ok());
+    if (!mock.ok()) { return; }
+    // External MTP: the authoritative NextN file resolves every mtp.* source.
+    {
+        luisa::filesystem::path trunk, table, mtp;
+        expect((*mock.value)
+                   .write_gguf_qwen4exp(tmp.path, "ext", true, true, {}, &trunk, &table, &mtp)
+                   .ok());
+        expect(luisa::filesystem::exists(mtp));
+        expect(luisa::filesystem::exists(table));
+        auto trunk_only = GgufSplitSet::open(trunk);
+        expect(trunk_only.ok());
+        if (trunk_only.ok()) { expect(Qwen4Model::load(*trunk_only.value, false).ok()); }
+        auto set = GgufSplitSet::open(trunk, {}, mtp);
+        expect(set.ok());
+        if (!set.ok()) { return; }
+        expect((*set.value).has_external_mtp());
+        auto model = Qwen4Model::load(*set.value, true);
+        expect(model.ok());
+        if (!model.ok()) { return; }
+        expect(model.value->has_mtp());
+        expect(model.value->expert_tensors().size() == static_cast<size_t>(g.num_layers + 1u) * g.moe_num_experts * 3u);
+        expect_persistent_relayout(*set.value, *model.value, *mock.value);
+        expect_expert_relayout(*set.value, *model.value, *mock.value);
+        expect_persistent_exact(*set.value, *model.value, *mock.value, Qwen4TensorRole::mtp_fc_embedding);
+        expect_persistent_exact(*set.value, *model.value, *mock.value, Qwen4TensorRole::mtp_final_hc_down);
+    }
+    // Unknown tensors fail closed; a complete but unmapped NextN tensor is only
+    // an error when MTP is enabled.
+    const auto reject = [&](luisa::string_view extra, bool enable_mtp,
+                            luisa::string_view expected) {
+        luisa::filesystem::path trunk;
+        expect((*mock.value)
+                   .write_gguf_qwen4exp(tmp.path, "bad", true, false, extra, &trunk)
+                   .ok());
+        auto set = GgufSplitSet::open(trunk);
+        expect(set.ok());
+        if (!set.ok()) { return; }
+        auto model = Qwen4Model::load(*set.value, enable_mtp);
+        expect(!model.ok());
+        if (!model.ok())
+        {
+            expect(model.status.code == StatusCode::invalid_argument);
+            expect(model.status.message.find(luisa::string{ expected }) != luisa::string::npos);
+        }
+    };
+    reject("blk.0.mystery.weight", false, "unexpected tensor");
+    reject("blk.40.nextn.mystery.weight", true, "unmapped tensor in the qwen4exp NextN layer");
+    reject("mtp.fc_hidden.weight", true, "canonical mtp.*");
+    // The same unmapped NextN tensor is cleanly ignored with MTP disabled.
+    {
+        luisa::filesystem::path trunk;
+        expect((*mock.value)
+                   .write_gguf_qwen4exp(tmp.path, "ignored_nextn", true, false, "blk.40.nextn.mystery.weight", &trunk)
+                   .ok());
+        auto set = GgufSplitSet::open(trunk);
+        expect(set.ok());
+        if (set.ok()) { expect(Qwen4Model::load(*set.value, false).ok()); }
+    }
+}
+
+// qwen4exp metadata that the engine cannot implement must be rejected before
+// any tensor is decoded: ngram order, PLE head split, and the RMSNorm epsilon.
+void test_qwen4exp_metadata_rejections()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    auto       mock = Qwen4MockCheckpoint::generate(g, 0x5157454E36ull, Qwen4PleFormat::bf16);
+    expect(mock.ok());
+    if (!mock.ok()) { return; }
+    const auto reject = [&](luisa::string_view prefix, uint32_t heads, uint32_t ngram,
+                            float eps, StatusCode code, luisa::string_view detail) {
+        luisa::filesystem::path trunk;
+        auto                    write = (*mock.value).write_gguf_qwen4exp(tmp.path, prefix, false, false, {}, &trunk, nullptr, nullptr, heads, ngram, eps);
+        expect(write.ok());
+        if (!write.ok()) { return; }
+        auto set = GgufSplitSet::open(trunk);
+        expect(set.ok());
+        if (!set.ok()) { return; }
+        auto model = Qwen4Model::load(*set.value, false);
+        expect(!model.ok());
+        if (!model.ok())
+        {
+            expect(model.status.code == code);
+            expect(model.status.detail == detail);
+        }
+    };
+    reject("qwen4exp_bad_ngram", 0u, 4u, 0.0f, StatusCode::invalid_argument, "qwen4exp.ple.ngram_size");
+    reject("qwen4exp_bad_heads", 7u, 0u, 0.0f, StatusCode::invalid_argument, "qwen4exp.ple.heads_per_ngram");
+    reject("qwen4exp_bad_eps", 0u, 0u, 2.0e-5f, StatusCode::unsupported, "qwen4exp.attention.layer_norm_rms_epsilon");
+    // L6: context_length is a u64 metadata value, not a truncated u32.
+    auto big                        = *mock.value;
+    big.geometry.max_context_native = 0x100000000ull;
+    luisa::filesystem::path big_trunk;
+    auto                    big_write = big.write_gguf_qwen4exp(tmp.path, "qwen4exp_ctx64", false, false, {}, &big_trunk);
+    expect(big_write.ok());
+    if (big_write.ok())
+    {
+        auto big_set = GgufSplitSet::open(big_trunk);
+        expect(big_set.ok());
+        if (big_set.ok())
+        {
+            auto big_model = Qwen4Model::load(*big_set.value, false);
+            expect(big_model.ok());
+            if (big_model.ok())
+            {
+                expect(big_model.value->geometry().max_context_native == 0x100000000ull);
+            }
+        }
+    }
+}
+
+// A qwen4exp stamp without the converter metadata fails closed (never falls
+// back to canonical defaults).
+void test_qwen4exp_metadata_fail_closed()
+{
+    TempDir  tmp;
+    MiniGguf b;
+    b.meta_string("general.architecture", "qwen4exp");
+    b.tensors.push_back(MiniGguf::Tensor{ "output_hc_norm.weight", 0u, { 256u }, {} });
+    b.tensors.push_back(MiniGguf::Tensor{ luisa::string{ kQwen4PleTensorName }, 30u, { 128u, 32u }, {} });
+    const auto file = tmp.path / "qwen4exp_incomplete.gguf";
+    write_file(file, b.finish());
+    auto set = GgufSplitSet::open(file);
+    expect(set.ok());
+    if (set.ok())
+    {
+        auto model = Qwen4Model::load(*set.value, false);
+        expect(!model.ok());
+        if (!model.ok())
+        {
+            expect(model.status.code == StatusCode::not_found);
+            expect(model.status.detail == "qwen4exp.block_count");
+        }
+    }
+    // Mixing canonical qwen4.* metadata with a qwen4exp stamp is rejected.
+    const auto small         = Qwen4Geometry::mock_small(false);
+    const auto canonical_exp = tmp.path / "canonical_exp.gguf";
+    write_custom_checkpoint(canonical_exp, small, false, {}, true, {}, {}, "qwen4exp");
+    auto canonical_set = GgufSplitSet::open(canonical_exp);
+    expect(canonical_set.ok());
+    if (canonical_set.ok())
+    {
+        auto mixed = Qwen4Model::load(*canonical_set.value, false);
+        expect(!mixed.ok());
+        if (!mixed.ok())
+        {
+            expect(mixed.status.code == StatusCode::invalid_argument);
+            expect(mixed.status.message.find("mixes qwen4.*") != luisa::string::npos);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F16 dense tensors (norms/conv) are accepted; F16 matrices fail closed.
+// ---------------------------------------------------------------------------
+void test_f16_dense_tensors()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    // The real Q8_0 trunk stores its PLE depthwise convolution as F16; every
+    // 1-D norm/conv role may be F16 and is widened by the reader.
+    {
+        auto tensors = canonical_tensors(g, false, true, false);
+        for (auto& t : tensors)
+        {
+            if (t.type == 0u) { t.type = 1u; }
+        }
+        const auto file = tmp.path / "f16_dense.gguf";
+        write_tensor_file(file, g, tensors, ShardStamp{ 0u, 0u, UINT32_MAX, UINT32_MAX, 0u, true });
+        auto set = GgufSplitSet::open(file);
+        expect(set.ok());
+        if (set.ok()) { expect(Qwen4Model::load(*set.value, false).ok()); }
+    }
+    // An F16 matrix is not silently reinterpreted: the manifest rejects it.
+    {
+        auto tensors = canonical_tensors(g, false, true, false);
+        for (auto& t : tensors)
+        {
+            if (t.type == 30u && t.name != kQwen4PleTensorName) { t.type = 1u; }
+        }
+        const auto file = tmp.path / "f16_matrix.gguf";
+        write_tensor_file(file, g, tensors, ShardStamp{ 0u, 0u, UINT32_MAX, UINT32_MAX, 0u, true });
+        auto set = GgufSplitSet::open(file);
+        expect(set.ok());
+        if (set.ok())
+        {
+            auto model = Qwen4Model::load(*set.value, false);
+            expect(!model.ok());
+            if (!model.ok()) { expect(model.status.code == StatusCode::unsupported); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F16 payloads (the real Q8_0 trunk's PLE convolution is F16).
+// ---------------------------------------------------------------------------
+void test_gguf_f16()
+{
+    TempDir  tmp;
+    MiniGguf b;
+    b.meta_string("general.architecture", "qwen4");
+    b.tensors.push_back(MiniGguf::Tensor{ "f16.weight", 1u, { 3u }, fp16_payload({ 0x3C00u, 0xC000u, 0x3800u }) });
+    const auto file = tmp.path / "f16.gguf";
+    write_file(file, b.finish());
+    auto r = GgufReader::open(file);
+    expect(r.ok());
+    if (!r.ok()) { return; }
+    const auto* t = (*r.value)->find("f16.weight");
+    expect(t != nullptr);
+    if (t != nullptr)
+    {
+        expect(t->type == 1u);
+        expect(t->data_size == 6u);
+        float out[3]{};
+        expect((*r.value)->read_tensor_f32(*t, out).ok());
+        expect(out[0] == 1.0f);
+        expect(out[1] == -2.0f);
+        expect(out[2] == 0.5f);
+        float q8_out[3]{};
+        expect(!(*r.value)->read_tensor_q8_0_f32(*t, q8_out).ok());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional real-checkpoint structure regression (metadata only; never reads a
+// tensor payload). Skipped cleanly when data/models is absent.
+// ---------------------------------------------------------------------------
+void test_real_checkpoint_structure()
+{
+    const luisa::filesystem::path bf16{ "./data/models/Qwen4-35B-A3B-BF16-00001-of-00003.gguf" };
+    const luisa::filesystem::path q8{ "./data/models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf" };
+    const luisa::filesystem::path mtp{ "./data/models/mtp-Qwen4-35B-A3B-Q8_0.gguf" };
+    std::error_code               ec;
+    if (!luisa::filesystem::exists(bf16, ec) || !luisa::filesystem::exists(q8, ec) ||
+        !luisa::filesystem::exists(mtp, ec))
+    {
+        return; // fixture not present: nothing to verify
+    }
+    // ---- BF16: 3 shards = trunk 1 (446 tensors) + trunk 2 (465) + table (1).
+    {
+        auto set = GgufSplitSet::open(bf16);
+        expect(set.ok());
+        if (set.ok())
+        {
+            expect((*set.value).shard_count() == 3u);
+            expect((*set.value).split_count() == 3u);
+            expect((*set.value).shard(0u).tensors().size() == 446u);
+            expect((*set.value).shard(1u).tensors().size() == 465u);
+            expect((*set.value).shard(2u).tensors().size() == 1u);
+            expect((*set.value).ple_is_shard());
+            expect(&(*set.value).ple_reader() == &(*set.value).shard(2u));
+            expect((*set.value).ple_tensor() != nullptr);
+            if ((*set.value).ple_tensor() != nullptr)
+            {
+                expect((*set.value).ple_tensor()->type == 30u); // BF16 table
+            }
+            // The second trunk shard owns the last layers and the NextN block.
+            auto [reader40, info40] =
+                (*set.value).find_tensor("blk.40.nextn.hnorm.weight");
+            expect(reader40 == &(*set.value).shard(1u));
+            expect(info40 != nullptr);
+            // The converter's fused 260-row HC matrix is the real layout marker.
+            expect((*set.value).shard(0u).find("blk.0.hc_attn_down_inject.weight") != nullptr);
+            auto model = Qwen4Model::load(*set.value, false);
+            expect(model.ok());
+            if (!model.ok())
+            {
+                LUISA_WARNING("real BF16 qwen4exp load: {} ({})", model.status.message, model.status.detail);
+            }
+            if (model.ok())
+            {
+                expect(model.value->layout() == Qwen4CheckpointLayout::qwen4exp);
+                expect(model.value->geometry().num_layers == 40u);
+                expect(model.value->geometry().vocab_size == 248320u);
+                expect(model.value->geometry().ple_table_rows == 160003584ull);
+                expect(model.value->expert_tensors().size() == 40ull * 256ull * 3ull);
+                const auto* hc = model.value->find(Qwen4TensorRole::attn_hc_down, 0u);
+                expect(hc != nullptr);
+                if (hc != nullptr)
+                {
+                    expect(hc->sources.size() == 1u);
+                    expect(hc->sources[0].name == "blk.0.hc_attn_down_inject.weight");
+                    expect(hc->sources[0].row_offset == 0u && hc->sources[0].row_count == 256u);
+                }
+                // Decode a small real tensor end to end: source row window +
+                // -exp(A_log) -> log(-x) transform (no full payload scan).
+                const auto* a_log = model.value->find(Qwen4TensorRole::gdn_a_log, 0u);
+                expect(a_log != nullptr);
+                if (a_log != nullptr)
+                {
+                    auto decoded = qwen4_decode_persistent_f32(*set.value, model.value->geometry(), *a_log);
+                    expect(decoded.ok());
+                    if (decoded.ok())
+                    {
+                        expect(decoded.value->size() == 32u);
+                        expect(std::isfinite(decoded.value->front()));
+                    }
+                }
+            }
+        }
+    }
+    // ---- Q8_0: 2 shards = trunk (911 tensors, incl. one F16 PLE conv) + table.
+    {
+        auto set = GgufSplitSet::open(q8);
+        expect(set.ok());
+        if (set.ok())
+        {
+            expect((*set.value).shard_count() == 2u);
+            expect((*set.value).shard(0u).tensors().size() == 911u);
+            expect((*set.value).shard(1u).tensors().size() == 1u);
+            expect(&(*set.value).ple_reader() == &(*set.value).shard(1u));
+            const auto* ple_conv = (*set.value).shard(0u).find("blk.1.ple_conv1d.weight");
+            expect(ple_conv != nullptr);
+            if (ple_conv != nullptr) { expect(ple_conv->type == 1u); } // F16 conv
+            auto model = Qwen4Model::load(*set.value, false);
+            expect(model.ok());
+            if (!model.ok())
+            {
+                LUISA_WARNING("real Q8 qwen4exp load: {} ({})", model.status.message, model.status.detail);
+            }
+            if (model.ok())
+            {
+                expect(model.value->layout() == Qwen4CheckpointLayout::qwen4exp);
+                expect(model.value->geometry().num_layers == 40u);
+                expect(model.value->expert_tensors().size() == 40ull * 256ull * 3ull);
+                const auto* conv = model.value->find(Qwen4TensorRole::ple_conv_weight, 1u);
+                expect(conv != nullptr);
+                if (conv != nullptr)
+                {
+                    expect(conv->gguf_type == 1u); // the real F16 PLE conv
+                }
+                // Decode a real Q8_0 row slice (ssm_beta_alpha rows 0:32) and the
+                // real F16 conv: both payload paths plus the V-head permutation.
+                const auto* b_proj = model.value->find(Qwen4TensorRole::gdn_b_proj, 0u);
+                expect(b_proj != nullptr);
+                if (b_proj != nullptr)
+                {
+                    expect(b_proj->gguf_type == 8u);
+                    auto decoded = qwen4_decode_persistent_f32(*set.value, model.value->geometry(), *b_proj);
+                    expect(decoded.ok());
+                    if (decoded.ok())
+                    {
+                        expect(decoded.value->size() == 32u * 2048u);
+                        expect(std::isfinite(decoded.value->front()));
+                        // H2 real-file sample: raw Q8 packing of the same row slice must
+                        // dequantize bit-exactly to the canonical decode.
+                        auto raw = qwen4_pack_q8_0_raw_matrix(
+                            *set.value, model.value->geometry(), *b_proj, 32u, 2048u
+                        );
+                        expect(raw.ok());
+                        if (raw.ok())
+                        {
+                            luisa::vector<float> dequant(32u * 2048u);
+                            expect(qwen4_dequant_matrix_f32(
+                                       raw.value->words, raw.value->scales, 2048u, 32u,
+                                       Qwen4WeightFormat::q8_0, 32u, dequant
+                            )
+                                       .ok());
+                            expect(std::memcmp(dequant.data(), decoded.value->data(), dequant.size() * sizeof(float)) == 0);
+                        }
+                    }
+                }
+                // Real-file expert sample: raw 3-D expert slabs + expert-layout assembly,
+                // with the gate section dequantized against canonical.
+                if (b_proj != nullptr)
+                {
+                    auto layout_r = Qwen4ExpertLayout::compute(
+                        model.value->geometry(), Qwen4WeightFormat::q8_0, 32u
+                    );
+                    expect(layout_r.ok());
+                    const auto all_refs = model.value->expert_tensors();
+                    expect(all_refs.size() >= 3u);
+                    if (layout_r.ok() && all_refs.size() >= 3u)
+                    {
+                        const auto& elayout = *layout_r.value;
+                        auto        eblob   = qwen4_pack_q8_0_raw_expert_blob(
+                            *set.value, model.value->geometry(), elayout,
+                            luisa::span<const Qwen4TensorRef>{ all_refs.data(), 3u }
+                        );
+                        expect(eblob.ok());
+                        if (eblob.ok())
+                        {
+                            const uint64_t gate_rows      = elayout.gate_up_rows / 2u;
+                            const uint64_t gate_words     = elayout.gate_up_words / 2u;
+                            const uint64_t gate_scales    = elayout.scales_gate_up_words / 2u;
+                            const auto*    gate_words_ptr = reinterpret_cast<const uint32_t*>(
+                                eblob.value->data() + elayout.gate_up_word_offset * 4u
+                            );
+                            const auto* gate_scales_ptr = reinterpret_cast<const float*>(
+                                eblob.value->data() + elayout.scales_gate_up_word_offset * 4u
+                            );
+                            luisa::vector<float> gate(
+                                static_cast<size_t>(gate_rows * elayout.gate_up_cols)
+                            );
+                            expect(qwen4_dequant_matrix_f32(
+                                       luisa::span<const uint32_t>{ gate_words_ptr, gate_words },
+                                       luisa::span<const float>{ gate_scales_ptr, gate_scales },
+                                       elayout.gate_up_cols, gate_rows, Qwen4WeightFormat::q8_0,
+                                       32u, gate
+                            )
+                                       .ok());
+                            auto gate_decoded = qwen4_decode_persistent_f32(
+                                *set.value, model.value->geometry(), all_refs[0]
+                            );
+                            expect(gate_decoded.ok());
+                            if (gate_decoded.ok())
+                            {
+                                expect(gate_decoded.value->size() == gate.size());
+                                expect(std::memcmp(gate.data(), gate_decoded.value->data(), gate.size() * sizeof(float)) == 0);
+                            }
+                        }
+                    }
+                }
+                if (conv != nullptr)
+                {
+                    auto decoded = qwen4_decode_persistent_f32(*set.value, model.value->geometry(), *conv);
+                    expect(decoded.ok());
+                    if (decoded.ok())
+                    {
+                        expect(decoded.value->size() == 8192u * 4u);
+                        expect(std::isfinite(decoded.value->front()));
+                    }
+                }
+            }
+        }
+    }
+    // ---- External MTP: 32 NextN-layer tensors (no canonical mtp.* names).
+    {
+        auto set = GgufSplitSet::open(q8, {}, mtp);
+        expect(set.ok());
+        if (set.ok())
+        {
+            expect((*set.value).has_external_mtp());
+            expect((*set.value).mtp_reader().tensors().size() == 32u);
+            size_t nextn = 0u;
+            for (const auto& t : (*set.value).mtp_reader().tensors())
+            {
+                if (t.name.starts_with("blk.40.nextn.")) { ++nextn; }
+            }
+            expect(nextn == 6u);
+            expect((*set.value).mtp_reader().find("mtp.fc_hidden.weight") == nullptr);
+            auto model = Qwen4Model::load(*set.value, true);
+            expect(model.ok());
+            if (!model.ok())
+            {
+                LUISA_WARNING("real MTP qwen4exp load: {} ({})", model.status.message, model.status.detail);
+            }
+            if (model.ok())
+            {
+                expect(model.value->has_mtp());
+                expect(model.value->expert_tensors().size() == 41ull * 256ull * 3ull);
+                const auto* fc = model.value->find(Qwen4TensorRole::mtp_fc_hidden);
+                expect(fc != nullptr);
+                if (fc != nullptr)
+                {
+                    expect(fc->sources.size() == 1u);
+                    expect(fc->sources[0].name == "blk.40.nextn.eh_proj.weight");
+                    expect(fc->sources[0].col_offset == 2048u);
+                    expect(fc->sources[0].col_count == 2048u);
+                }
+                const auto* hnorm = model.value->find(Qwen4TensorRole::mtp_fc_hidden_norm);
+                expect(hnorm != nullptr);
+                if (hnorm != nullptr)
+                {
+                    auto decoded = qwen4_decode_persistent_f32(*set.value, model.value->geometry(), *hnorm);
+                    expect(decoded.ok());
+                    if (decoded.ok())
+                    {
+                        expect(decoded.value->size() == 8192u);
+                        expect(std::isfinite(decoded.value->front()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// H2: raw Q8_0 source -> engine words/scales must be a byte copy of the GGUF
+// blocks (no amax/rounding), for row/column windows, concatenation, expert
+// slabs and both V-head permutations.
+void test_q8_raw_source_packing()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    const auto mat  = make_q8_payload(128u, 64u, 1u);
+    const auto beta = make_q8_payload(4u, 64u, 2u);
+    const auto wide = make_q8_payload(8u, 128u, 3u);
+    const auto slab = make_q8_payload(12u, 64u, 4u);
+    const auto gate = make_q8_payload(64u, 128u, 5u);
+    const auto up   = make_q8_payload(64u, 128u, 6u);
+    const auto down = make_q8_payload(128u, 64u, 7u);
+    MiniGguf   b;
+    b.meta_string("general.architecture", "qwen4");
+    b.tensors.push_back(MiniGguf::Tensor{ "mat.weight", 8u, { 64u, 128u }, mat });
+    b.tensors.push_back(MiniGguf::Tensor{ "beta.weight", 8u, { 64u, 4u }, beta });
+    b.tensors.push_back(MiniGguf::Tensor{ "wide.weight", 8u, { 128u, 8u }, wide });
+    b.tensors.push_back(MiniGguf::Tensor{ "slab.weight", 8u, { 64u, 4u, 3u }, slab });
+    b.tensors.push_back(MiniGguf::Tensor{ "gate.weight", 8u, { 128u, 64u }, gate });
+    b.tensors.push_back(MiniGguf::Tensor{ "up.weight", 8u, { 128u, 64u }, up });
+    b.tensors.push_back(MiniGguf::Tensor{ "down.weight", 8u, { 64u, 128u }, down });
+    b.tensors.push_back(MiniGguf::Tensor{ "bf16.weight", 30u, { 64u, 128u }, {} });
+    b.tensors.push_back(MiniGguf::Tensor{ luisa::string{ kQwen4PleTensorName }, 30u, { 32u, 32u }, {} });
+    const auto file = tmp.path / "raw_q8.gguf";
+    write_file(file, b.finish());
+    auto set = GgufSplitSet::open(file);
+    expect(set.ok());
+    if (!set.ok()) { return; }
+
+    const auto make_ref = [](luisa::string_view name, uint64_t rows, uint64_t cols,
+                             uint64_t row_offset, uint64_t row_count,
+                             uint64_t col_offset, uint64_t col_count,
+                             Qwen4TensorTransform transform = Qwen4TensorTransform::none) {
+        Qwen4TensorRef ref;
+        ref.name      = luisa::string{ name };
+        ref.dims      = { cols, rows };
+        ref.gguf_type = static_cast<uint32_t>(luisa::qwen::GgufTensorType::q8_0);
+        Qwen4TensorSource source;
+        source.name       = luisa::string{ name };
+        source.row_offset = row_offset;
+        source.row_count  = row_count;
+        source.col_offset = col_offset;
+        source.col_count  = col_count;
+        source.transform  = transform;
+        ref.sources.emplace_back(std::move(source));
+        return ref;
+    };
+    const auto check = [&](const char* label, const Qwen4TensorRef& ref, uint64_t rows,
+                           uint64_t cols, const luisa::vector<std::byte>& payload,
+                           uint64_t src_cols, uint64_t row_offset, uint64_t col_offset,
+                           bool v_rows, bool v_cols) -> bool {
+        auto raw = qwen4_pack_q8_0_raw_matrix(*set.value, g, ref, rows, cols);
+        expect(raw.ok());
+        if (!raw.ok())
+        {
+            std::fprintf(stderr, "%s: raw failed: %s (%s)\n", label, raw.status.message.c_str(), raw.status.detail.c_str());
+            return false;
+        }
+        const auto want = expected_q8(payload, src_cols, rows, cols, row_offset, col_offset, v_rows, v_cols, g);
+        expect(exact_q8(*raw.value, want));
+        auto decoded = qwen4_decode_persistent_f32(*set.value, g, ref);
+        expect(decoded.ok());
+        if (!decoded.ok()) { return false; }
+        luisa::vector<float> dequant(static_cast<size_t>(rows * cols));
+        expect(qwen4_dequant_matrix_f32(raw.value->words, raw.value->scales, cols, rows, Qwen4WeightFormat::q8_0, 32u, dequant)
+                   .ok());
+        const bool bit_exact =
+            dequant.size() == decoded.value->size() &&
+            std::memcmp(dequant.data(), decoded.value->data(), dequant.size() * sizeof(float)) == 0;
+        expect(bit_exact);
+        if (!bit_exact) { std::fprintf(stderr, "%s: dequant mismatch\n", label); }
+        // The fixture's max code is 100 (never +/-127), so a dequantize ->
+        // re-quantize path changes the block. Raw packing must preserve the
+        // source words exactly while this independent re-pack differs.
+        luisa::vector<uint32_t> repacked(static_cast<size_t>(rows * cols / 4u));
+        luisa::vector<float>    rescales(static_cast<size_t>(rows * cols / 32u));
+        expect(qwen4_pack_matrix_f32(dequant, cols, rows, Qwen4WeightFormat::q8_0, 32u, repacked, rescales)
+                   .ok());
+        bool drift = false;
+        for (size_t i = 0; i < repacked.size(); ++i)
+        {
+            if (repacked[i] != raw.value->words[i])
+            {
+                drift = true;
+                break;
+            }
+        }
+        expect(drift);
+        return true;
+    };
+
+    check("full", make_ref("mat.weight", 128u, 64u, 0u, 128u, 0u, 64u), 128u, 64u, mat, 64u, 0u, 0u, false, false);
+    check("row_window", make_ref("mat.weight", 16u, 64u, 8u, 16u, 0u, 64u), 16u, 64u, mat, 64u, 8u, 0u, false, false);
+    check("col_window", make_ref("mat.weight", 128u, 32u, 0u, 128u, 32u, 32u), 128u, 32u, mat, 64u, 0u, 32u, false, false);
+    check("v_rows", make_ref("mat.weight", 128u, 64u, 0u, 128u, 0u, 64u, Qwen4TensorTransform::v_head_rows), 128u, 64u, mat, 64u, 0u, 0u, true, false);
+    check("v_rows_hd1", make_ref("beta.weight", 4u, 64u, 0u, 4u, 0u, 64u, Qwen4TensorTransform::v_head_rows), 4u, 64u, beta, 64u, 0u, 0u, true, false);
+    check("v_cols", make_ref("wide.weight", 8u, 128u, 0u, 8u, 0u, 128u, Qwen4TensorTransform::v_head_cols), 8u, 128u, wide, 128u, 0u, 0u, false, true);
+    check("slab", make_ref("slab.weight", 4u, 64u, 4u, 4u, 0u, 64u), 4u, 64u, slab, 64u, 4u, 0u, false, false);
+
+    // Row concatenation (the split indexer shape): two sources fill one matrix.
+    {
+        Qwen4TensorRef concat;
+        concat.name      = "concat";
+        concat.dims      = { 64u, 16u };
+        concat.gguf_type = static_cast<uint32_t>(luisa::qwen::GgufTensorType::q8_0);
+        Qwen4TensorSource a;
+        a.name       = "mat.weight";
+        a.row_offset = 0u;
+        a.row_count  = 4u;
+        a.col_count  = 64u;
+        Qwen4TensorSource c;
+        c.name       = "mat.weight";
+        c.row_offset = 4u;
+        c.row_count  = 12u;
+        c.col_count  = 64u;
+        concat.sources.emplace_back(std::move(a));
+        concat.sources.emplace_back(std::move(c));
+        auto raw = qwen4_pack_q8_0_raw_matrix(*set.value, g, concat, 16u, 64u);
+        expect(raw.ok());
+        if (raw.ok())
+        {
+            const auto want = concat_q8(
+                expected_q8(mat, 64u, 4u, 64u, 0u, 0u, false, false, g),
+                expected_q8(mat, 64u, 12u, 64u, 4u, 0u, false, false, g)
+            );
+            expect(exact_q8(*raw.value, want));
+        }
+        auto decoded = qwen4_decode_persistent_f32(*set.value, g, concat);
+        expect(decoded.ok());
+        if (decoded.ok() && raw.ok())
+        {
+            luisa::vector<float> dequant(16u * 64u);
+            expect(qwen4_dequant_matrix_f32(raw.value->words, raw.value->scales, 64u, 16u, Qwen4WeightFormat::q8_0, 32u, dequant)
+                       .ok());
+            expect(std::memcmp(dequant.data(), decoded.value->data(), dequant.size() * sizeof(float)) == 0);
+        }
+    }
+
+    // Unaligned column windows and non-Q8 sources fail closed.
+    {
+        auto unaligned = make_ref("mat.weight", 128u, 32u, 0u, 128u, 16u, 32u);
+        auto raw       = qwen4_pack_q8_0_raw_matrix(*set.value, g, unaligned, 128u, 32u);
+        expect(!raw.ok() && raw.status.code == StatusCode::invalid_argument);
+        auto dense = make_ref("bf16.weight", 128u, 64u, 0u, 128u, 0u, 64u);
+        raw        = qwen4_pack_q8_0_raw_matrix(*set.value, g, dense, 128u, 64u);
+        expect(!raw.ok() && raw.status.code == StatusCode::unsupported);
+    }
+
+    // Expert blob offsets/padding/scales match the engine layout exactly.
+    {
+        auto layout_r = Qwen4ExpertLayout::compute(g, Qwen4WeightFormat::q8_0, 32u);
+        expect(layout_r.ok());
+        if (!layout_r.ok()) { return; }
+        const auto&          layout   = *layout_r.value;
+        const auto           gate_ref = make_ref("gate.weight", 64u, 128u, 0u, 64u, 0u, 128u);
+        const auto           up_ref   = make_ref("up.weight", 64u, 128u, 0u, 64u, 0u, 128u);
+        const auto           down_ref = make_ref("down.weight", 128u, 64u, 0u, 128u, 0u, 64u);
+        const Qwen4TensorRef refs[3]  = { gate_ref, up_ref, down_ref };
+        auto                 blob_r   = qwen4_pack_q8_0_raw_expert_blob(
+            *set.value, g, layout, luisa::span<const Qwen4TensorRef>{ refs, 3u }
+        );
+        expect(blob_r.ok());
+        if (!blob_r.ok()) { return; }
+        const auto               gate_want = expected_q8(gate, 128u, 64u, 128u, 0u, 0u, false, false, g);
+        const auto               up_want   = expected_q8(up, 128u, 64u, 128u, 0u, 0u, false, false, g);
+        const auto               down_want = expected_q8(down, 64u, 128u, 64u, 0u, 0u, false, false, g);
+        luisa::vector<std::byte> want(static_cast<size_t>(layout.total_bytes));
+        const auto               put = [&](uint64_t off, const void* src, size_t bytes) {
+            std::memcpy(want.data() + off, src, bytes);
+        };
+        const uint64_t gate_up   = layout.gate_up_word_offset * 4u;
+        const uint64_t down_off  = layout.down_word_offset * 4u;
+        const uint64_t s_gate_up = layout.scales_gate_up_word_offset * 4u;
+        const uint64_t s_down    = layout.scales_down_word_offset * 4u;
+        put(gate_up, gate_want.words.data(), gate_want.words.size() * 4u);
+        put(gate_up + gate_want.words.size() * 4u, up_want.words.data(),
+            up_want.words.size() * 4u);
+        put(down_off, down_want.words.data(), down_want.words.size() * 4u);
+        put(s_gate_up, gate_want.scales.data(), gate_want.scales.size() * 4u);
+        put(s_gate_up + gate_want.scales.size() * 4u, up_want.scales.data(),
+            up_want.scales.size() * 4u);
+        put(s_down, down_want.scales.data(), down_want.scales.size() * 4u);
+        expect(blob_r.value->size() == want.size());
+        expect(std::memcmp(blob_r.value->data(), want.data(), want.size()) == 0);
+    }
+}
+
+// A lazy real-GGUF expert factory owns a REOPENED set; the original
+// GgufSplitSet paths must reproduce the same shard set.
+void test_gguf_reopen()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    auto       mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+    expect(mock.ok());
+    if (!mock.ok()) { return; }
+    luisa::filesystem::path split1, split2;
+    expect((*mock.value).write_gguf_split(tmp.path, "reopen", &split1, &split2).ok());
+    auto set = GgufSplitSet::open(split1);
+    expect(set.ok());
+    if (set.ok())
+    {
+        auto reopened = (*set.value).reopen();
+        expect(reopened.ok());
+        if (reopened.ok())
+        {
+            expect((*reopened.value).shard_count() == (*set.value).shard_count());
+            expect((*reopened.value).ple_tensor() != nullptr);
+            expect((*reopened.value).primary().tensors().size() == (*set.value).primary().tensors().size());
+        }
+    }
+    GgufSplitSet empty;
+    auto         bad = empty.reopen();
+    expect(!bad.ok() && bad.status.code == StatusCode::invalid_argument);
+}
+
 // Name helpers
 // ---------------------------------------------------------------------------
-void test_names() {
+void test_names()
+{
     expect(qwen4_persistent_tensor_name(Qwen4TensorRole::token_embd) == "token_embd.weight");
     expect(qwen4_persistent_tensor_name(Qwen4TensorRole::lm_head) == "output.weight");
-    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::gdn_qkv_proj, 2u) ==
-           "blk.2.gdn_qkv.weight");
-    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::ple_conv_weight, 1u) ==
-           "blk.1.ple_conv1d.weight");
-    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::qsa_idx_proj, 3u) ==
-           "blk.3.qsa_idx.weight");
-    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::mtp_fc_hidden) ==
-           "mtp.fc_hidden.weight");
-    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::mtp_final_hc_up) ==
-           "mtp.final_hc_up.weight");
+    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::gdn_qkv_proj, 2u) == "blk.2.gdn_qkv.weight");
+    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::ple_conv_weight, 1u) == "blk.1.ple_conv1d.weight");
+    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::qsa_idx_proj, 3u) == "blk.3.qsa_idx.weight");
+    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::mtp_fc_hidden) == "mtp.fc_hidden.weight");
+    expect(qwen4_persistent_tensor_name(Qwen4TensorRole::mtp_final_hc_up) == "mtp.final_hc_up.weight");
     // A per-layer role without a layer is unnamed (fail closed).
     expect(qwen4_persistent_tensor_name(Qwen4TensorRole::gdn_qkv_proj).empty());
     expect(qwen4_routed_expert_tensor_name(2u, false, 5u, "gate") == "blk.2.expert.5.gate.weight");
@@ -1017,11 +2779,25 @@ static auto test_qwen4_model_weights_registration = [] {
     "qwen4_mock_roundtrip"_test = [] { test_mock_roundtrip(); };
     "qwen4_split_behavior"_test = [] { test_split_behavior(); };
     "qwen4_model_validation"_test = [] { test_model_validation(); };
+    "qwen4_multi_split_load"_test          = [] { test_multi_split_load(); };
+    "qwen4_external_mtp"_test              = [] { test_external_mtp(); };
+    "qwen4_weight_format_gate"_test        = [] { test_weight_format_gate(); };
+    "qwen4exp_relayout"_test               = [] { test_qwen4exp_relayout(); };
+    "qwen4exp_mtp_and_unknowns"_test       = [] { test_qwen4exp_mtp_and_unknowns(); };
+    "qwen4exp_metadata_fail_closed"_test   = [] { test_qwen4exp_metadata_fail_closed(); };
+    "qwen4exp_metadata_rejections"_test    = [] { test_qwen4exp_metadata_rejections(); };
+    "qwen4_q8_raw_source_packing"_test     = [] { test_q8_raw_source_packing(); };
+    "qwen4_gguf_f16"_test                  = [] { test_gguf_f16(); };
+    "qwen4_f16_dense_tensors"_test         = [] { test_f16_dense_tensors(); };
+    "qwen4_real_checkpoint_structure"_test = [] { test_real_checkpoint_structure(); };
+    "qwen4_gguf_reopen"_test               = [] { test_gguf_reopen(); };
     "qwen4_names"_test = [] { test_names(); };
     return 0;
 }();
 
-int main(int argc, char *argv[]) {
+int main(int argc, char* argv[])
+{
     boost::ut::detail::cfg::parse_arg_with_fallback(
-        argc, const_cast<const char **>(argv));
+        argc, const_cast<const char**>(argv)
+    );
 }
