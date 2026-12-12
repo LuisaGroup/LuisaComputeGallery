@@ -229,7 +229,21 @@ for _, name in ipairs(ocr_device_tests) do
 end
 
 -- ---------------------------------------------------------------------------
--- Qwen3.5-4B engine: the examples live in src/qwen. Host-only / device-light
+-- src/inference/common: host-only unit tests of the shared inference library.
+-- They link lc-inference-common and NOTHING from a model library, which is what
+-- proves the common layer is an independent static target.
+local inference_common_host_tests = {
+    "test_inference_common",
+}
+for _, name in ipairs(inference_common_host_tests) do
+    gallery_test(name, {
+        sources = {"unit/inference/" .. name .. ".cpp"},
+        deps = {"lc-inference-common"},
+    })
+end
+
+-- ---------------------------------------------------------------------------
+-- Qwen3.5-4B engine: the examples live in src/inference/qwen3_5. Host-only / device-light
 -- tests (no device, no backend, no weights required); the real-GGUF tokenizer
 -- test reads data/Qwen3.5-4B-BF16.gguf from the working directory when present
 -- and skips otherwise. The shared-layer tests (gguf/weights) are registered
@@ -245,29 +259,23 @@ local qwen_host_tests = {
 for _, name in ipairs(qwen_host_tests) do
     gallery_test(name, {
         sources = {"unit/qwen/" .. name .. ".cpp"},
-        deps = {"lc-example-qwen"},
-        -- "qwen/xxx.h" resolves through src/qwen; "ocr/xxx.h" through src/ocr
+        deps = {"lc-inference-qwen3_5"},
+        -- "qwen/xxx.h" resolves through src/inference/qwen3_5; "ocr/xxx.h" through src/ocr
         -- (the qwen layer reuses the OCR status/tokenizer headers).
-        includes = {"$SRC/qwen", "$SRC/ocr"},
+        includes = {"$SRC/inference/qwen3_5", "$SRC/ocr"},
     })
 end
 
--- Qwen4-35B-A3B: every test linking lc-example-qwen4 must see the SAME
--- QWEN4_ENABLE_BENCHMARK value as the library (the Qwen4Engine class layout
--- depends on it via QWEN4_BENCH_DECLARE_CTX); otherwise a benchmark=y build
--- has an ODR/ABI mismatch on the inline accessors.
-local qwen4_bench_defines = {}
-if has_config("gallery_enable_qwen4_benchmark") then
-    table.insert(qwen4_bench_defines, "QWEN4_ENABLE_BENCHMARK=1")
-end
+-- Qwen4-35B-A3B: QWEN4_ENABLE_BENCHMARK changes the Qwen4Engine class layout
+-- (QWEN4_BENCH_DECLARE_CTX), so it is exported as a PUBLIC define of
+-- lc-inference-qwen4 and inherited by every test that links it. Tests no longer
+-- copy the define by hand (that was the ODR/ABI hazard the refactor removes).
 
--- Qwen4-35B-A3B (Plan 01): host-only model-contract / checkpoint / weight-store
--- planning tests. No device, no backend, no real checkpoint.
+  -- Qwen4-35B-A3B (Plan 01): host-only model-contract / checkpoint / weight-store
+  -- planning tests. No device, no backend, no real checkpoint.
   gallery_test("test_qwen4_model_weights", {
       sources = {"unit/qwen4/test_qwen4_model_weights.cpp"},
-      deps = {"lc-example-qwen4"},
-      includes = {"$SRC/qwen", "$SRC/ocr"},
-      defines = qwen4_bench_defines,
+      deps = {"lc-inference-qwen4"},
       cxx_standard = "cxx23",
   })
 
@@ -275,24 +283,20 @@ end
   -- provider tests run on the CPU fallback backend, no GPU and no real
   -- checkpoint needed.
   gallery_test("test_qwen4_ngram", {
- sources = {"unit/qwen4/test_qwen4_ngram.cpp"},
- deps = {"lc-example-qwen4"},
- includes = {"$SRC/qwen", "$SRC/ocr"},
- defines = qwen4_bench_defines,
- cxx_standard = "cxx23",
+      sources = {"unit/qwen4/test_qwen4_ngram.cpp"},
+      deps = {"lc-inference-qwen4"},
+      cxx_standard = "cxx23",
   })
   -- Qwen4-35B-A3B (Plan 03A): FP64 CPU reference oracles of the core-layer
   -- operators. Host-only, no device.
   gallery_test("test_qwen4_ops_ref", {
- sources = {"unit/qwen4/test_qwen4_ops_ref.cpp"},
- deps = {"lc-example-qwen4"},
- includes = {"$SRC/qwen", "$SRC/ocr"},
- defines = qwen4_bench_defines,
- cxx_standard = "cxx23",
+      sources = {"unit/qwen4/test_qwen4_ops_ref.cpp"},
+      deps = {"lc-inference-qwen4"},
+      cxx_standard = "cxx23",
   })
 
   -- Qwen4-35B-A3B (Plan 05): compile-time benchmark profiler. The OFF test
-  -- links the default QWEN4_ENABLE_BENCHMARK=0 lc-example-qwen4 and proves the
+  -- links the default QWEN4_ENABLE_BENCHMARK=0 lc-inference-qwen4 and proves the
   -- zero-overhead macro contract; the ON test compiles qwen4_benchmark.cpp
   -- directly with QWEN4_ENABLE_BENCHMARK=1 so the full profiler + exporters
   -- are always tested without touching the default library. Host-only except
@@ -304,21 +308,23 @@ end
   if not has_config("gallery_enable_qwen4_benchmark") then
   gallery_test("test_qwen4_benchmark_off", {
       sources = {"unit/qwen4/test_qwen4_benchmark_off.cpp"},
-      deps = {"lc-example-qwen4", "lc-example-qwen"},
-      includes = {"$SRC/qwen", "$SRC/ocr"},
+      deps = {"lc-inference-qwen4"},
       cxx_standard = "cxx23",
   })
   end
   gallery_test("test_qwen4_benchmark_on", {
       sources = {"unit/qwen4/test_qwen4_benchmark_on.cpp",
-          "$SRC/qwen/qwen4/qwen4_benchmark.cpp"},
-      deps = {"lc-example-qwen", "lc-yyjson"},
-      includes = {"$SRC/qwen", "$SRC/ocr", "$LC/src/ext/yyjson/src"},
+          "$SRC/inference/qwen4/qwen4_benchmark.cpp"},
+      -- compiles qwen4_benchmark.cpp itself with the profiler ON: it links the
+      -- common library (headers + shared codecs), never lc-inference-qwen4.
+      deps = {"lc-inference-common", "lc-yyjson"},
+      includes = {"$LC/src/ext/yyjson/src"},
       defines = {"QWEN4_ENABLE_BENCHMARK=1"},
       cxx_standard = "cxx23",
   })
 
 -- M0 training core: host-only tests, isolated behind the training build option.
+-- QWEN_TRAIN_ENABLE_PROFILE=1 is exported publicly by lc-inference-qwen3_5-train.
 if has_config("gallery_enable_qwen_train") then
     local qwen_train_host_tests = {
         "test_qwen_train_config",
@@ -327,28 +333,30 @@ if has_config("gallery_enable_qwen_train") then
         "test_qwen_train_registry",
         "test_qwen_train_ref_bwd",
     }
-    local defines = {}
-    if has_config("gallery_enable_qwen_train_profile") then
-        table.insert(defines, "QWEN_TRAIN_ENABLE_PROFILE=1")
-    end
     for _, name in ipairs(qwen_train_host_tests) do
         gallery_test(name, {
             sources = {"unit/qwen/" .. name .. ".cpp"},
-            deps = {"lc-example-qwen-train", "lc-example-qwen"},
-            includes = {"$SRC/qwen", "$SRC/ocr", "$LC/src/ext/yyjson/src"},
-            defines = defines,
+            deps = {"lc-inference-qwen3_5-train", "lc-inference-qwen3_5"},
+            includes = {"$SRC/inference/qwen3_5", "$SRC/ocr", "$LC/src/ext/yyjson/src"},
             cxx_standard = "cxx23",
         })
     end
     for _, name in ipairs({"test_qwen_train_ops", "test_qwen_train_blocks", "test_qwen_train_e2e"}) do
         gallery_test(name, {
             sources = {"integration/qwen/" .. name .. ".cpp"},
-            deps = {"lc-example-qwen-train", "lc-example-qwen"},
-            includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-            defines = defines,
+            deps = {"lc-inference-qwen3_5-train", "lc-inference-qwen3_5"},
+            includes = {"$SRC/inference/qwen3_5", "$SRC/ocr", "integration/qwen"},
             cxx_standard = "cxx23",
         })
     end
+end
+
+-- Shared inference common device tests: link ONLY lc-inference-common!
+for _, name in ipairs({"test_inference_dstorage_transfer", "test_inference_dense_ops"}) do
+    gallery_test(name, {
+        sources = {"integration/inference/" .. name .. ".cpp"},
+        deps = {"lc-inference-common"},
+    })
 end
 
 -- Qwen device regression tests: synthetic data only (no weights), explicit
@@ -383,14 +391,14 @@ local qwen_device_tests = {
 -- includes the vendored Vulkan headers volk carries.
 gallery_test("test_qwen_split_barrier", {
     sources = {"integration/qwen/test_qwen_split_barrier.cpp"},
-    deps = {"lc-example-qwen"},
-    includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen", "$LC/src/ext/volk/include"},
+    deps = {"lc-inference-qwen3_5"},
+    includes = {"$SRC/inference/qwen3_5", "$SRC/ocr", "integration/qwen", "$LC/src/ext/volk/include"},
 })
 for _, name in ipairs(qwen_device_tests) do
     gallery_test(name, {
         sources = {"integration/qwen/" .. name .. ".cpp"},
-        deps = {"lc-example-qwen"},
-          includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
+        deps = {"lc-inference-qwen3_5"},
+          includes = {"$SRC/inference/qwen3_5", "$SRC/ocr", "integration/qwen"},
       })
 end
 
@@ -398,9 +406,8 @@ end
   -- backend argv[1]; the only allowed skip is a backend without sparse buffers.
   gallery_test("test_qwen4_weights_device", {
       sources = {"integration/qwen4/test_qwen4_weights_device.cpp"},
-      deps = {"lc-example-qwen4"},
-      includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-      defines = qwen4_bench_defines,
+      deps = {"lc-inference-qwen4"},
+      includes = {"integration/qwen"},
       cxx_standard = "cxx23",
   })
 
@@ -408,9 +415,8 @@ end
     -- Explicit backend argv[1] (dx / vk / cuda); no skip.
     gallery_test("test_qwen4_ngram_device", {
         sources = {"integration/qwen4/test_qwen4_ngram_device.cpp"},
-        deps = {"lc-example-qwen4"},
-        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-        defines = qwen4_bench_defines,
+        deps = {"lc-inference-qwen4"},
+        includes = {"integration/qwen"},
         cxx_standard = "cxx23",
     })
 
@@ -418,9 +424,8 @@ end
     -- against the FP64 CPU oracles. Explicit backend argv[1] (dx / vk / cuda).
     gallery_test("test_qwen4_ops_dsl", {
         sources = {"integration/qwen4/test_qwen4_ops_dsl.cpp"},
-        deps = {"lc-example-qwen4"},
-        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-        defines = qwen4_bench_defines,
+        deps = {"lc-inference-qwen4"},
+        includes = {"integration/qwen"},
         cxx_standard = "cxx23",
     })
 
@@ -430,9 +435,8 @@ end
     -- backend argv[1] (dx / vk / cuda).
     gallery_test("test_qwen4_nvrtc", {
         sources = {"integration/qwen4/test_qwen4_nvrtc.cpp"},
-        deps = {"lc-example-qwen4"},
-        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-        defines = qwen4_bench_defines,
+        deps = {"lc-inference-qwen4"},
+        includes = {"integration/qwen"},
         cxx_standard = "cxx23",
     })
 
@@ -443,9 +447,8 @@ end
     -- tight-VRAM MoE eviction stress). Explicit backend argv[1] (dx / vk / cuda).
     gallery_test("test_qwen4_offload_e2e", {
         sources = {"integration/qwen4/test_qwen4_offload_e2e.cpp"},
-        deps = {"lc-example-qwen4"},
-        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-        defines = qwen4_bench_defines,
+        deps = {"lc-inference-qwen4"},
+        includes = {"integration/qwen"},
         cxx_standard = "cxx23",
     })
 
@@ -457,9 +460,8 @@ end
     -- Explicit backend argv[1] (dx / vk / cuda).
     gallery_test("test_qwen4_mtp", {
         sources = {"integration/qwen4/test_qwen4_mtp.cpp"},
-        deps = {"lc-example-qwen4"},
-        includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-        defines = qwen4_bench_defines,
+        deps = {"lc-inference-qwen4"},
+        includes = {"integration/qwen"},
         cxx_standard = "cxx23",
     })
 
@@ -490,28 +492,27 @@ gallery_test("benchmark_embed_gemm", {
 --   xmake run benchmark_qwen_decode cuda --format both --impl both
 gallery_test("benchmark_qwen_decode", {
     sources = {"benchmark/benchmark_qwen_decode.cpp"},
-    deps = {"lc-example-qwen"},
-    includes = {"$SRC/qwen", "$SRC/ocr"},
+    deps = {"lc-inference-qwen3_5"},
+    includes = {"$SRC/inference/qwen3_5", "$SRC/ocr"},
 })
 
 -- Qwen4-35B-A3B standalone microbenchmark, roofline, MoE offload sweep,
 -- N-gram sweep and zero-overhead verification suite (Plan 05 section 5).
 --   xmake run benchmark_qwen4 cuda --suite all --quick
--- Sees the SAME QWEN4_ENABLE_BENCHMARK value as lc-example-qwen4 (the
+-- Sees the SAME QWEN4_ENABLE_BENCHMARK value as lc-inference-qwen4 (the
 -- Qwen4Engine class layout depends on it via QWEN4_BENCH_DECLARE_CTX).
 gallery_test("benchmark_qwen4", {
     sources = {"benchmark/benchmark_qwen4.cpp"},
-    deps = {"lc-example-qwen4"},
-    includes = {"$SRC/qwen", "$SRC/ocr", "integration/qwen"},
-    defines = qwen4_bench_defines,
+    deps = {"lc-inference-qwen4"},
+    includes = {"integration/qwen"},
     cxx_standard = "cxx23",
 })
 
 if has_config("gallery_enable_qwen_train") then
     gallery_test("benchmark_qwen_train", {
         sources = {"benchmark/benchmark_qwen_train.cpp"},
-        deps = {"lc-example-qwen-train", "lc-example-qwen"},
-        includes = {"$SRC/qwen", "$SRC/ocr"},
+        deps = {"lc-inference-qwen3_5-train", "lc-inference-qwen3_5"},
+        includes = {"$SRC/inference/qwen3_5", "$SRC/ocr"},
         cxx_standard = "cxx23",
     })
 end

@@ -21,15 +21,15 @@
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/stream.h>
 
-#include "qwen/dsl_ops.h"
-#include "qwen/cuda_graph_while.h"
-#include "qwen/cuda_tile_gemm.h"
-#include "qwen/engine.h"
-#include "qwen/gguf.h"
-#include "qwen/prompt_ids.h"
-#include "qwen/speculative_executor.h"
-#include "qwen/tile_ops.h"
-#include "qwen/tokenizer.h"
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/common/cuda_graph_while.h"
+#include "inference/common/kernels/cuda_tile_gemm.h"
+#include "inference/qwen3_5/engine.h"
+#include "inference/common/gguf.h"
+#include "inference/qwen3_5/prompt_ids.h"
+#include "inference/qwen3_5/speculative_executor.h"
+#include "inference/qwen3_5/tile_ops.h"
+#include "inference/common/gguf_bpe_tokenizer.h"
 
 #include "qwen_encode_vectors.h"
 

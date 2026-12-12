@@ -20,10 +20,10 @@
 
 #include <luisa/luisa-compute.h>
 
-#include "qwen4/qwen4_common.h"
-#include "qwen4/qwen4_mock.h"
-#include "qwen4/qwen4_model.h"
-#include "qwen4/qwen4_weights.h"
+#include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_mock.h"
+#include "inference/qwen4/qwen4_model.h"
+#include "inference/qwen4/qwen4_weights.h"
 
 #include <algorithm>
 #include <cstdio>

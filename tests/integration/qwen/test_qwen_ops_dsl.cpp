@@ -23,8 +23,8 @@
 // throughout, per the storage contract.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/common.h"// host Q8_0 ABI: pack_q8_0_blocks / fp16 / dequantize
-#include "qwen/dsl_ops.h"
+#include "inference/common/host_core.h"// host Q8_0 ABI: pack_q8_0_blocks / fp16 / dequantize
+#include "inference/common/kernels/dsl_ops.h"
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
@@ -33,8 +33,8 @@
 // device-terminated finish kernel) and the pinned download ring. Both are CUDA
 // extensions, so every case reports "not available on this backend" and skips
 // instead of failing when the extension is absent (dx/vk must stay green).
-#include "qwen/cuda_graph_while.h"
-#include "qwen/pinned_ring.h"
+#include "inference/common/cuda_graph_while.h"
+#include "inference/common/pinned_staging.h"
 #include <luisa/backends/ext/cuda/cuda_graph_ext.h>
 #include <luisa/backends/ext/pinned_memory_ext.hpp>
 #include <luisa/runtime/command_list.h>
@@ -47,7 +47,7 @@
 // The host FP64 sampler reference and its option struct: the device sampler chain
 // (plan P1-4) is compared against the SAME reference the CLI can run with
 // --device-sampler 0, not against a second implementation in the test.
-#include "qwen/engine.h"
+#include "inference/qwen3_5/engine.h"
 
 using namespace luisa;
 using namespace luisa::compute;

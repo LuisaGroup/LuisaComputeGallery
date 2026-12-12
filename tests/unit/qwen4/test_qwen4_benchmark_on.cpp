@@ -29,9 +29,9 @@
 
 #include <yyjson.h>
 
-#include "qwen/benchmark.h"
-#include "qwen/common.h"
-#include "qwen4/qwen4_benchmark.h"
+#include "inference/common/command_batch.h"
+#include "inference/common/host_core.h"
+#include "inference/qwen4/qwen4_benchmark.h"
 
 using namespace luisa;
 using namespace luisa::qwen;

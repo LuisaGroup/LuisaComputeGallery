@@ -19,7 +19,7 @@
 //    executor; ring_in is never written in place.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/tile_ops.h"
+#include "inference/qwen3_5/tile_ops.h"
 
 #include <luisa/tile/runtime.h>
 

@@ -5,7 +5,7 @@ Self-check and PyTorch-parity suite for the EmbeddingGemma-2 multimodal engine: 
 | | |
 |---|---|
 | Group | `embedding_mm` |
-| Sources | `src/embedding_mm/example_embed_mm_test.cpp`, `src/embedding_mm/embed/package.h`, `src/embedding_mm/embed/feature_loader.h`, `src/embedding_mm/embed/session.h`, `src/embedding_mm/embed/ops/`, `src/embedding_mm/embed/models/` |
+| Sources | `src/inference/embedding_mm/example_embed_mm_test.cpp`, `src/inference/embedding_mm/embed/package.h`, `src/inference/embedding_mm/embed/feature_loader.h`, `src/inference/embedding_mm/embed/session.h`, `src/inference/embedding_mm/embed/ops/`, `src/inference/embedding_mm/embed/models/` |
 | Backends | dx, vk, cuda |
 | Build | `xmake build example_embed_mm_test` |
 | Run | `example_embed_mm_test dx --headless` |
@@ -24,7 +24,7 @@ One binary that tells you whether the multimodal engine still computes what PyTo
 
 ## Usage
 
-The gallery data package (`python scripts/unpack_data.py`) restores `data/` with the bge-m3 weights and the NTC sample; this suite additionally wants an EmbeddingGemma-2 `.mmegm` package and the `.mmfeat` bundles, which you produce with `python src/embedding_mm/tools/pack_model.py <hf-model-dir> model.mmegm` and `python src/embedding_mm/tools/preprocess.py --model-dir <hf-model-dir> --export-golden`.
+The gallery data package (`python scripts/unpack_data.py`) restores `data/` with the bge-m3 weights and the NTC sample; this suite additionally wants an EmbeddingGemma-2 `.mmegm` package and the `.mmfeat` bundles, which you produce with `python src/inference/embedding_mm/tools/pack_model.py <hf-model-dir> model.mmegm` and `python src/inference/embedding_mm/tools/preprocess.py --model-dir <hf-model-dir> --export-golden`.
 
 ```bash
 example_embed_mm_test dx --headless

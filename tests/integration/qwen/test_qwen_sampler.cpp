@@ -22,8 +22,8 @@
 //     (chi-square AND KL divergence) for the five filter combinations plan P1-4
 //     names.
 #include "qwen_device_test_utils.h"
-#include "qwen/dsl_ops.h"
-#include "qwen/engine.h"
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/qwen3_5/engine.h"
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
 #include <algorithm>// std::partial_sort (sampler distribution statistics)

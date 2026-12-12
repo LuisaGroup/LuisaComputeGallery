@@ -32,7 +32,7 @@
 
 #include "qwen_device_test_utils.h"
 
-#include "qwen/caps.h"
+#include "inference/common/backend_caps.h"
 
 #include <luisa/backends/ext/vk_config_ext.h>
 #include <luisa/backends/ext/vk_extension_ext.h>

@@ -1494,11 +1494,201 @@
       ]
     },
     {
-      "dir": "embedding_mm",
+      "dir": "inference/common",
       "targets": [
         {
-          "name": "lc-example-embedding-mm",
+          "name": "lc-inference-common",
           "kind": "static",
+          "group": "inference/common",
+          "sources": [
+            "*.cpp",
+            "kernels/*.cpp"
+          ],
+          "deps": [
+            "lc-yyjson"
+          ],
+          "public_deps": [
+            "lc-tile"
+          ],
+          "includes": [
+            "$LC/src/ext/yyjson/src"
+          ],
+          "public_includes": [
+            "$SRC",
+            "$SRC/inference"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (host tests live in tests/unit/inference)",
+          "notes": "lc-inference-common: shared host infrastructure (status, checked math, numeric codecs & packed weight ABI, safe buffer_copy helpers, backend caps + DirectStorage probe, DStorageTransferContext weight upload/download over LuisaCompute runtime DStorage streams + TimelineEvent sync, KV cache layout & allocator, ReadOnlyBufferManager offload with DStorage file-slice backing, GGUF reader, GGUF BPE tokenizer, tokenizer core + detokenizer, host sampler, speculative acceptance, command batch profiler, CUDA-graph probe) and shared device kernel library (packed [N,K] DSL ops, dense [K,N] FP32 GEMM/Norm/RoPE/GQA ops, CPU fallback ops, CUDA NVRTC GEMM/attention/GDN, Vulkan cooperative-matrix GEMM/attention, opt-in CUDA Tile FP8 GEMM). Independent static target depending on LuisaCompute modules only."
+        }
+      ]
+    },
+    {
+      "dir": "inference/qwen3_5",
+      "targets": [
+        {
+          "name": "lc-inference-qwen3_5",
+          "kind": "static",
+          "group": "inference/qwen3_5",
+          "sources": [
+            "*.cpp"
+          ],
+          "exclude_sources": [
+            "example_qwen.cpp",
+            "example_qwen_train.cpp"
+          ],
+          "deps": [
+            "lc-yyjson"
+          ],
+          "public_deps": [
+            "lc-inference-common",
+            "lc-tile"
+          ],
+          "includes": [
+            "$GROUP"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (host tests live in tests/unit/qwen)",
+          "notes": "Qwen3.5-4B text-only engine (GDN + full GQA + SwiGLU + MTP) on top of lc-inference-common. The GGUF reader, the KV cache allocator, the weight-offload manager, the tokenizer, the sampler, the command-batch profiler and every device kernel come from the common library now; only the model layout (model/weights/projection_pack/w4_*), the DSL + Tile executors and the speculative (MTP/NextN) executors stay here. exclude_sources keeps the example_*.cpp entry points out of the library archive. lc-tile is exported because tile_engine.h owns tile:: kernels."
+        },
+        {
+          "name": "example_qwen",
+          "kind": "binary",
+          "group": "inference/qwen3_5",
+          "sources": [
+            "example_qwen.cpp"
+          ],
+          "deps": [
+            "lc-inference-qwen3_5"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "`example_qwen --list-versions` / `--self-test` / `--help` need neither device nor model; real greedy inference needs data/Qwen3.5-4B-BF16.gguf and a backend (dsl verified cuda/dx/vk; tile verified dx, vk full inference currently device-lost)",
+          "headless": [
+            "--list-versions"
+          ],
+          "backend_style": "flag"
+        },
+        {
+          "name": "lc-inference-qwen3_5-train",
+          "kind": "static",
+          "group": "inference/qwen3_5",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "train/*.cpp",
+            "train/kernels/*.cpp",
+            "train/reference/*.cpp"
+          ],
+          "deps": [
+            "lc-yyjson"
+          ],
+          "public_deps": [
+            "lc-inference-qwen3_5"
+          ],
+          "includes": [
+            "$GROUP"
+          ],
+          "public_defines": [
+            {
+              "value": "QWEN_TRAIN_ENABLE_PROFILE=1",
+              "when": "qwen_train_profile"
+            }
+          ],
+          "requires": [
+            "qwen_train"
+          ],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (M0 host tests live in tests/unit/qwen)",
+          "notes": "Qwen3.5-4B training engine (opt-in via --gallery_enable_qwen_train=y). QWEN_TRAIN_ENABLE_PROFILE changes the layout of the exported trainer types, so it is a PUBLIC define: the binaries and tests that link the archive inherit it instead of copying the define by hand, which used to be an ODR hazard."
+        },
+        {
+          "name": "example_qwen_train",
+          "kind": "binary",
+          "group": "inference/qwen3_5",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "example_qwen_train.cpp"
+          ],
+          "deps": [
+            "lc-inference-qwen3_5-train"
+          ],
+          "requires": [
+            "qwen_train"
+          ],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "`example_qwen_train --help` needs neither device nor model; real training needs a checkpoint and a backend",
+          "headless": [
+            "--help"
+          ],
+          "backend_style": "flag"
+        }
+      ]
+    },
+    {
+      "dir": "inference/qwen4",
+      "targets": [
+        {
+          "name": "lc-inference-qwen4",
+          "kind": "static",
+          "group": "inference/qwen4",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "qwen4_*.cpp"
+          ],
+          "deps": [
+            "lc-yyjson"
+          ],
+          "public_deps": [
+            "lc-inference-common"
+          ],
+          "public_defines": [
+            {
+              "value": "QWEN4_ENABLE_BENCHMARK=1",
+              "when": "qwen4_benchmark"
+            }
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (tests live in tests/unit/qwen4 and tests/integration/qwen4)",
+          "notes": "Qwen4-35B-A3B hybrid MoE+GDN+QSA+HC+PLE/Engram+MTP inference library with ReadOnlyBufferManager MoE-only offloading, dual-mode Host-Fiber/Device-Shader N-gram PLE, portable Luisa DSL (DX/VK/CUDA) + Qwen4-specific CUDA NVRTC kernels, toggleable MTP speculative decoding, deterministic mock mode and compile-time QWEN4_ENABLE_BENCHMARK instrumentation. Zero lateral coupling: depends on lc-inference-common only (never on lc-inference-qwen3_5). QWEN4_ENABLE_BENCHMARK=1 changes the layout of Qwen4Engine, so it is exported as a PUBLIC define for every consumer."
+        },
+        {
+          "name": "example_qwen4",
+          "kind": "binary",
+          "group": "inference/qwen4",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "example_qwen4.cpp"
+          ],
+          "deps": [
+            "lc-inference-qwen4"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "`example_qwen4 --list-modes` / `--help` need neither device nor model; `--mock --backend <dx|vk|cuda>` runs deterministic mock-weight inference.",
+          "headless": [
+            "--list-modes"
+          ],
+          "backend_style": "flag"
+        }
+      ]
+    },
+    {
+      "dir": "inference/embedding_mm",
+      "targets": [
+        {
+          "name": "lc-inference-embedding-mm",
+          "kind": "static",
+          "group": "inference/embedding_mm",
           "sources": [
             "embed/*.cpp",
             "embed/ops/*.cpp",
@@ -1507,29 +1697,30 @@
           "deps": [
             "lc-yyjson"
           ],
+          "public_deps": [
+            "lc-inference-common"
+          ],
           "includes": [
-            "$LC/src/ext/yyjson/src",
-            "$SRC",
             "$GROUP"
+          ],
+          "public_includes": [
+            "$SRC/inference"
           ],
           "requires": [],
           "mirror_as_test": false,
           "gui_dep": false,
           "headless_hint": "static library, no entry point",
-          "notes": "wildcards come from xmake; cmake lists the 16 files explicitly. xmake: lc-yyjson when bundled, add_packages('yyjson') when lc_yyjson_use_xrepo is on (make the dependency conditional on the yyjson_xrepo condition key); cmake: links luisa-compute-ext-yyjson-interface (PUBLIC)"
+          "notes": "EmbeddingGemma-2 multimodal encoder (Language + Vision + Audio). Reuses lc-inference-common numeric codecs, buffer copy helpers, and dense FP32 RMSNorm/L2Norm, 1D/2D RoPE, [K,N] GEMM and bidirectional/sliding GQA attention kernels; Conformer/ViT/MRL/PLE-specific ops stay here."
         },
         {
           "name": "example_embed_mm_pack_model",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "tools/pack_model.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1540,15 +1731,12 @@
         {
           "name": "example_embed_mm_text",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "example_embed_mm_text.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1559,15 +1747,12 @@
         {
           "name": "example_embed_mm_test",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "example_embed_mm_test.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1578,15 +1763,12 @@
         {
           "name": "example_embed_mm_vision",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "example_embed_mm_vision.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1597,15 +1779,12 @@
         {
           "name": "example_embed_mm_audio",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "example_embed_mm_audio.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1616,15 +1795,12 @@
         {
           "name": "example_embed_mm_video",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "example_embed_mm_video.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1635,15 +1811,12 @@
         {
           "name": "example_embed_mm_bench",
           "kind": "binary",
+          "group": "inference/embedding_mm",
           "sources": [
             "example_embed_mm_bench.cpp"
           ],
           "deps": [
-            "lc-example-embedding-mm"
-          ],
-          "includes": [
-            "$SRC",
-            "$GROUP"
+            "lc-inference-embedding-mm"
           ],
           "requires": [],
           "mirror_as_test": false,
@@ -1667,6 +1840,7 @@
             "ocr/models/*.cpp"
           ],
           "deps": [
+            "lc-inference-common",
             "lc-yyjson"
           ],
           "includes": [
@@ -1709,6 +1883,7 @@
             "bench/*.cpp"
           ],
           "deps": [
+            "lc-inference-common",
             "lc-example-ocr"
           ],
           "includes": [
@@ -1754,188 +1929,6 @@
           "headless": [
             "ops"
           ]
-        }
-      ]
-    },
-    {
-      "dir": "qwen",
-      "targets": [
-        {
-          "name": "lc-example-qwen",
-          "kind": "static",
-          "sources": [
-            "qwen/*.cpp",
-          "../ocr/ocr/tokenizer.cpp",
-          "../ocr/ocr/detokenizer.cpp",
-          "../ocr/ocr/status.cpp"
-
-          ],
-          "deps": [
-            "lc-tile",
-            "lc-yyjson"
-          ],
-          "includes": [
-            "$GROUP",
-            "$SRC",
-            "$SRC/ocr",
-            "$LC/src/ext/yyjson/src"
-          ],
-          "requires": [],
-          "mirror_as_test": false,
-          "gui_dep": false,
-          "headless_hint": "static library, no entry point (host tests live in tests/unit/qwen)",
-          "notes": "Qwen3.5-4B text-only engine. Reuses the OCR tokenizer/detokenizer/status sources (compiled here, not linked from lc-example-ocr, to keep the dependency surface small); needs lc-tile for the Tile executor and lc-yyjson for the GGUF->tokenizer.json construction. QwenTokenizer is allocated/freed through Luisa's allocator with a custom deleter (luisa::delete_with_allocator), so it does not depend on EASTL's default_delete allocator configuration propagating through the static-lib dep chain. Includes: $GROUP for qwen/*.h, $SRC/ocr for ocr/*.h, yyjson headers."
-        },
-        {
-          "name": "example_qwen",
-          "kind": "binary",
-          "sources": [
-            "example_qwen.cpp"
-          ],
-          "deps": [
-            "lc-example-qwen"
-          ],
-          "includes": [
-            "$GROUP",
-            "$SRC",
-            "$SRC/ocr"
-          ],
-          "requires": [],
-          "mirror_as_test": false,
-          "gui_dep": false,
-          "headless_hint": "`example_qwen --list-versions` / `--self-test` / `--help` need neither device nor model; real greedy inference needs data/Qwen3.5-4B-BF16.gguf and a backend (dsl verified cuda/dx/vk; tile verified dx, vk full inference currently device-lost)",
-          "headless": [
-            "--list-versions"
-          ],
-          "backend_style": "flag"
-        },
-        {
-          "name": "lc-example-qwen-train",
-          "kind": "static",
-          "cxx_standard": "cxx23",
-      "sources": [
-        "train/*.cpp",
-        "train/kernels/*.cpp",
-        "train/reference/*.cpp"
-      ],
-          "deps": [
-            "lc-example-qwen",
-            "lc-yyjson"
-          ],
-          "includes": [
-            "$GROUP",
-            "$SRC",
-            "$SRC/ocr",
-            "$LC/src/ext/yyjson/src"
-          ],
-          "defines": [
-            {
-              "value": "QWEN_TRAIN_ENABLE_PROFILE=1",
-              "when": "qwen_train_profile"
-            }
-          ],
-          "requires": [
-            "qwen_train"
-          ],
-          "mirror_as_test": false,
-          "gui_dep": false,
-          "headless_hint": "static library, no entry point (M0 host tests live in tests/unit/qwen)"
-        },
-        {
-          "name": "example_qwen_train",
-          "kind": "binary",
-          "cxx_standard": "cxx23",
-          "sources": [
-            "example_qwen_train.cpp"
-          ],
-          "deps": [
-            "lc-example-qwen-train",
-            "lc-example-qwen",
-            "lc-yyjson"
-          ],
-          "includes": [
-            "$GROUP",
-            "$SRC",
-            "$SRC/ocr",
-            "$LC/src/ext/yyjson/src"
-          ],
-          "requires": [
-            "qwen_train"
-          ],
-          "defines": [
-            {
-              "value": "QWEN_TRAIN_ENABLE_PROFILE=1",
-              "when": "qwen_train_profile"
-            }
-          ],
-          "mirror_as_test": false,
-          "gui_dep": false,
-          "headless": [
-            "--help"
-          ],
-          "backend_style": "flag"
-        },
-        {
-          "name": "lc-example-qwen4",
-          "kind": "static",
-          "cxx_standard": "cxx23",
-          "sources": [
-            "qwen4/*.cpp"
-          ],
-          "deps": [
-            "lc-example-qwen",
-            "lc-yyjson"
-          ],
-          "includes": [
-            "$GROUP",
-            "$SRC",
-            "$SRC/ocr",
-            "$LC/src/ext/yyjson/src"
-          ],
-          "defines": [
-            {
-              "value": "QWEN4_ENABLE_BENCHMARK=1",
-              "when": "qwen4_benchmark"
-            }
-          ],
-          "requires": [],
-          "mirror_as_test": false,
-          "gui_dep": false,
-          "headless_hint": "static library, no entry point (tests live in tests/unit/qwen4 and tests/integration/qwen4)",
-          "notes": "Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference library with ReadOnlyBufferManager MoE-only offloading, dual-mode Host-Fiber/Device-Shader N-gram PLE, portable Luisa DSL (DX/VK/CUDA) + CUDA NVRTC kernels, toggleable MTP speculative decoding, deterministic mock mode, and compile-time QWEN4_ENABLE_BENCHMARK instrumentation."
-        },
-        {
-          "name": "example_qwen4",
-          "kind": "binary",
-          "cxx_standard": "cxx23",
-          "sources": [
-            "example_qwen4.cpp"
-          ],
-          "deps": [
-            "lc-example-qwen4",
-            "lc-example-qwen",
-            "lc-yyjson"
-          ],
-          "includes": [
-            "$GROUP",
-            "$SRC",
-            "$SRC/ocr",
-            "$LC/src/ext/yyjson/src"
-          ],
-          "defines": [
-            {
-              "value": "QWEN4_ENABLE_BENCHMARK=1",
-              "when": "qwen4_benchmark"
-            }
-          ],
-          "requires": [],
-          "mirror_as_test": false,
-          "gui_dep": false,
-          "headless_hint": "`example_qwen4 --list-modes` / `--help` need neither device nor model; `--mock --backend <dx|vk|cuda>` runs deterministic mock-weight inference.",
-          "headless": [
-            "--list-modes"
-          ],
-          "backend_style": "flag"
         }
       ]
     },

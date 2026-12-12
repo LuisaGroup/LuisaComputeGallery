@@ -26,7 +26,7 @@
 #include <cmath>
 #include <limits>
 
-#include "qwen/read_only_buffer_manager.h"
+#include "inference/common/read_only_buffer_manager.h"
 
 using namespace luisa;
 using namespace luisa::qwen;

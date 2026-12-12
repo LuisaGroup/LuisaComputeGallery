@@ -37,7 +37,7 @@
 //    arenas under eviction pressure.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/read_only_buffer_manager.h"
+#include "inference/common/read_only_buffer_manager.h"
 
 #include <luisa/core/stl/memory.h>
 #include <luisa/luisa-compute.h>

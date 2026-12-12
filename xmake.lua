@@ -22,7 +22,7 @@ option("gallery_enable_tests", {default = true,
     description = "Build the gallery tests in tests/ (moved from LuisaCompute/src/tests).",
     showmenu = true})
 option("gallery_enable_qwen_train", {default = false,
-    description = "Build Qwen3.5 training library, CLI, tests, and benchmarks (lc-example-qwen-train).",
+    description = "Build Qwen3.5 training library, CLI, tests, and benchmarks (lc-inference-qwen3_5-train).",
     showmenu = true})
 option("gallery_enable_qwen_train_profile", {default = false,
     description = "Enable compile-time static-macro profiler in Qwen3.5 training (QWEN_TRAIN_ENABLE_PROFILE=1).",

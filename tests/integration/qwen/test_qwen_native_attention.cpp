@@ -38,9 +38,9 @@
 //    an explicit `reset()` that destroys the shader before the device.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/dsl_ops.h"
-#include "qwen/native_attn.h"
-#include "qwen/vk_coopmat_attn.h"
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/common/kernels/cuda_native_attn.h"
+#include "inference/common/kernels/vk_coopmat_attn.h"
 
 #include <luisa/backends/ext/vk_extension_ext.h>
 #include <luisa/luisa-compute.h>

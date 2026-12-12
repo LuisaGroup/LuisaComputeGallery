@@ -17,7 +17,7 @@
 
 #include <luisa/core/stl/vector.h>
 
-#include "qwen/speculative.h"
+#include "inference/common/speculative.h"
 
 using namespace luisa;
 using namespace luisa::qwen;

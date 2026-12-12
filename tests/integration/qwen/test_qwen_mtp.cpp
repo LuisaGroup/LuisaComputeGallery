@@ -4,10 +4,10 @@
 // snapshot/restore and accepted-prefix replay against ordinary target decode.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/engine.h"
-#include "qwen/gguf.h"
-#include "qwen/mtp_executor.h"
-#include "qwen/weights.h"
+#include "inference/qwen3_5/engine.h"
+#include "inference/common/gguf.h"
+#include "inference/qwen3_5/mtp_executor.h"
+#include "inference/qwen3_5/weights.h"
 
 #include <luisa/core/stl/filesystem.h>
 

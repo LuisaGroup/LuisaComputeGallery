@@ -42,8 +42,8 @@
 //    state/first-token stability of a repeated dispatch on a fresh state.
 #include "qwen_device_test_utils.h"
 
-#include <qwen/dsl_ops.h>
-#include <qwen/native_gdn.h>
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/common/kernels/cuda_native_gdn.h"
 
 #include <luisa/backends/ext/native_shader_ext.h>
 #include <luisa/luisa-compute.h>

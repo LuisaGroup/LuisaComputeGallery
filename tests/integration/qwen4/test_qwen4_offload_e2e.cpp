@@ -30,11 +30,11 @@
 
 #include <luisa/luisa-compute.h>
 
-#include "qwen4/qwen4_common.h"
-#include "qwen4/qwen4_engine.h"
-#include "qwen4/qwen4_mock.h"
-#include "qwen4/qwen4_model.h"
-#include "qwen4/qwen4_tokenizer.h"
+#include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_engine.h"
+#include "inference/qwen4/qwen4_mock.h"
+#include "inference/qwen4/qwen4_model.h"
+#include "inference/qwen4/qwen4_tokenizer.h"
 
 #include <algorithm>
 #include <cstdio>

@@ -25,7 +25,7 @@
 
 #include "qwen_device_test_utils.h"
 
-#include "qwen/caps.h"
+#include "inference/common/backend_caps.h"
 
 #include <luisa/dsl/sugar.h>
 #include <luisa/luisa-compute.h>

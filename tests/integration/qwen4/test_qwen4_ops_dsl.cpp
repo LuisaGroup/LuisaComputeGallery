@@ -33,12 +33,12 @@
 
 #include "qwen_device_test_utils.h"
 
-#include "qwen4/qwen4_common.h"
-#include "qwen4/qwen4_dsl_ops.h"
-#include "qwen4/qwen4_mtp.h" // Qwen4MtpHiddenNorm: the NextN FC input oracles
-#include "qwen4/qwen4_qsa_cache.h"
-#include "qwen4/qwen4_state.h"
-#include "qwen/kv_cache_layout.h"
+#include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_dsl_ops.h"
+#include "inference/qwen4/qwen4_mtp.h" // Qwen4MtpHiddenNorm: the NextN FC input oracles
+#include "inference/qwen4/qwen4_qsa_cache.h"
+#include "inference/qwen4/qwen4_state.h"
+#include "inference/common/kv_cache_layout.h"
 
 using namespace luisa;
 using namespace luisa::compute;

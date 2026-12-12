@@ -55,7 +55,7 @@
 //    token instead of the BF16 head union).
 #include "qwen_device_test_utils.h"
 
-#include "qwen/kv_cache_allocator.h"
+#include "inference/common/kv_cache_allocator.h"
 
 #include <luisa/core/stl/memory.h>
 #include <luisa/luisa-compute.h>

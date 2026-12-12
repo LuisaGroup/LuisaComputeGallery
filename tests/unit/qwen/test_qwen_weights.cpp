@@ -30,13 +30,13 @@
 
 #include <luisa/core/stl/filesystem.h>
 
-#include "qwen/common.h"
-#include "qwen/dsl_ops.h"
-#include "qwen/gguf.h"
-#include "qwen/model.h"
-#include "qwen/w4_pack.h"
-#include "qwen/projection_pack.h"
-#include "qwen/weights.h"
+#include "inference/common/host_core.h"
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/common/gguf.h"
+#include "inference/qwen3_5/model.h"
+#include "inference/qwen3_5/w4_pack.h"
+#include "inference/qwen3_5/projection_pack.h"
+#include "inference/qwen3_5/weights.h"
 
 #include <luisa/runtime/context.h>
 

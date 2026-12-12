@@ -4,7 +4,7 @@
 // 100-step VRAM plateau and ten repeated Trainer create/destroy cycles.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/dsl_ops.h"
+#include "inference/common/kernels/dsl_ops.h"
 #include "train/checkpoint.h"
 #include "train/dataset.h"
 #include "train/trainer.h"

@@ -6,7 +6,7 @@
 // unsupported devices fail closed to the same portable DSL path.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/dsl_ops.h"
+#include "inference/common/kernels/dsl_ops.h"
 #include "train/kernels/kernels_act_bwd.h"
 #include "train/kernels/kernels_attn_bwd.h"
 #include "train/kernels/kernels_gemm_bwd.h"

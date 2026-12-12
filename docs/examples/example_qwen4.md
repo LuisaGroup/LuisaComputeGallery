@@ -5,7 +5,7 @@ Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference front-end (Plans 01-04B): N-f
 | | |
 |---|---|
 | Group | qwen |
-| Sources | src/qwen/example_qwen4.cpp, src/qwen/qwen4/{qwen4_common,qwen4_model,qwen4_mock,qwen4_weights,qwen4_ngram,qwen4_qsa_cache,qwen4_state,qwen4_dsl_ops,qwen4_nvrtc_ops,qwen4_backend_ops,qwen4_engine,qwen4_mtp,qwen4_tokenizer,qwen4_benchmark}.{h,cpp} |
+| Sources | src/inference/qwen4/example_qwen4.cpp, src/inference/qwen4/{qwen4_common,qwen4_model,qwen4_mock,qwen4_weights,qwen4_ngram,qwen4_qsa_cache,qwen4_state,qwen4_dsl_ops,qwen4_nvrtc_ops,qwen4_backend_ops,qwen4_engine,qwen4_mtp,qwen4_tokenizer,qwen4_benchmark}.{h,cpp} |
 | Backends | cuda, dx, vk (DSL); cuda additionally cuda_nvrtc |
 | Build | xmake build example_qwen4 |
 | Run | example_qwen4 --list-modes (offline) / example_qwen4 --mock --backend cuda / example_qwen4 --mock --backend cuda --mtp / example_qwen4 --model <split1.gguf> [--ple table.gguf] [--mtp --mtp-file mtp.gguf] |

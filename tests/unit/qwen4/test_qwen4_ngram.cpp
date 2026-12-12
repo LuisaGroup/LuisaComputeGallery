@@ -42,12 +42,12 @@
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/stream.h>
 
-#include "qwen4/qwen4_common.h"
-#include "qwen4/qwen4_mock.h"
-#include "qwen4/qwen4_model.h"
-#include "qwen4/qwen4_ngram.h"
-#include "qwen/common.h"
-#include "qwen/gguf.h"
+#include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_mock.h"
+#include "inference/qwen4/qwen4_model.h"
+#include "inference/qwen4/qwen4_ngram.h"
+#include "inference/common/host_core.h"
+#include "inference/common/gguf.h"
 
 using namespace luisa;
 using namespace luisa::qwen;

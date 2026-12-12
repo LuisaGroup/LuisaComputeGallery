@@ -33,10 +33,10 @@
 // absent that arm prints a SKIP line and every other arm is unchanged.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/cuda_tile_gemm.h"
-#include "qwen/dsl_ops.h"
-#include "qwen/native_gemm.h"
-#include "qwen/vk_coopmat_gemm.h"
+#include "inference/common/kernels/cuda_tile_gemm.h"
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/common/kernels/cuda_native_gemm.h"
+#include "inference/common/kernels/vk_coopmat_gemm.h"
 #include <luisa/backends/ext/vk_extension_ext.h>
 
 #include <luisa/luisa-compute.h>

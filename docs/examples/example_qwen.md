@@ -5,7 +5,7 @@ Text-only, single-sequence Qwen3.5-4B inference on LuisaCompute: six explicitly 
 | | |
 |---|---|
 | Group | qwen |
-| Sources | src/qwen/example_qwen.cpp, src/qwen/qwen/{engine,tokenizer,dsl_engine,tile_engine,dsl_ops,tile_ops,kv_cache_allocator,benchmark,mtp,nextn_draft,speculative,mtp_executor}.cpp, src/qwen/qwen/{common,gguf,model,weights,native_gemm,cuda_tile_gemm}.cpp (+ native_gemm_kernel.h, the CUDA C++ text NVRTC compiles, and cuda_tile_gemm.h, the experimental opt-in CUDA Tile IR FP8 prefill GEMM) (reuses src/ocr/ocr/{tokenizer,detokenizer,status}.cpp) |
+| Sources | `src/inference/qwen3_5/` (`example_qwen.cpp`, `engine`, `dsl_engine`, `tile_engine`, `tile_ops`, `mtp`, `nextn_draft`, `speculative_executor`, `model`, `weights`, `projection_pack`, `w4_pack`, `w4_importance`, `prompt_ids.h`) plus the shared `src/inference/common/` library (status/checked math/dtypes, backend caps, KV cache allocator, ReadOnlyBufferManager, GGUF reader + tokenizer, sampler, speculative acceptance, command batch) and its `kernels/` suite (`dsl_ops`, `fallback_ops`, `cuda_native_gemm`, `cuda_native_attn`, `cuda_native_gdn`, `vk_coopmat_gemm`, `vk_coopmat_attn`, `cuda_tile_gemm`) |
 | Backends | dsl: cuda, dx, vk; tile: dx, vk (real-model inference and device suite); Tile CUDA is unavailable in this build |
 | Build | xmake build example_qwen |
 | Run | example_qwen --list-versions (offline) / example_qwen --backend cuda --prompt "Hello" --temperature 0.8 --seed 42 |
@@ -420,7 +420,7 @@ Long prompts and prompt-id transport
 
 A prompt is exactly one of `--prompt`, `--tokens`, `--tokens-file` or `--synthetic-prompt-len`; passing two is a bad-argument error naming the count found, never a silent preference. Every id is validated against the loaded vocabulary with the offending index (`prompt token 4096 has id 300000, outside the loaded vocabulary`), and the prompt plus `--max-new-tokens` must fit `--max-context`.
 
-The two new forms exist because a Windows command line is capped at 32767 characters and an id list costs about six characters per token, so a prefill-length sweep with P >= 8192 cannot be expressed as `--tokens`. `--synthetic-prompt-len <n>` regenerates exactly the list `scripts/benchmark_qwen.py`'s `synthetic_prompt_ids(n)` produces (the constants and rule are duplicated in src/qwen/qwen/prompt_ids.h, documented in the option help, and cross-checked by both the C++ host test and the Python unit test); `--tokens-file` reads a file of decimal ids. For a prompt longer than 64 ids the CLI prints the count and only the first eight and last two ids, so a long sweep does not flood the log with a 50 KiB line.
+The two new forms exist because a Windows command line is capped at 32767 characters and an id list costs about six characters per token, so a prefill-length sweep with P >= 8192 cannot be expressed as `--tokens`. `--synthetic-prompt-len <n>` regenerates exactly the list `scripts/benchmark_qwen.py`'s `synthetic_prompt_ids(n)` produces (the constants and rule are duplicated in src/inference/qwen3_5/prompt_ids.h, documented in the option help, and cross-checked by both the C++ host test and the Python unit test); `--tokens-file` reads a file of decimal ids. For a prompt longer than 64 ids the CLI prints the count and only the first eight and last two ids, so a long sweep does not flood the log with a 50 KiB line.
 
 Bandwidth calibration
 ---------------------
@@ -594,7 +594,7 @@ Commit 0375b17 originally allocated one dense FP32 K buffer and one dense FP32 V
 - Measured geometry at the default configuration (max_context 4096, 1024 values per token, eight full-attention layers = 16 regions): CUDA reports a 2 MiB sparse tile, so the page is 2 MiB with 1 tile per page, 8 pages per region and 128 heap slots; DX and VK report a 64 KiB tile, so the 2 MiB page floor applies and a page is 32 tiles, still 8 pages per region and 128 heap slots. A fully resident 4096-token context therefore allocates 128 heaps on all three backends instead of 4096 one-tile heaps (Vulkan `maxMemoryAllocationCount` is commonly 4096, and DX would issue 4096 D3D12MA allocations). Measured committed bytes: 128 tokens -> 16 heaps / 32 MiB, 512 tokens -> 16 heaps / 32 MiB, 4096 tokens -> 128 heaps / 256 MiB, identical on CUDA, DX and VK.
 - Trade-off, stated plainly: growth granularity becomes one page = 512 tokens of context per region on DX/VK, so a 100-token session commits 1 page x 16 regions = 32 MiB instead of the previous 7 tiles x 16 = 7 MiB. It never exceeds the old worst case at any context of 512 tokens or more, and `--kv-page-bytes` (any whole multiple of the backend tile; the 2 MiB floor still applies) is the knob for a variant that needs many short sessions. Partial page mapping is not implemented because it cannot be expressed portably.
 - **Stored KV dtype and layout (`--kv-dtype`, plan 05 Q3).** One contract
-  (`src/qwen/qwen/kv_cache_layout.h`) decides where a stored K/V value lives, and the
+  (`src/inference/common/kv_cache_layout.h`) decides where a stored K/V value lives, and the
   allocator, the engine, every attention kernel and the tests all read it. Two
   independent axes:
   * dtype: `f32` (legacy) keeps one FP32 code per 32-bit word; `bf16` packs **two
@@ -863,9 +863,9 @@ build does not have (opt_plan/09 V1). Scope is the GEMM only — FlashAttention-
 phase — and decode is untouched: the M=1 GEMV family and the static CUDA decode graph keep running the
 DSL kernels, and no native command is ever recorded into that graph.
 
-**Implementation.** `src/qwen/qwen/native_gemm_kernel.h` holds the device code as one raw CUDA C++
+**Implementation.** `src/inference/common/kernels/cuda_native_gemm_kernel.h` holds the device code as one raw CUDA C++
 string (the single source of truth, also compiled by a standalone NVRTC harness during development);
-`src/qwen/qwen/native_gemm.{h,cpp}` substitutes the tiling, compiles it through `NativeShaderExt`, and
+`src/inference/qwen3_5/native_gemm.{h,cpp}` substitutes the tiling, compiles it through `NativeShaderExt`, and
 binds the five buffers by reflection index. The kernel is a 128x64x32 block tile (8 warps, 256
 threads, 32x32 warp tile = 2 `m16` x 4 `n8` fragments, 32 FP32 accumulators per thread) with
 double-buffered shared A/B tiles: the weight tile travels with `cp.async` (16-byte `cg` when `K % 8 ==
@@ -961,7 +961,7 @@ are not accelerated by design.
 CUDA tensor-core prefill attention (FlashAttention-2)
 -----------------------------------------------------
 Prefill attention no longer runs on CUDA cores on the CUDA backend either. `QwenNativeAttn`
-(`src/qwen/qwen/native_attn.{h,cpp}`, device code in `native_attn_kernel.h`) is a real
+(`src/inference/qwen3_5/native_attn.{h,cpp}`, device code in `native_attn_kernel.h`) is a real
 FlashAttention-2 kernel - `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` for **both** QK^T and
 P.V, an FP32 online softmax (running max, running sum, ONE accumulator rescale per tile), FP32
 accumulators and the existing sigmoid gate epilogue - hand-written in CUDA C++, compiled once by
@@ -1045,7 +1045,7 @@ The 25.6 TFLOP/s at S=4096 (benchmark units, i.e. 51.1 TFLOP/s of true QK^T + P.
 
 Vulkan cooperative-matrix prefill attention (plan.md P1-1)
 ---------------------------------------------------------
-The Vulkan arm of the same idea, `QwenVkCoopmatAttn` (`src/qwen/qwen/vk_coopmat_attn.{h,cpp}`, device
+The Vulkan arm of the same idea, `QwenVkCoopmatAttn` (`src/inference/qwen3_5/vk_coopmat_attn.{h,cpp}`, device
 code in `vk_coopmat_attn_kernel.h`): real `OpCooperativeMatrixMulAddKHR` gemms in GLSL, one
 `NativeShader` specialization per row of a measured S-bucket table, dispatched as a native command from
 the same prefill path.
@@ -1385,7 +1385,7 @@ shipping format**, and the 8-bit floor (`dsl-fp8` / `dsl-q8`) stays the shipping
 
 **1. The pack's source identity is now a rolling payload digest, not a file size.** The manifest's
 `source hash=` is FNV-1a 64 over the *per-tensor raw payload hashes* of the checkpoint inventory, folded in
-inventory order (`w4_roll_source_hash` in `src/qwen/qwen/w4_pack.h`, the single place the rule lives — the
+inventory order (`w4_roll_source_hash` in `src/inference/qwen3_5/w4_pack.h`, the single place the rule lives — the
 packer and every verifier call it). `w4_hash_source_tensor` / `w4_source_digest` /
 `compute_w4_source_hash` recompute it from the current `GgufReader` + model in bounded chunks, and
 `verify_w4_pack_source` refuses a pack whose recorded size **or** digest differs. `--version dsl-w4` now calls
@@ -1519,8 +1519,8 @@ into one row-per-output matrix per decoder layer:
 
 The merge is a pure **row concatenation** of the `[K, N]` GGUF matrices, in that order, so a merged
 row *is* the source row: no re-quantization, no element reordering, and a per-row FP8/Q8_0 scale stays
-next to its own row and its own segment boundary. `src/qwen/qwen/projection_pack.{h,cpp}` is the pack
-(writer + reader + verifier) and `qwen35_merged_projection_inventory()` in `src/qwen/qwen/model.{h,cpp}`
+next to its own row and its own segment boundary. `src/inference/qwen3_5/projection_pack.{h,cpp}` is the pack
+(writer + reader + verifier) and `qwen35_merged_projection_inventory()` in `src/inference/qwen3_5/model.{h,cpp}`
 is the single source of truth for the segment order that the packer, the manifest and the engine all
 validate against.
 
@@ -1558,7 +1558,7 @@ name/role/layer, the row count and row offset, the payload byte sizes and FNV-1a
   vice versa: a merged matrix is never re-quantized);
 * `dsl-w4` refuses a pack outright (there is no 4-bit merged realization).
 
-**Decode kernels** (`make_qwen35_merged_{gdn,attn}_gemv_kernel`, `src/qwen/qwen/dsl_ops.{h,cpp}`):
+**Decode kernels** (`make_qwen35_merged_{gdn,attn}_gemv_kernel`, `src/inference/qwen3_5/dsl_ops.{h,cpp}`):
 one warp per merged output row, exactly like the realizations they replace, and the *same dot body per
 row group* — projection rows use the decode projection realization of the format (BF16: the generic
 packed pair loop; FP8/Q8_0: the four-stream specialization with the shared E4M3 LUT, ragged-K fallback
@@ -2179,7 +2179,7 @@ The toolkit review was filtered by what actually exists on this RTX 4080 SUPER (
 | `ct::scaled_mma()` / `mmaf_scaled` | Not applicable on Ada: the underlying scaled operation is Blackwell-only. No unsupported substitute is emitted. |
 | PDL, TMA multicast/locality, CC 10+ atomics | Not applicable on `sm_89`. The existing PDL probe remains truthful and reports zero benefit on this machine. |
 
-What it is: `src/qwen/qwen/cuda_tile_gemm.h/.cpp` captures ONE Tile DSL kernel per static
+What it is: `src/inference/common/kernels/cuda_tile_gemm.h/.cpp` captures ONE Tile DSL kernel per static
 (m, n, k, epilogue) shape, lowers it with `Lowering::NATIVE` (CUDA Tile C++ -> NVRTC Tile IR ->
 `tileiras`) and dispatches it over the **existing** packed FP8 ABI: the same FP32 activation
 view, the same `uint32` packed E4M3 weight buffer (reinterpreted in place as
@@ -2197,7 +2197,7 @@ deviation is the single FP32 -> BF16 activation rounding plus FP32 reassociation
 the activation the same way it agrees to FP32 accumulation order. `test_qwen_native_gemm`
 measures both.
 
-Engine wiring (`src/qwen/qwen/{engine.h,dsl_engine.cpp}`), exactly:
+Engine wiring (`src/inference/qwen3_5/{engine.h,dsl_engine.cpp}`), exactly:
 
 - `QwenEngineOptions::cuda_tile_fp8_prefill` (default **false**) plus `cuda_tile_m` /
   `cuda_tile_n` (defaults 64/64; powers of two in [16, 128], tile volume inside the native
@@ -2409,7 +2409,7 @@ The fallback is not dead: with `--native-tensor-gemm 0` the same prompt still se
 `mode=adaptive` (= 256 rows, 4 chunks, 1528.2 ms) rather than 1024 (1565.9 ms), which is why the
 rule is split by realization instead of being made global.
 
-Files: `src/qwen/qwen/native_gemm_kernel.h` (three Q8_0 realizations + the shared staging and
+Files: `src/inference/common/kernels/cuda_native_gemm_kernel.h` (three Q8_0 realizations + the shared staging and
 epilogue), `native_gemm.{h,cpp}` (`QwenNativeQ8Mode`, the packaged-scale group, the per-format
 shape gate, the realization resolver and the entry-point contract), `qwen/common.h` (the mode
 enum the public engine options carry), `qwen/engine.h` (`native_q8_mode` + the info fields),
@@ -2817,7 +2817,7 @@ dispatch shapes, so the body is recorded once into the static CUDA graph / Vulka
 on CUDA *and* Vulkan (Vulkan replays it, `vk-replay final: steps=63`). Green on CUDA, Vulkan and DX12
 (`test_qwen_sampler`) and on CUDA + Vulkan for the whole operator suite (`test_qwen_ops_dsl`).**
 
-#### Host FP64 reference (`src/qwen/qwen/engine.{h,cpp}`)
+#### Host FP64 reference (`src/inference/qwen3_5/engine.{h,cpp} + src/inference/common/sampling.{h,cpp}`)
 
 `QwenSampleOptions` carries the whole chain — `temperature`, `top_k` (0 = off), `top_p`
 (1 = off, (0, 1]), `min_p` (0 = off, [0, 1]), `seed` — with the defaults that describe "no filter", so
@@ -2837,7 +2837,7 @@ a non-finite or out-of-range temperature / `top_p` / `min_p` (and names the offe
    compares it against a verbatim copy of the old code over 24 vectors x 24 draws).
    `test_qwen_engine` passes **9337 assertions in 20 tests**.
 
-#### Portable device kernels (`src/qwen/qwen/dsl_ops.{h,cpp}`) — no native shaders, no atomics
+#### Portable device kernels (`src/inference/qwen3_5/dsl_ops.{h,cpp}`) — no native shaders, no atomics
 
 `plan_qwen_device_sample(vocab, params)` describes the whole launch list. The FAST path
 (`top_k == 0 && top_p >= 1`) keeps exactly the three launches it always had — greedy argmax partial →
@@ -3105,7 +3105,7 @@ IDs are identical across all three backends and across A/B arms. Vulkan validati
 ### Phase 17: multi-row (2–8) GEMV for verify and MTP rows (plan P2-2)
 
 **State: IMPLEMENTED AND DIFFERENTIALLY VERIFIED on CUDA, Vulkan, and DX12.** `make_qwen35_gemv_multirow_kernel`
-(`src/qwen/qwen/dsl_ops.{h,cpp}`) handles 2–8 row projection batches (speculative/MTP verify and replay chunks)
+(`src/inference/qwen3_5/dsl_ops.{h,cpp}`) handles 2–8 row projection batches (speculative/MTP verify and replay chunks)
 without falling back to the prefill MT GEMM.
 
 * **Architecture:** fixed 4 warps/block (128 threads, 4 output columns/block, `plan_warp_rows(n, 128)`),
@@ -3125,7 +3125,7 @@ without falling back to the prefill MT GEMM.
 ### Phase 18: shared-memory staged A tile + double buffering in DSL MT GEMM (plan P2-3)
 
 **State: IMPLEMENTED AND DIFFERENTIALLY VERIFIED on CUDA, Vulkan, and DX12.** `make_qwen35_gemm_mt_kernel`
-(`src/qwen/qwen/dsl_ops.{h,cpp}`) now stages the activation tile into shared memory once per block, double-buffers
+(`src/inference/qwen3_5/dsl_ops.{h,cpp}`) now stages the activation tile into shared memory once per block, double-buffers
 along `K`, and computes `cols_per_warp = 4` adjacent output columns per warp (16 columns/block, `warps = 4`,
 `mt = 16`):
 
@@ -3181,7 +3181,7 @@ positions `0..P-1` stay valid in the sparse GPU KV cache until `reset()`, wherea
 
 ### Phase 21: general speculative decoding — N-gram, standalone draft model, EAGLE3-ready interface (plan P3-2)
 
-**State: IMPLEMENTED AND VERIFIED on CUDA and Vulkan.** Added `src/qwen/qwen/speculative_executor.{h,cpp}`,
+**State: IMPLEMENTED AND VERIFIED on CUDA and Vulkan.** Added `src/inference/qwen3_5/speculative_executor.{h,cpp}`,
 decoupling the target verify/snapshot/replay engine from drafters behind the abstract `QwenDraftSource` interface
 (no RTTI, no exceptions, fail-closed `Status`, allocator-matched `QwenDraftSourcePtr`):
 
@@ -3284,9 +3284,9 @@ A/B kill-switches). Sequential release benchmarks (`scripts/benchmark_qwen.py --
 
 ---
 
-## Training Subsystem (`example_qwen_train` / `lc-example-qwen-train`)
+## Training Subsystem (`example_qwen_train` / `lc-inference-qwen3_5-train`)
 
-An opt-in, PyTorch-aligned supervised fine-tuning subsystem for the Qwen3.5 hybrid architecture lives under `src/qwen/train/` (`lc-example-qwen-train` static library + `example_qwen_train` CLI). It is **compiled out by default** (`gallery_enable_qwen_train=false` / `GALLERY_ENABLE_QWEN_TRAIN=OFF`), keeping `lc-example-qwen` and `example_qwen.exe` strictly isolated (**0** `luisa::qwen::train::` symbols in `example_qwen.exe`, zero modifications to `src/qwen/qwen/` or `src/qwen/example_qwen.cpp`).
+An opt-in, PyTorch-aligned supervised fine-tuning subsystem for the Qwen3.5 hybrid architecture lives under `src/inference/qwen3_5/train/` (`lc-inference-qwen3_5-train` static library + `example_qwen_train` CLI). It is **compiled out by default** (`gallery_enable_qwen_train=false` / `GALLERY_ENABLE_QWEN_TRAIN=OFF`), keeping `lc-inference-qwen3_5` and `example_qwen.exe` strictly isolated (**0** `luisa::qwen::train::` symbols in `example_qwen.exe`, zero modifications to `src/inference/qwen3_5/` or `src/inference/qwen3_5/example_qwen.cpp`).
 
 ### Capabilities & Verification Status (Milestones M0–M5 Complete)
 

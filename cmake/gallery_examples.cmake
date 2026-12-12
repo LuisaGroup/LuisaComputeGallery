@@ -71,34 +71,39 @@ endfunction()
 # ---------------------------------------------------------------------------
 # gallery_target(<name> [options])
 #
-#   KIND <binary|static|shared>       (default binary)
-#   CXX_STANDARD <cxxNN>              optional per-target C++ standard
-#   SOURCES <files...>                (globs allowed, resolved with CONFIGURE_DEPENDS)
-#   HEADERS <files...>
-#   DEPS <xmake-target-names...>      mapped to CMake targets
-#   INCLUDES <dirs...>                $SRC/$LC/$GROUP tokens resolved here
-#   DEFINES <defs...>
-#   COND_DEFINES <"condition:def"...>
-#   LIBS <libs...>                    linked on top of luisa::compute
-#   REQUIRES <condition-keys...>      all must hold, otherwise the target is skipped
-#   REQUIRES_ANY <condition-keys...>  at least one must hold
-#   GUI_DEP                           defines LUISA_ENABLE_GUI
-#   MIRROR_AS_TEST                    also build test_<name> from the same sources
-#   EMBED_DAT <file> / EMBED_DAT_BASE <name>
-#                                     generate <name>.cpp/.h from <file> with
-#                                     luisa_embed_device_lib (mirrors the xmake
-#                                     utils.bin2obj rule used by the example)
-#   HEADLESS <args...>                extra argv for the headless ctest entry
-#   SKIP_BACKENDS <backend...>        backends this example cannot run headless on
-#                                     (a CUDA-only limitation does not keep the
-#                                     DirectX/Vulkan runs out of CTest)
-#   NO_HEADLESS_TEST                  do not register a headless ctest entry
-# ---------------------------------------------------------------------------
+# KIND <binary|static|shared> (default binary)
+# GROUP <solution-group> IDE folder (mirrors xmake's set_group)
+# CXX_STANDARD <cxxNN> optional per-target C++ standard
+# SOURCES <files...> (globs allowed, resolved with CONFIGURE_DEPENDS)
+# EXCLUDE_SOURCES <files...> sources dropped again from the SOURCES globs
+# HEADERS <files...>
+# DEPS <xmake-target-names...> mapped to CMake targets
+# PUBLIC_DEPS <xmake-target-names...> linked PUBLIC (inherited by consumers)
+# INCLUDES <dirs...> $SRC/$LC/$GROUP tokens resolved here
+# PUBLIC_INCLUDES <dirs...> exported to every consumer of the target
+# DEFINES <defs...>
+# PUBLIC_DEFINES <defs...> exported to every consumer (ABI-critical defines)
+# COND_DEFINES <"condition:def"...>
+# PUBLIC_COND_DEFINES <"condition:def"...>
+# LIBS <libs...> linked on top of luisa::compute
+# REQUIRES <condition-keys...> all must hold, otherwise the target is skipped
+# REQUIRES_ANY <condition-keys...>  at least one must hold
+# GUI_DEP defines LUISA_ENABLE_GUI
+# MIRROR_AS_TEST also build test_<name> from the same sources
+# EMBED_DAT <file> / EMBED_DAT_BASE <name>
+#                generate <name>.cpp/.h from <file> with
+#                luisa_embed_device_lib (mirrors the xmake
+#                utils.bin2obj rule used by the example)
+# HEADLESS <args...> extra argv for the headless ctest entry
+# SKIP_BACKENDS <backend...> backends this example cannot run headless on
+#                (a CUDA-only limitation does not keep the
+#                DirectX/Vulkan runs out of CTest)
+# NO_HEADLESS_TEST do not register a headless ctest entry
 function(gallery_target name)
     cmake_parse_arguments(GT
             "GUI_DEP;MIRROR_AS_TEST;NO_HEADLESS_TEST;HEADLESS"
-            "KIND;CXX_STANDARD"
-            "SOURCES;HEADERS;DEPS;INCLUDES;DEFINES;COND_DEFINES;LIBS;REQUIRES;REQUIRES_ANY;REQUIRES_TARGET;EMBED_DAT;EMBED_DAT_BASE;HEADLESS_ARGS;SKIP_BACKENDS"
+            "KIND;GROUP;CXX_STANDARD"
+            "SOURCES;EXCLUDE_SOURCES;HEADERS;DEPS;PUBLIC_DEPS;INCLUDES;PUBLIC_INCLUDES;DEFINES;PUBLIC_DEFINES;COND_DEFINES;PUBLIC_COND_DEFINES;LIBS;REQUIRES;REQUIRES_ANY;REQUIRES_TARGET;EMBED_DAT;EMBED_DAT_BASE;HEADLESS_ARGS;SKIP_BACKENDS"
             ${ARGN})
 
     # --- conditions --------------------------------------------------------
@@ -136,6 +141,16 @@ function(gallery_target name)
             list(APPEND _sources ${_globbed})
         else ()
             list(APPEND _sources "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+        endif ()
+    endforeach ()
+    # Drop the files named by EXCLUDE_SOURCES again (an example_*.cpp entry point
+    # that a library glob would otherwise pull in).
+    foreach (_excluded IN LISTS GT_EXCLUDE_SOURCES)
+        if (_excluded MATCHES "\\*")
+            file(GLOB _excluded_globbed CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_excluded}")
+            list(REMOVE_ITEM _sources ${_excluded_globbed})
+        else ()
+            list(REMOVE_ITEM _sources "${CMAKE_CURRENT_SOURCE_DIR}/${_excluded}")
         endif ()
     endforeach ()
     foreach (_hdr IN LISTS GT_HEADERS)
@@ -221,6 +236,18 @@ function(gallery_target name)
             endif ()
             target_include_directories(${_variant} PRIVATE "${_inc}")
         endforeach ()
+        # Exported include roots ("the header tree this library owns"), so a
+        # consumer does not have to repeat them.
+        foreach (_inc IN LISTS GT_PUBLIC_INCLUDES)
+            string(REPLACE "$SRC" "${GALLERY_SOURCE_DIR}/src" _inc "${_inc}")
+            string(REPLACE "$LC" "${GALLERY_LC_DIR}" _inc "${_inc}")
+            string(REPLACE "$GROUP" "${CMAKE_CURRENT_SOURCE_DIR}" _inc "${_inc}")
+            string(REPLACE "$TESTS" "${GALLERY_SOURCE_DIR}/tests" _inc "${_inc}")
+            if (NOT IS_ABSOLUTE "${_inc}")
+                set(_inc "${CMAKE_CURRENT_SOURCE_DIR}/${_inc}")
+            endif ()
+            target_include_directories(${_variant} PUBLIC "${_inc}")
+        endforeach ()
 
         if (GT_DEFINES)
             # resolve the path tokens the manifest uses for absolute defines
@@ -234,6 +261,19 @@ function(gallery_target name)
             endforeach ()
             target_compile_definitions(${_variant} PRIVATE ${_resolved_defines})
         endif ()
+        if (GT_PUBLIC_DEFINES)
+            # ABI-critical defines have to be identical in the library and in
+            # every consumer, so they are PUBLIC instead of PRIVATE.
+            set(_resolved_public_defines "")
+            foreach (_def IN LISTS GT_PUBLIC_DEFINES)
+                string(REPLACE "$SRC" "${GALLERY_SOURCE_DIR}/src" _def "${_def}")
+                string(REPLACE "$LC" "${GALLERY_LC_DIR}" _def "${_def}")
+                string(REPLACE "$TESTS" "${GALLERY_SOURCE_DIR}/tests" _def "${_def}")
+                string(REPLACE "$GROUP" "${CMAKE_CURRENT_SOURCE_DIR}" _def "${_def}")
+                list(APPEND _resolved_public_defines "${_def}")
+            endforeach ()
+            target_compile_definitions(${_variant} PUBLIC ${_resolved_public_defines})
+        endif ()
         foreach (_cdef IN LISTS GT_COND_DEFINES)
             if (_cdef MATCHES "^([^:]+):(.*)$")
                 set(_cond "${CMAKE_MATCH_1}")
@@ -241,6 +281,16 @@ function(gallery_target name)
                 set(_cond_var "${_GALLERY_CONDITION_${_cond}}")
                 if (NOT _cond_var OR ${_cond_var})
                     target_compile_definitions(${_variant} PRIVATE "${_value}")
+                endif ()
+            endif ()
+        endforeach ()
+        foreach (_cdef IN LISTS GT_PUBLIC_COND_DEFINES)
+            if (_cdef MATCHES "^([^:]+):(.*)$")
+                set(_cond "${CMAKE_MATCH_1}")
+                set(_value "${CMAKE_MATCH_2}")
+                set(_cond_var "${_GALLERY_CONDITION_${_cond}}")
+                if (NOT _cond_var OR ${_cond_var})
+                    target_compile_definitions(${_variant} PUBLIC "${_value}")
                 endif ()
             endif ()
         endforeach ()
@@ -257,12 +307,19 @@ function(gallery_target name)
                 target_link_libraries(${_variant} PRIVATE "${_mapped}")
             endif ()
         endforeach ()
+        foreach (_dep IN LISTS GT_PUBLIC_DEPS)
+            _gallery_map_dep("${_dep}" _mapped)
+            if (TARGET "${_mapped}")
+                target_link_libraries(${_variant} PUBLIC "${_mapped}")
+            endif ()
+        endforeach ()
         if (GT_LIBS)
             target_link_libraries(${_variant} PRIVATE ${GT_LIBS})
         endif ()
-
         if (_mirror AND _variant STREQUAL "${_mirror}")
             set_target_properties(${_variant} PROPERTIES FOLDER tests)
+        elseif (GT_GROUP)
+            set_target_properties(${_variant} PROPERTIES FOLDER "${GT_GROUP}")
         else ()
             set_target_properties(${_variant} PROPERTIES FOLDER examples)
         endif ()

@@ -21,7 +21,7 @@
 
 #include <luisa/core/stl/filesystem.h>
 
-#include "qwen/gguf.h"
+#include "inference/common/gguf.h"
 
 using namespace luisa;
 using namespace luisa::qwen;

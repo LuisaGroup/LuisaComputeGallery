@@ -32,11 +32,11 @@
 
 #include <luisa/core/stl/filesystem.h>
 
-#include "qwen4/qwen4_common.h"
-#include "qwen4/qwen4_mock.h"
-#include "qwen4/qwen4_model.h"
-#include "qwen4/qwen4_weights.h"
-#include "qwen/gguf.h"
+#include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_mock.h"
+#include "inference/qwen4/qwen4_model.h"
+#include "inference/qwen4/qwen4_weights.h"
+#include "inference/common/gguf.h"
 
 using namespace luisa;
 using namespace luisa::qwen;

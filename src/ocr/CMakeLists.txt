@@ -6,7 +6,7 @@
 gallery_target(lc-example-ocr
     KIND static
     SOURCES "ocr/*.cpp" "ocr/output/*.cpp" "ocr/runtime/*.cpp" "ocr/ops/*.cpp" "ocr/models/*.cpp"
-    DEPS lc-yyjson
+    DEPS lc-inference-common lc-yyjson
     INCLUDES "$LC/src/ext/yyjson/src" "$SRC" "$GROUP"
     NO_HEADLESS_TEST
 )
@@ -21,7 +21,7 @@ gallery_target(example_ocr
 gallery_target(lc-example-ocr-bench
     KIND static
     SOURCES "bench/*.cpp"
-    DEPS lc-example-ocr
+    DEPS lc-inference-common lc-example-ocr
     INCLUDES "$GROUP" "$TESTS/integration/ocr"
     DEFINES LUISA_OCR_BENCHMARK_SOURCE_REVISION=unknown LUISA_OCR_TEST_DATA_DIR="$TESTS/data/ocr" LUISA_OCR_EXAMPLES_DIR="$SRC"
     NO_HEADLESS_TEST

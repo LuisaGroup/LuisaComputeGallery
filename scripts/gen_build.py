@@ -76,14 +76,24 @@ def emit_xmake_target(target: dict) -> str:
     opts: dict[str, object] = {}
     if target.get("kind", "binary") != "binary":
         opts["kind"] = target["kind"]
+    if target.get("group"):
+        opts["group"] = target["group"]
     opts["sources"] = sources
     if headers:
         opts["headers"] = headers
     deps = [d for d in target.get("deps") or [] if d != "lc-backends-dummy"]
     if deps:
         opts["deps"] = deps
+    if target.get("public_deps"):
+        opts["public_deps"] = target["public_deps"]
     if target.get("includes"):
         opts["includes"] = target["includes"]
+    if target.get("public_includes"):
+        opts["public_includes"] = target["public_includes"]
+    if target.get("exclude_sources"):
+        opts["exclude_sources"] = target["exclude_sources"]
+    if target.get("batch_size"):
+        opts["batch_size"] = target["batch_size"]
     defines = []
     for define in target.get("defines") or []:
         if isinstance(define, str):
@@ -94,6 +104,8 @@ def emit_xmake_target(target: dict) -> str:
             defines.append(define["value"])
     if defines:
         opts["defines"] = defines
+    if target.get("public_defines"):
+        opts["public_defines"] = target["public_defines"]
     if target.get("syslibs"):
         opts["syslibs"] = target["syslibs"]
     if target.get("requires"):
@@ -125,16 +137,24 @@ def emit_cmake_target(target: dict) -> str:
     lines.append(f'gallery_target({target["name"]}')
     if target.get("kind", "binary") != "binary":
         lines.append(f"    KIND {target['kind']}")
+    if target.get("group"):
+        lines.append(f"    GROUP {target['group']}")
     if target.get("cxx_standard"):
         lines.append(f"    CXX_STANDARD {target['cxx_standard']}")
     lines.append("    SOURCES " + " ".join(f'"{s}"' for s in sources))
     if headers:
         lines.append("    HEADERS " + " ".join(f'"{h}"' for h in headers))
+    if target.get("exclude_sources"):
+        lines.append("    EXCLUDE_SOURCES " + " ".join(f'"{s}"' for s in target["exclude_sources"]))
     deps = [d for d in target.get("deps") or [] if d != "lc-backends-dummy"]
     if deps:
         lines.append("    DEPS " + " ".join(deps))
+    if target.get("public_deps"):
+        lines.append("    PUBLIC_DEPS " + " ".join(target["public_deps"]))
     if target.get("includes"):
         lines.append("    INCLUDES " + " ".join(f'"{i}"' for i in target["includes"]))
+    if target.get("public_includes"):
+        lines.append("    PUBLIC_INCLUDES " + " ".join(f'"{i}"' for i in target["public_includes"]))
     # CMake embeds the blob as a luisa_compute_<name> array (EMBED_DAT) instead of
     # xmake's utils.bin2obj _binary_* symbols, so the bin2obj define is xmake-only.
     bin2obj_defines = {o.get("define") for o in (target.get("objcopy") or []) if o.get("define")}
@@ -150,6 +170,18 @@ def emit_cmake_target(target: dict) -> str:
         lines.append("    DEFINES " + " ".join(defines))
     if cond_defines:
         lines.append("    COND_DEFINES " + " ".join(f'"{d}"' for d in cond_defines))
+    public_defines, public_cond_defines = [], []
+    for define in target.get("public_defines") or []:
+        if isinstance(define, str):
+            public_defines.append(define)
+        elif define.get("when"):
+            public_cond_defines.append(f'{define["when"]}:{define["value"]}')
+        else:
+            public_defines.append(define["value"])
+    if public_defines:
+        lines.append("    PUBLIC_DEFINES " + " ".join(public_defines))
+    if public_cond_defines:
+        lines.append("    PUBLIC_COND_DEFINES " + " ".join(f'"{d}"' for d in public_cond_defines))
     libs = list(dict.fromkeys((target.get("syslibs") or []) + (target.get("cmake_links") or [])))
     if libs:
         lines.append("    LIBS " + " ".join(libs))
@@ -222,25 +254,53 @@ def generate_index(groups: list[dict]) -> dict[Path, str]:
     built = [g["dir"] for g in groups if g["dir"] not in VERBATIM_GROUPS]
     verbatim = [g["dir"] for g in groups if g["dir"] in VERBATIM_GROUPS]
 
-    xmake = [XMAKE_HEADER, "-- Aggregator: every example group of src/.\n"]
+    # A group dir may contain "/" (src/inference/common): the top-level
+    # aggregator includes/subdirectory's the first segment only, and every
+    # intermediate directory gets its own generated aggregator that lists its
+    # children in manifest order (common first, then the model dirs).
+    children: dict[tuple[str, ...], list[str]] = {}
     for name in built:
-        xmake.append(f'includes("{name}")')
-    if verbatim:
-        xmake.append("")
-        xmake.append("-- Moved verbatim, not wired into the gallery build (needs an Apple toolchain):")
-        for name in verbatim:
-            xmake.append(f"--   {name}/")
-    files = {SRC / "xmake.lua": "\n".join(xmake) + "\n"}
+        parts = name.split("/")
+        for depth in range(1, len(parts)):
+            parent = tuple(parts[:depth])
+            child = parts[depth]
+            entries = children.setdefault(parent, [])
+            if child not in entries:
+                entries.append(child)
 
-    cmake = [CMAKE_HEADER, "# Aggregator: every example group of src/.\n"]
+    files: dict[Path, str] = {}
+
+    def aggregator(parts: tuple[str, ...], entries: list[str], verbatim_notes: list[str]) -> None:
+        rel = Path(*parts) if parts else Path()
+        where = "src/" if not parts else "src/" + "/".join(parts) + "/"
+        xmake = [XMAKE_HEADER, f"-- Aggregator: every example group of {where}.\n"]
+        for name in entries:
+            xmake.append(f'includes("{name}")')
+        if verbatim_notes and not parts:
+            xmake.append("")
+            xmake.append("-- Moved verbatim, not wired into the gallery build (needs an Apple toolchain):")
+            for name in verbatim_notes:
+                xmake.append(f"--   {name}/")
+        cmake = [CMAKE_HEADER, f"# Aggregator: every example group of {where}.\n"]
+        for name in entries:
+            cmake.append(f"add_subdirectory({name})")
+        if verbatim_notes and not parts:
+            cmake.append("")
+            cmake.append("# Moved verbatim, not wired into the gallery build (needs an Apple toolchain):")
+            for name in verbatim_notes:
+                cmake.append(f"#   {name}/")
+        out = SRC / rel if parts else SRC
+        files[out / "xmake.lua"] = "\n".join(xmake) + "\n"
+        files[out / "CMakeLists.txt"] = "\n".join(cmake) + "\n"
+
+    top: list[str] = []
     for name in built:
-        cmake.append(f"add_subdirectory({name})")
-    if verbatim:
-        cmake.append("")
-        cmake.append("# Moved verbatim, not wired into the gallery build (needs an Apple toolchain):")
-        for name in verbatim:
-            cmake.append(f"#   {name}/")
-    files[SRC / "CMakeLists.txt"] = "\n".join(cmake) + "\n"
+        head = name.split("/")[0]
+        if head not in top:
+            top.append(head)
+    aggregator((), top, verbatim)
+    for parent, entries in children.items():
+        aggregator(parent, entries, [])
     return files
 
 

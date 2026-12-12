@@ -56,16 +56,16 @@
 
 #include "qwen_device_test_utils.h"
 
-#include "qwen4/qwen4_backend_ops.h"
-#include "qwen4/qwen4_benchmark.h"
-#include "qwen4/qwen4_common.h"
-#include "qwen4/qwen4_engine.h"
-#include "qwen4/qwen4_mock.h"
-#include "qwen4/qwen4_mtp.h"
-#include "qwen4/qwen4_ngram.h"
-#include "qwen4/qwen4_qsa_cache.h"
-#include "qwen4/qwen4_weights.h"
-#include "qwen/engine.h"
+#include "inference/qwen4/qwen4_backend_ops.h"
+#include "inference/qwen4/qwen4_benchmark.h"
+#include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_engine.h"
+#include "inference/qwen4/qwen4_mock.h"
+#include "inference/qwen4/qwen4_mtp.h"
+#include "inference/qwen4/qwen4_ngram.h"
+#include "inference/qwen4/qwen4_qsa_cache.h"
+#include "inference/qwen4/qwen4_weights.h"
+#include "inference/qwen3_5/engine.h"
 
 using namespace luisa;
 using namespace luisa::compute;

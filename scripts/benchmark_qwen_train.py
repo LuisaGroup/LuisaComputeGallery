@@ -588,7 +588,7 @@ def zero_overhead_gate(args: argparse.Namespace) -> int:
         print(json.dumps(item, indent=2))
         mandatory_ok &= item["passed"]
     print("\n=== L5.3 protected source audit ===")
-    proc = subprocess.run(["git", "diff", "--", "src/qwen/qwen", "src/qwen/example_qwen.cpp"],
+    proc = subprocess.run(["git", "diff", "--", "src/inference/qwen3_5", "src/inference/qwen3_5/example_qwen.cpp"],
                           cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     protected_passed = proc.returncode == 0 and not proc.stdout.strip()
     results["protected_sources"] = {"passed": protected_passed, "diff": proc.stdout}

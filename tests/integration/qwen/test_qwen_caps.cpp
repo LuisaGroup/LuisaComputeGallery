@@ -30,8 +30,8 @@
 
 #include "qwen_device_test_utils.h"
 
-#include "qwen/caps.h"
-#include "qwen/dsl_ops.h"
+#include "inference/common/backend_caps.h"
+#include "inference/common/kernels/dsl_ops.h"
 
 #include <luisa/backends/ext/vk_extension_ext.h>
 #include <luisa/runtime/context.h>

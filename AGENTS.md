@@ -107,6 +107,55 @@ The upload is a release *asset*: it is not part of the git history, and
 re-uploading the same name replaces the asset (`--clobber`). Both scripts use
 only `gh` and 7-Zip, so they work on Windows, Linux and macOS.
 
+## src/inference: the transformer inference stack
+
+The Qwen3.5-4B, Qwen4-35B-A3B and EmbeddingGemma-2 examples share one library:
+
+```
+src/inference/common/          lc-inference-common (static, no model deps)
+  status.h checked_math.h dtypes.h host_core.h   error contract, checked math,
+                                                 numeric codecs / packed weight ABI
+  backend_caps.h               device + DStorage + PinnedMemory capability probe
+  kv_cache_layout.h kv_cache_allocator.h         page-granular sparse/dense KV cache
+  read_only_buffer_manager.h   persistent + offloaded weight arenas
+  gguf.h gguf_bpe_tokenizer.h tokenizer_core.h detokenizer.h
+  sampling.h speculative.h command_batch.h cuda_graph_while.h pinned_staging.h
+  kernels/                     shared device kernels: dsl_ops (portable DSL),
+                               fallback_ops (CPU fallback), cuda_native_{gemm,attn,gdn}
+                               (NVRTC), vk_coopmat_{gemm,attn}, cuda_tile_gemm
+src/inference/qwen3_5/         lc-inference-qwen3_5 (+ train/ -> -train)
+src/inference/qwen4/           lc-inference-qwen4 (depends on lc-inference-common only)
+src/inference/embedding_mm/    lc-inference-embedding-mm
+```
+
+Rules that keep the graph acyclic and the ABI stable:
+
+- `lc-inference-common` depends on LuisaCompute modules only (plus `lc-tile` for
+  the opt-in CUDA Tile FP8 GEMM and `lc-yyjson` for the GGUF tokenizer). Nothing
+  under `src/inference/` may include a header of a model folder; a helper that
+  two models need belongs in `common/`.
+- Model namespaces: `luisa::qwen` (qwen3_5), `luisa::qwen4`, `luisa::embed_mm`;
+  everything in `common/` is `luisa::inference` (device kernels:
+  `luisa::inference::dsl`). `common/compat.h` re-exports the common symbols into
+  `luisa::qwen`, which is why the model code still spells `luisa::qwen::GgufReader`.
+- Include style: `#include "inference/common/<name>.h"`,
+  `"inference/common/kernels/<name>.h"`, `"inference/qwen3_5/<name>.h"`. The
+  `$SRC` and `$SRC/inference` roots are exported publicly by
+  `lc-inference-common`, so consumers never copy include paths by hand.
+- ABI-affecting defines are PUBLIC on the library that owns the type:
+  `QWEN4_ENABLE_BENCHMARK=1` (lc-inference-qwen4) and
+  `QWEN_TRAIN_ENABLE_PROFILE=1` (lc-inference-qwen3_5-train). Never re-declare
+  them in a test or a binary; link the library and inherit the value.
+- `scripts/gallery_targets.json` drives both build systems: nested groups
+  (`"inference/common"`) generate the `src/inference/{xmake.lua,CMakeLists.txt}`
+  aggregators automatically. After editing it run `python scripts/gen_build.py`
+  (`--check` in CI).
+- Tests: `tests/unit/inference/test_inference_common.cpp` links
+  `lc-inference-common` and nothing else, which is what proves the common layer
+  is independent; the model tests link `lc-inference-qwen3_5` /
+  `lc-inference-qwen4` / `lc-inference-embedding-mm`.
+
+
 ## Data inventory
 
 | path | used by |
@@ -290,13 +339,21 @@ it never mutates the caller or system environment. A machine-wide `CUDA_PATH`
 that still names an older toolkit therefore cannot mix nvJitLink into a CUDA
 13.5 Tile build. It is currently applied.
 
+luisa-xmake-fallback-swapchain-deps.patch gates lc-vulkan-swapchain (and the
+software luisa-fallback-rtx library) on lc_fallback_backend as well as
+lc_cuda_backend in src/backends/common/xmake.lua. lc-backend-fallback declares
+a dependency on lc-vulkan-swapchain, which used to be created only when
+lc_cuda_backend was on, so configuring a CPU-only fallback build
+(--lc_fallback_backend=true --lc_cuda_backend=false) failed with "unknown
+target(lc-vulkan-swapchain)". It is currently applied.
+
 Two operating limits of the native Tile route remain: (1) on Windows its
 temporary directory still needs an ASCII path or an ASCII short-path alias;
 (2) the toolkit rejects FP8 Tile types in PARTIAL (masked) tile loads below
 sm_90 ("the '__nv_fp8_e5m2' and '__nv_fp8_e4m3' types are not supported in tile
 code for architectures below sm_90"), so an FP8 Tile kernel whose weight tile
 has a ragged N only compiles from sm_90 up.
-`src/qwen/qwen/cuda_tile_gemm.cpp` probes the second fact at create time instead
+`src/inference/common/kernels/cuda_tile_gemm.cpp` probes the second fact at create time instead
 of assuming it. The user-facing Qwen option is `example_qwen --version dsl-fp8
 --cuda-tile-fp8` with `LUISA_CUDA_TILE_IR=1`; it is an opt-in experimental
 prefill path, measured slower than the default NVRTC GEMM on sm_89.

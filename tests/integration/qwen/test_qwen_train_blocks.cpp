@@ -4,7 +4,7 @@
 // requires_grad masking and QWEN_TRAIN_DISABLE on an explicit cuda/vk backend.
 #include "qwen_device_test_utils.h"
 
-#include "qwen/dsl_ops.h"
+#include "inference/common/kernels/dsl_ops.h"
 #include "train/trainer.h"
 
 #include <luisa/luisa-compute.h>

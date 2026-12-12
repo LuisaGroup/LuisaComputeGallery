@@ -22,7 +22,7 @@ Normal-mode timing is the CLI's request WALL time, not a pure GPU timer:
     normal-mode wall therefore includes backend-dependent batching and
     synchronization; never describe it as uniformly "asynchronous decode".
 
-Profile CSV semantics (from src/qwen/qwen/benchmark.{h,cpp}): every sampled
+Profile CSV semantics (from src/inference/common/command_batch.{h,cpp}): every sampled
 command is committed and SYNCHRONIZED individually; submit_sync_ms is a
 synchronized HOST-WALL interval (submit + full device sync + host overhead),
 NOT pure GPU time. Its sum (and every per-category share derived from it)
@@ -58,7 +58,7 @@ this order:
   2. --synthetic-prompt-len <P>  when the arm's ids ARE synthetic_prompt_ids(P)
                                  (every sweep arm): the CLI regenerates the
                                  exact same list with the same LCG constants
-                                 (src/qwen/qwen/prompt_ids.h);
+                                 (src/inference/qwen3_5/prompt_ids.h);
   3. --tokens-file <path>        otherwise (an explicit --tokens list that is
                                  too long): the ids are written to
                                  <run dir>/tokens_<arm>.txt immediately before

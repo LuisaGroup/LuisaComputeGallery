@@ -38,8 +38,8 @@
 
 #include <luisa/core/stl/vector.h>
 
-#include "qwen4/qwen4_dsl_ops.h"
-#include "qwen4/qwen4_mtp.h"
+#include "inference/qwen4/qwen4_dsl_ops.h"
+#include "inference/qwen4/qwen4_mtp.h"
 
 using namespace luisa;
 using namespace luisa::qwen4;

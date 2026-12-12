@@ -88,13 +88,13 @@
 #include <string>
 #include <string_view>
 
-#include "qwen/cuda_tile_gemm.h"
-#include "qwen/dsl_ops.h"
-#include "qwen/native_attn.h"
-#include "qwen/native_gdn.h"
-#include "qwen/vk_coopmat_attn.h"
-#include "qwen/native_gemm.h"
-#include "qwen/vk_coopmat_gemm.h"
+#include "inference/common/kernels/cuda_tile_gemm.h"
+#include "inference/common/kernels/dsl_ops.h"
+#include "inference/common/kernels/cuda_native_attn.h"
+#include "inference/common/kernels/cuda_native_gdn.h"
+#include "inference/common/kernels/vk_coopmat_attn.h"
+#include "inference/common/kernels/cuda_native_gemm.h"
+#include "inference/common/kernels/vk_coopmat_gemm.h"
 
 using namespace luisa;
 using namespace luisa::compute;

@@ -1,4 +1,5 @@
 /build
+/build_fallback
 /bin
 /.xmake
 /.vscode

@@ -6,7 +6,7 @@
 #include <luisa/core/clock.h>
 #include <luisa/dsl/sugar.h>
 
-#include "qwen/dsl_ops.h"
+#include "inference/common/kernels/dsl_ops.h"
 #include "train/kernels/kernels_act_bwd.h"
 #include "train/kernels/kernels_attn_bwd.h"
 #include "train/kernels/kernels_embed_bwd.h"

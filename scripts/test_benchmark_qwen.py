@@ -1700,7 +1700,7 @@ class GpuSamplingTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class GeneratorParityTests(unittest.TestCase):
-    """src/qwen/qwen/prompt_ids.h is the CLI's half of --synthetic-prompt-len.
+    """src/inference/qwen3_5/prompt_ids.h is the CLI's half of --synthetic-prompt-len.
 
     The constants are parsed from the header and the documented rule is applied
     in Python: if either half changes without the other, ids silently diverge
@@ -1709,7 +1709,7 @@ class GeneratorParityTests(unittest.TestCase):
     """
 
     HEADER = (Path(__file__).resolve().parent.parent
-              / "src" / "qwen" / "qwen" / "prompt_ids.h")
+              / "src" / "inference" / "qwen3_5" / "prompt_ids.h")
 
     def header_constants(self) -> dict:
         text = self.HEADER.read_text(encoding="utf-8")
