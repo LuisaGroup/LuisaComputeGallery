@@ -29,3 +29,11 @@ The headless test exercises flat and hashed page tables, negative-coordinate rea
 The reference image shows an example scalar field's allocated blocks, its domain, and the peak density in each block.
 
 ![Sparse block topology, domain and 22 operators](../images/luisa-voxel-22.jpg)
+
+## Operator illustrations
+
+The grid shows twenty core operators. Each panel pairs a schematic input with its result in a two-dimensional slice. A second plate shows block reduction and semi-Lagrangian transport.
+
+![Twenty core sparse voxel operators with paired input and result illustrations](../images/luisa-voxel-core-20.jpg)
+
+![Block reduction and semi-Lagrangian transport illustrations](../images/luisa-voxel-reduce-advect.jpg)
