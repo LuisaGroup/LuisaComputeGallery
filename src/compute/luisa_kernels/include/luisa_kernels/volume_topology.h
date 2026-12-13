@@ -117,19 +117,6 @@ public:
     std::vector<int32_t> active_bounds(luisa::compute::Stream &stream, const std::vector<uint32_t> &fields,
                                        float tolerance);
     void reframe(luisa::compute::Stream &stream, const int32_t shift_blocks[3], const int32_t size[3]);
-    // Pressure projection by conjugate gradients on the active blocks (p = 0 outside): solves laplacian(p) = div(u) on
-    // the face channels, subtracts grad(p) from them and stores p in the center channel `pressure`. Returns the
-    // iteration count. The host only combines the per-block dot products.
-    // goal >= 0：中心通道 goal 是目标散度（Gas Solver 的 expansion），解 laplacian(p) = div(u) - goal。
-    // open_box：Gas Solver 的开放盒边界（稠密 FFT 求解器的奇镜像）：包围盒外的幽灵体素 = -p，压力在盒面上为 0；
-    // 盒内未激活的块读 0。默认（false）是整个活跃区外 p = 0。
-    uint32_t project_cg(luisa::compute::Stream &stream, const uint32_t faces[3], uint32_t pressure, float tolerance,
-                        uint32_t max_iterations, int32_t goal = -1, bool open_box = false);
-    // Flow around a collider: voxels with sdf < 0 are solid, the rest of the active blocks is fluid with the background
-    // `velocity`; conjugate gradients with zero normal flow on the solid and p = 0 outside the active blocks. Writes the
-    // face channels (0 next to solid voxels) and the center channel `pressure`; returns the iteration count.
-    uint32_t potential_flow(luisa::compute::Stream &stream, uint32_t sdf, const uint32_t faces[3], uint32_t pressure,
-                            const float velocity[3], float tolerance, uint32_t max_iterations);
     // dst = correlation of src with a (2r+1)^3 weight cube (x fastest); reads outside the active blocks give the
     // background. src == dst replaces the channel.
     void convolve(luisa::compute::Stream &stream, uint32_t src, uint32_t dst, const std::vector<float> &weights,
@@ -152,30 +139,6 @@ public:
     void combine(luisa::compute::Stream &stream, uint32_t channel, const BlockVolume &a, uint32_t ca,
                  const BlockVolume &b, uint32_t cb, const std::vector<int32_t> &ia, const std::vector<int32_t> &ib,
                  uint32_t op, float blend, float missing, bool union_region);
-    // ---- Gas Solver 的逐体素阶段（docs/volume.md 9.1 第 4 项），公式和稠密求解器共用 gas_kernels.h ----
-    // cells = 通道号 (flame, temperature, density, goal divergence)，原地改写，只作用在活跃块里包围盒内的体素。
-    // time = (dt, dt / h, lifespan, cooling)，outputs = (temperature amount, heating, expansion, 0)，
-    // smoke = (rate, dissipation, start, end)，cop_flame = (cooling 或 -1, heat low, heat high, 0)，expansion_range = (low, high)。
-    void gas_burn(luisa::compute::Stream &stream, const uint32_t cells[4], const float time[4], const float outputs[4],
-                  const float smoke[4], const float cop_flame[4], const float expansion_range[2]);
-    // 把 src（四个通道，同一个体积里）合并进 cells：is_rate 为假取最大值，为真加 dt * src 并夹到 0；第四通道总是相加。
-    void gas_source(luisa::compute::Stream &stream, const uint32_t cells[4], const uint32_t src[4], float dt,
-                    bool is_rate, uint32_t mask = 15u);
-    // y 面通道 v 加上 dt * (buoyancy * T - weight * D)，T / D 取面两侧体素的平均（读到包围盒外按 temperature 通道的
-    // border，稠密求解器等价于 streak）。v 的有效下标 y 在 [lo, hi]。
-    void gas_buoyancy(luisa::compute::Stream &stream, uint32_t v, uint32_t temperature, uint32_t density, float dt,
-                      float buoyancy, float weight);
-    // ---- Gas Solver 的碰撞（docs/volume.md 9.1 第 5 项）。sdf 是一个中心通道（< 0 为固体），读到包围盒外按它的
-    // border（稠密求解器的夹取等价于 streak）。 ----
-    // 固体体素里 cells 的四个通道清零（稠密的 clear_solid_cells）。
-    void gas_clear_solids(luisa::compute::Stream &stream, const uint32_t cells[4], uint32_t sdf);
-    // 面通道 face（轴 axis）：面两侧任一体素是固体就置 0（稠密的 enforce_stationary_faces）。
-    void gas_wall_faces(luisa::compute::Stream &stream, uint32_t face, uint32_t axis, uint32_t sdf);
-    // Gas Solver 的 Advect 阶段（稠密 transport_scalars + transport_faces）：flame / temperature / density 和三套面速度
-    // 用 RK2（midpoint）或一阶回溯输运，goal divergence 通道不动。回溯越出包围盒的体素标量取 0（面速度按 streak）。
-    // dt_over_h = dt / h。读到活跃块外是背景 0，所以调用方要先 Dilate 够一个 CFL 步长。
-    void gas_advect(luisa::compute::Stream &stream, const uint32_t cells[4], const uint32_t faces[3], float dt_over_h,
-                    bool midpoint);
     // advect：v = sample(位置 - velocity * dt)，velocity 是三个通道（世界单位，体素边长 h）。
     void advect(luisa::compute::Stream &stream, uint32_t channel, const uint32_t velocity[3], float dt);
 

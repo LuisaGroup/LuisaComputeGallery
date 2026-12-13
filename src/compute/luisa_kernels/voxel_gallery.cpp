@@ -17,11 +17,18 @@ bool check_volume(compute::Device &device, compute::Stream &stream,
     volume.upload(stream, {-1, 0, 0}, {points_in_block});
     const std::vector<int32_t> points = {-8, 0, 0, -1, 0, 0, 0, 0, 0};
     const std::vector<float> expected = {2.0f, 2.0f, -1.0f};
-    return volume.read(stream, 0, points) == expected &&
-           volume.sample(stream, 0, {-7.5f, 0.5f, 0.5f}) == std::vector<float>{2.0f} &&
-           volume.add_blocks(stream, {0, 0, 0, 0, 0, 0}) == 1 &&
-           volume.prune(stream, 0.0f) == 1 &&
-           volume.read(stream, 0, points) == expected;
+    if (volume.read(stream, 0, points) != expected ||
+        volume.sample(stream, 0, {-7.5f, 0.5f, 0.5f}) != std::vector<float>{2.0f} ||
+        volume.add_blocks(stream, {0, 0, 0, 0, 0, 0}) != 1 ||
+        volume.prune(stream, 0.0f) != 1) {
+        return false;
+    }
+    const std::vector<float> expected_reduction{2.0f, 2.0f, 1024.0f};
+    if (volume.reduce_blocks(stream, 0) != expected_reduction) { return false; }
+    const uint32_t zero = volume.add_channel(stream, 0.0f);
+    const uint32_t velocity[] = {zero, zero, zero};
+    volume.advect(stream, 0, velocity, 0.1f);
+    return volume.read(stream, 0, points) == expected;
 }
 
 int main(int argc, char **argv) {
