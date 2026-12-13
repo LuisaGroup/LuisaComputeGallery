@@ -2,6 +2,8 @@
 -- Source of truth: scripts/gallery_targets.json
 -- Regenerate with: python scripts/gen_build.py
 
+gallery_example("example_luisa_noise_variants", {sources = {"luisa_kernels/noise_gallery.cpp"}, includes = {"$GROUP/luisa_kernels/include"}})
+gallery_example("example_luisa_sparse_voxel", {sources = {"luisa_kernels/voxel_gallery.cpp", "luisa_kernels/volume_topology.cpp", "luisa_kernels/volume_parallel.cpp"}, includes = {"$GROUP/luisa_kernels/include"}})
 gallery_example("example_helloworld", {sources = {"helloworld.cpp"}})
 -- xmake + cmake (examples/CMakeLists.txt line 150)
 gallery_example("example_bindless_mip", {sources = {"bindless_mip.cpp"}})
