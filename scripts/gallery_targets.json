@@ -752,6 +752,52 @@
       "dir": "compute",
       "targets": [
         {
+          "name": "example_luisa_noise_variants",
+          "kind": "binary",
+          "sources": [
+            "luisa_kernels/noise_gallery.cpp"
+          ],
+          "includes": [
+            "$GROUP/luisa_kernels/include"
+          ],
+          "deps": [],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "Samples 25 2D and 3D noise modes and writes noise-variants.bin.",
+          "headless": [],
+          "headless_skip": {
+            "dx": "unvalidated",
+            "vk": "unvalidated",
+            "metal": "unvalidated",
+            "hip": "unvalidated"
+          }
+        },
+        {
+          "name": "example_luisa_sparse_voxel",
+          "kind": "binary",
+          "sources": [
+            "luisa_kernels/voxel_gallery.cpp",
+            "luisa_kernels/volume_topology.cpp",
+            "luisa_kernels/volume_parallel.cpp"
+          ],
+          "includes": [
+            "$GROUP/luisa_kernels/include"
+          ],
+          "deps": [],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "Checks sparse reads and topology on flat and hashed page tables.",
+          "headless": [],
+          "headless_skip": {
+            "dx": "unvalidated",
+            "vk": "unvalidated",
+            "metal": "unvalidated",
+            "hip": "unvalidated"
+          }
+        },
+        {
           "name": "example_helloworld",
           "kind": "binary",
           "sources": [

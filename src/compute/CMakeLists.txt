@@ -2,6 +2,18 @@
 # Source of truth: scripts/gallery_targets.json
 # Regenerate with: python scripts/gen_build.py
 
+gallery_target(example_luisa_noise_variants
+    SOURCES "luisa_kernels/noise_gallery.cpp"
+    INCLUDES "$GROUP/luisa_kernels/include"
+    HEADLESS
+    SKIP_BACKENDS dx hip metal vk
+)
+gallery_target(example_luisa_sparse_voxel
+    SOURCES "luisa_kernels/voxel_gallery.cpp" "luisa_kernels/volume_topology.cpp" "luisa_kernels/volume_parallel.cpp"
+    INCLUDES "$GROUP/luisa_kernels/include"
+    HEADLESS
+    SKIP_BACKENDS dx hip metal vk
+)
 gallery_target(example_helloworld
     SOURCES "helloworld.cpp"
     MIRROR_AS_TEST
