@@ -2,6 +2,8 @@
 -- Source of truth: scripts/gallery_targets.json
 -- Regenerate with: python scripts/gen_build.py
 
+gallery_example("example_dynalink_noise", {sources = {"dynalink/noise_gallery.cpp"}, includes = {"$GROUP/dynalink/include"}})
+gallery_example("example_dynalink_voxel", {sources = {"dynalink/voxel_gallery.cpp", "dynalink/volume_topology.cpp", "dynalink/volume_parallel.cpp"}, includes = {"$GROUP/dynalink/include"}})
 gallery_example("example_helloworld", {sources = {"helloworld.cpp"}})
 -- xmake + cmake (examples/CMakeLists.txt line 150)
 gallery_example("example_bindless_mip", {sources = {"bindless_mip.cpp"}})

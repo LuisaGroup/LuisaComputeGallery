@@ -2,6 +2,18 @@
 # Source of truth: scripts/gallery_targets.json
 # Regenerate with: python scripts/gen_build.py
 
+gallery_target(example_dynalink_noise
+    SOURCES "dynalink/noise_gallery.cpp"
+    INCLUDES "$GROUP/dynalink/include"
+    HEADLESS
+    SKIP_BACKENDS dx hip metal vk
+)
+gallery_target(example_dynalink_voxel
+    SOURCES "dynalink/voxel_gallery.cpp" "dynalink/volume_topology.cpp" "dynalink/volume_parallel.cpp"
+    INCLUDES "$GROUP/dynalink/include"
+    HEADLESS
+    SKIP_BACKENDS dx hip metal vk
+)
 gallery_target(example_helloworld
     SOURCES "helloworld.cpp"
     MIRROR_AS_TEST

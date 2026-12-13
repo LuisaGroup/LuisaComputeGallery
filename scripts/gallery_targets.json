@@ -752,6 +752,52 @@
       "dir": "compute",
       "targets": [
         {
+          "name": "example_dynalink_noise",
+          "kind": "binary",
+          "sources": [
+            "dynalink/noise_gallery.cpp"
+          ],
+          "includes": [
+            "$GROUP/dynalink/include"
+          ],
+          "deps": [],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "Samples 25 2D and 3D noise modes and writes dynalink-noise.bin.",
+          "headless": [],
+          "headless_skip": {
+            "dx": "unvalidated",
+            "vk": "unvalidated",
+            "metal": "unvalidated",
+            "hip": "unvalidated"
+          }
+        },
+        {
+          "name": "example_dynalink_voxel",
+          "kind": "binary",
+          "sources": [
+            "dynalink/voxel_gallery.cpp",
+            "dynalink/volume_topology.cpp",
+            "dynalink/volume_parallel.cpp"
+          ],
+          "includes": [
+            "$GROUP/dynalink/include"
+          ],
+          "deps": [],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "Checks sparse reads and topology on flat and hashed page tables.",
+          "headless": [],
+          "headless_skip": {
+            "dx": "unvalidated",
+            "vk": "unvalidated",
+            "metal": "unvalidated",
+            "hip": "unvalidated"
+          }
+        },
+        {
           "name": "example_helloworld",
           "kind": "binary",
           "sources": [

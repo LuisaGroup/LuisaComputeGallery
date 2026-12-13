@@ -103,6 +103,8 @@ or one whose feature only exists on some backends, says so in the same cell.
 
 | Example | What it shows | Backends |
 |---|---|---|
+| [example_dynalink_noise](examples/example_dynalink_noise.md) | Samples 25 procedural noise modes in two and three dimensions using the LuisaCompute C++ DSL. | cuda, fallback |
+| [example_dynalink_voxel](examples/example_dynalink_voxel.md) | Exercises DynaLink's sparse 8 × 8 × 8 BlockVolume on LuisaCompute. | cuda, fallback |
 | [example_helloworld](examples/example_helloworld.md) | The smallest complete LuisaCompute program: one kernel writes a struct into a buffer and the host reads it back. | dx, vk, cuda |
 | [example_bindless_mip](examples/example_bindless_mip.md) | Reads and samples every mip level of one image through a bindless heap, and shows that both routes resolve the same texel. | dx, vk, cuda |
 | [example_async_copy_prefetch](examples/example_async_copy_prefetch.md) | Two-stage `cp.async` prefetch into shared memory, using the pipeline primitives instead of a barrier per tile. | cuda |
@@ -201,7 +203,7 @@ or one whose feature only exists on some backends, says so in the same cell.
 | rendering | 20 |
 | simulation | 6 |
 | gui | 6 |
-| compute | 12 |
+| compute | 14 |
 | tensor | 1 |
 | ml | 1 |
 | coro | 3 |
@@ -213,4 +215,4 @@ or one whose feature only exists on some backends, says so in the same cell.
 | ocr | 2 |
 | qwen | 2 |
 | ntc | 4 |
-| **total** | **67** |
+| **total** | **69** |
