@@ -8,7 +8,6 @@
 
 #include <luisa/luisa-compute.h>
 
-#include "luisa_kernels/gas_kernels.h"
 #include "luisa_kernels/volume_hash.h"
 
 namespace luisa_kernels {
@@ -265,35 +264,11 @@ struct BlockVolume::Impl {
     lc::Shader1D<FloatBuffer, FloatBuffer> reduce_step;
     lc::Shader1D<IntBuffer, FloatBuffer, IntBuffer, float, uint32_t> bounds_step;
     lc::Shader1D<IntBuffer, UIntBuffer, FloatBuffer, FloatBuffer, int3, int3, int3, float> reframe_step;
-    // 共轭梯度投影用：q = (6 p - sum of neighbours) / h^2（活跃块外读 0 = Dirichlet）；out = a u + b v；每块点积；面速度减压力梯度
-    lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, IntBuffer, uint32_t> laplace_step;
-    lc::Shader1D<FloatBuffer, FloatBuffer, FloatBuffer, float, float> lin_step;
-    lc::Shader1D<FloatBuffer, FloatBuffer, FloatBuffer> dot_step;
-    lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, FloatBuffer, IntBuffer, int, uint32_t> grad_sub_step;
-    // 势流：marker 通道 1 = 固体，0 = 流体，读到活跃块外 = -1（开放边界）
-    lc::Shader1D<FloatBuffer, FloatBuffer> solid_mark;
-    lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, IntBuffer, float3> pf_div_step;
-    lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, FloatBuffer, IntBuffer> pf_laplace_step;
-    lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, FloatBuffer, IntBuffer, int, float> pf_vel_step;
     // 三维卷积：out(p) = sum w[(z, y, x)] * in(p + (x - r, y - r, z - r))，权重 x 最快；读到活跃块外给背景
     lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, IntBuffer, float, FloatBuffer, int> convolve_step;
     // 中值：(2r+1)^3 邻域的中位数，r <= 2
     lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, IntBuffer, float, int> median_step;
     lc::Shader1D<DL_WHERE, IntBuffer, UIntBuffer> mark_missing;
-    lc::Shader1D<DL_WHERE, IntBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, lc::float4, lc::float4,
-                 lc::float4, lc::float4, lc::float2>
-        gas_burn_step;
-    lc::Shader1D<DL_WHERE, IntBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer,
-                 FloatBuffer, FloatBuffer, float, uint32_t, uint32_t>
-        gas_source_step;
-    lc::Shader1D<DL_WHERE, IntBuffer, FloatBuffer, FloatBuffer, FloatBuffer, float, float, float, float, float>
-        gas_buoyancy_step;
-    lc::Shader1D<DL_WHERE, IntBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer> gas_solid_step;
-    lc::Shader1D<DL_WHERE, IntBuffer, FloatBuffer, FloatBuffer, float, int> gas_wall_step;
-    lc::Shader1D<DL_WHERE, IntBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer,
-                 FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer,
-                 float, uint32_t>
-        gas_advect_step;
     lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, FloatBuffer, IntBuffer, float, float>
         advect_step;
     lc::Shader1D<DL_WHERE, FloatBuffer, FloatBuffer, FloatBuffer, float, float, float, FloatBuffer, IntBuffer>
@@ -325,151 +300,6 @@ struct BlockVolume::Impl {
             flag.write(i, lc::select(0u, 1u, find_slot(w, b) < 0));
         };
         mark_missing = device.compile(missing_kernel);
-
-        lc::Kernel1D burn_kernel = [](DL_WHERE_ARGS, lc::BufferInt blk, lc::BufferFloat f, lc::BufferFloat t,
-                                      lc::BufferFloat d, lc::BufferFloat g, lc::Float4 time, lc::Float4 outputs,
-                                      lc::Float4 smoke, lc::Float4 cop, lc::Float2 range) {
-            DL_WHERE_MAKE;
-            (void)none;
-            lc::UInt v = lc::dispatch_id().x;
-            $if (inside(w, voxel_of(blk, v))) {
-                lc::Float4 r = gas::burn_cell(lc::make_float4(f.read(v), t.read(v), d.read(v), g.read(v)), time,
-                                              outputs, smoke, cop, range);
-                f.write(v, r.x); t.write(v, r.y); d.write(v, r.z); g.write(v, r.w);
-            };
-        };
-        gas_burn_step = device.compile(burn_kernel);
-
-        lc::Kernel1D source_kernel = [](DL_WHERE_ARGS, lc::BufferInt blk, lc::BufferFloat f, lc::BufferFloat t,
-                                        lc::BufferFloat d, lc::BufferFloat g, lc::BufferFloat sf, lc::BufferFloat st,
-                                        lc::BufferFloat sd, lc::BufferFloat sg, lc::Float dt, lc::UInt is_rate, lc::UInt mask) {
-            DL_WHERE_MAKE;
-            (void)none;
-            lc::UInt v = lc::dispatch_id().x;
-            $if (inside(w, voxel_of(blk, v))) {
-                lc::Float4 r = gas::merge_cell(lc::make_float4(f.read(v), t.read(v), d.read(v), g.read(v)),
-                                               lc::make_float4(sf.read(v), st.read(v), sd.read(v), sg.read(v)), dt,
-                                               is_rate != 0u);
-                $if ((mask & 1u) != 0u) { f.write(v, r.x); };
-                $if ((mask & 2u) != 0u) { t.write(v, r.y); };
-                $if ((mask & 4u) != 0u) { d.write(v, r.z); };
-                $if ((mask & 8u) != 0u) { g.write(v, r.w); };
-            };
-        };
-        gas_source_step = device.compile(source_kernel);
-
-        lc::Kernel1D buoyancy_kernel = [](DL_WHERE_ARGS, lc::BufferInt blk, lc::BufferFloat vel, lc::BufferFloat t,
-                                          lc::BufferFloat d, lc::Float bgt, lc::Float bgd, lc::Float dt,
-                                          lc::Float buoy, lc::Float weight) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Int3 below = p - lc::make_int3(0, 1, 0);
-            // a y face is valid for y in [lo, hi] (one more than the cells), x and z inside the box
-            lc::Bool valid = w.bounded == 0u | (p.x >= w.blo.x & p.x < w.bhi.x & p.y >= w.blo.y & p.y <= w.bhi.y &
-                                                p.z >= w.blo.z & p.z < w.bhi.z);
-            $if (valid) {
-                lc::Float tt = 0.5f * (read_value(t, w, bgt, none, home_slot, home_block, below) +
-                                       read_value(t, w, bgt, none, home_slot, home_block, p));
-                lc::Float dd = 0.5f * (read_value(d, w, bgd, none, home_slot, home_block, below) +
-                                       read_value(d, w, bgd, none, home_slot, home_block, p));
-                vel.write(v, vel.read(v) + gas::buoyancy_delta(tt, dd, lc::make_float3(dt, buoy, weight)));
-            };
-        };
-        gas_buoyancy_step = device.compile(buoyancy_kernel);
-
-        lc::Kernel1D gas_solid_kernel = [](DL_WHERE_ARGS, lc::BufferInt blk, lc::BufferFloat f, lc::BufferFloat t,
-                                           lc::BufferFloat d, lc::BufferFloat g, lc::BufferFloat sdf) {
-            DL_WHERE_MAKE;
-            (void)none;
-            lc::UInt v = lc::dispatch_id().x;
-            $if (inside(w, voxel_of(blk, v)) & (sdf.read(v) < 0.0f)) {
-                f.write(v, 0.0f); t.write(v, 0.0f); d.write(v, 0.0f); g.write(v, 0.0f);
-            };
-        };
-        gas_solid_step = device.compile(gas_solid_kernel);
-
-        lc::Kernel1D wall_kernel = [](DL_WHERE_ARGS, lc::BufferInt blk, lc::BufferFloat face, lc::BufferFloat sdf,
-                                      lc::Float bgs, lc::Int axis) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Int3 e = lc::make_int3(lc::cast<int>(axis == 0), lc::cast<int>(axis == 1), lc::cast<int>(axis == 2));
-            // a face of this axis is valid for index in [lo, hi] along the axis, inside the box on the others
-            lc::Int3 ext = lc::make_int3(w.bhi) - w.blo;
-            lc::Int3 rel = p - w.blo;
-            lc::Int3 lim = ext - 1 + e;
-            lc::Bool valid = w.bounded == 0u | (lc::all(rel >= 0) & lc::all(rel <= lim));
-            $if (valid) {
-                $if ((read_value(sdf, w, bgs, none, home_slot, home_block, p - e) < 0.0f) |
-                     (read_value(sdf, w, bgs, none, home_slot, home_block, p) < 0.0f)) {
-                    face.write(v, 0.0f);
-                };
-            };
-        };
-        gas_wall_step = device.compile(wall_kernel);
-
-        lc::Kernel1D gas_advect_kernel = [](DL_WHERE_ARGS, lc::BufferInt blk, lc::BufferFloat f, lc::BufferFloat t,
-                                            lc::BufferFloat d, lc::BufferFloat g, lc::BufferFloat u, lc::BufferFloat vv,
-                                            lc::BufferFloat ww, lc::BufferFloat of, lc::BufferFloat ot,
-                                            lc::BufferFloat od, lc::BufferFloat og, lc::BufferFloat ou,
-                                            lc::BufferFloat ov, lc::BufferFloat ow, lc::Float dth, lc::UInt midpoint) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int none_slot = -1; lc::Int3 none_block = lc::make_int3(0, 0, 0);
-            lc::Float zero = 0.f;
-            lc::Int ax = 0, ay = 1, az = 2;
-            auto vel_at = [&](lc::Float3 q) {
-                return lc::make_float3(sample_value(u, w, zero, ax, none_slot, none_block, q),
-                                       sample_value(vv, w, zero, ay, none_slot, none_block, q),
-                                       sample_value(ww, w, zero, az, none_slot, none_block, q));
-            };
-            auto backtrace = [&](lc::Float3 q) {
-                lc::Float3 vel = vel_at(q);
-                $if (midpoint != 0u) { vel = vel_at(q - (0.5f * dth) * vel); };
-                return q - dth * vel;
-            };
-            lc::Float nf = f.read(v), nt = t.read(v), nd = d.read(v);
-            lc::Float nu = u.read(v), nv = vv.read(v), nw = ww.read(v);
-            lc::Int3 ext = w.bhi - w.blo;
-            lc::Int3 rel = p - w.blo;
-            // One loop body for the cell (task 0) and the three faces (tasks 1..3): a single copy of the
-            // backtrace keeps the kernel small enough for the CUDA compiler.
-            $for (task, 0u, 4u) {
-                lc::Float3 off = lc::make_float3(0.5f, 0.5f, 0.5f) -
-                                 0.5f * lc::make_float3(lc::cast<float>(task == 1u), lc::cast<float>(task == 2u),
-                                                        lc::cast<float>(task == 3u));
-                lc::Int3 e = lc::make_int3(lc::cast<int>(task == 1u), lc::cast<int>(task == 2u),
-                                           lc::cast<int>(task == 3u));
-                lc::Bool ok = lc::select(w.bounded == 0u | (lc::all(rel >= 0) & lc::all(rel <= ext - 1 + e)),
-                                         inside(w, p), task == 0u);
-                $if (ok) {
-                    lc::Float3 old = backtrace(lc::make_float3(p) + off);
-                    $if (task == 0u) {
-                        nf = sample_value(f, w, zero, none, none_slot, none_block, old);
-                        nt = sample_value(t, w, zero, none, none_slot, none_block, old);
-                        nd = sample_value(d, w, zero, none, none_slot, none_block, old);
-                        $if (lc::any(old < lc::make_float3(w.blo)) | lc::any(old > lc::make_float3(w.bhi))) {
-                            nf = 0.f; nt = 0.f; nd = 0.f;
-                        };
-                    } $elif (task == 1u) {
-                        nu = sample_value(u, w, zero, ax, none_slot, none_block, old);
-                    } $elif (task == 2u) {
-                        nv = sample_value(vv, w, zero, ay, none_slot, none_block, old);
-                    } $else {
-                        nw = sample_value(ww, w, zero, az, none_slot, none_block, old);
-                    };
-                };
-            };
-            of.write(v, nf); ot.write(v, nt); od.write(v, nd); og.write(v, g.read(v));
-            ou.write(v, nu); ov.write(v, nv); ow.write(v, nw);
-        };
-        gas_advect_step = device.compile(gas_advect_kernel);
 
         lc::Kernel1D read_kernel = [](DL_WHERE_ARGS, lc::BufferFloat ch, lc::Float bg, lc::Int axis, lc::BufferInt pts,
                                       lc::BufferFloat out) {
@@ -551,116 +381,6 @@ struct BlockVolume::Impl {
             out.write(v, sum);
         };
         convolve_step = device.compile(convolve_kernel);
-        lc::Kernel1D solid_kernel = [](lc::BufferFloat sdf, lc::BufferFloat mark) {
-            auto i = lc::dispatch_id().x;
-            mark.write(i, lc::ite(sdf.read(i) < 0.f, 1.f, 0.f));
-        };
-        solid_mark = device.compile(solid_kernel);
-        lc::Kernel1D pf_div_kernel = [](DL_WHERE_ARGS, lc::BufferFloat mark, lc::BufferFloat out, lc::BufferInt blk,
-                                        lc::Float3 bgv) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Float div = 0.f;
-            for (int axis = 0; axis < 3; ++axis) {
-                lc::Int3 e = lc::make_int3(axis == 0 ? 1 : 0, axis == 1 ? 1 : 0, axis == 2 ? 1 : 0);
-                lc::Float up = read_value(mark, w, -1.f, none, home_slot, home_block, p + e);
-                lc::Float lo = read_value(mark, w, -1.f, none, home_slot, home_block, p - e);
-                lc::Float comp = axis == 0 ? bgv.x : (axis == 1 ? bgv.y : bgv.z);
-                div += (lc::ite(up > 0.5f, 0.f, comp) - lc::ite(lo > 0.5f, 0.f, comp)) / w.h;
-            }
-            out.write(v, lc::ite(mark.read(v) < 0.5f, div, 0.f));
-        };
-        pf_div_step = device.compile(pf_div_kernel);
-        lc::Kernel1D pf_laplace_kernel = [](DL_WHERE_ARGS, lc::BufferFloat mark, lc::BufferFloat x, lc::BufferFloat out,
-                                            lc::BufferInt blk) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Float c = x.read(v);
-            lc::Float q = 0.f;
-            for (int axis = 0; axis < 3; ++axis)
-                for (int side = -1; side <= 1; side += 2) {
-                    lc::Int3 e = lc::make_int3(axis == 0 ? side : 0, axis == 1 ? side : 0, axis == 2 ? side : 0);
-                    lc::Float m = read_value(mark, w, -1.f, none, home_slot, home_block, p + e);
-                    lc::Float nb = read_value(x, w, 0.f, none, home_slot, home_block, p + e);
-                    // solid: nothing; open (outside): p - 0; fluid: p - nb
-                    q += lc::ite(m > 0.5f, 0.f, c - lc::ite(m < -0.5f, 0.f, nb));
-                }
-            out.write(v, lc::ite(mark.read(v) < 0.5f, q / (w.h * w.h), 0.f));
-        };
-        pf_laplace_step = device.compile(pf_laplace_kernel);
-        lc::Kernel1D pf_vel_kernel = [](DL_WHERE_ARGS, lc::BufferFloat mark, lc::BufferFloat x, lc::BufferFloat out,
-                                        lc::BufferInt blk, lc::Int axis, lc::Float bgv) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Int3 e = lc::make_int3(lc::select(0, 1, axis == 0), lc::select(0, 1, axis == 1), lc::select(0, 1, axis == 2));
-            lc::Float lo_mark = read_value(mark, w, -1.f, none, home_slot, home_block, p - e);
-            lc::Float lo_x = read_value(x, w, 0.f, none, home_slot, home_block, p - e);
-            lc::Float lo_p = lc::ite(lo_mark < -0.5f, 0.f, lo_x);                   // outside: p = 0
-            lc::Bool open_face = (mark.read(v) < 0.5f) & (lo_mark < 0.5f);
-            out.write(v, lc::ite(open_face, bgv - (x.read(v) - lo_p) / w.h, 0.f));
-        };
-        pf_vel_step = device.compile(pf_vel_kernel);
-        // mirror != 0（Gas Solver 的开放盒，稠密求解器的奇镜像）：包围盒外的邻居读成 -x(自己)，即压力在盒面上为 0；
-        // 盒内但未激活的块仍读 0。包围盒外的体素不属于未知数，输出 0。
-        lc::Kernel1D laplace_kernel = [](DL_WHERE_ARGS, lc::BufferFloat x, lc::BufferFloat out, lc::BufferInt blk,
-                                         lc::UInt mirror) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Float me = x.read(v);
-            lc::Float sum = 0.f;
-            for (int axis = 0; axis < 3; ++axis) {
-                lc::Int3 e = lc::make_int3(axis == 0 ? 1 : 0, axis == 1 ? 1 : 0, axis == 2 ? 1 : 0);
-                lc::Float up = read_value(x, w, 0.f, none, home_slot, home_block, p + e);
-                lc::Float dn = read_value(x, w, 0.f, none, home_slot, home_block, p - e);
-                $if ((mirror != 0u) & !inside(w, p + e)) { up = -me; };
-                $if ((mirror != 0u) & !inside(w, p - e)) { dn = -me; };
-                sum += up + dn;
-            }
-            lc::Float r = (6.f * me - sum) / (w.h * w.h);
-            $if ((mirror != 0u) & !inside(w, p)) { r = 0.f; };
-            out.write(v, r);
-        };
-        laplace_step = device.compile(laplace_kernel);
-        lc::Kernel1D lin_kernel = [](lc::BufferFloat u, lc::BufferFloat v, lc::BufferFloat out, lc::Float a, lc::Float b) {
-            auto i = lc::dispatch_id().x;
-            out.write(i, a * u.read(i) + b * v.read(i));
-        };
-        lin_step = device.compile(lin_kernel);
-        lc::Kernel1D dot_kernel = [](lc::BufferFloat u, lc::BufferFloat v, lc::BufferFloat out) {
-            auto b = lc::dispatch_id().x;
-            lc::Float sum = 0.f;
-            $for (k, 0u, 512u) { sum += u.read(b * 512u + k) * v.read(b * 512u + k); };
-            out.write(b, sum);
-        };
-        dot_step = device.compile(dot_kernel);
-        lc::Kernel1D grad_sub_kernel = [](DL_WHERE_ARGS, lc::BufferFloat face, lc::BufferFloat x, lc::BufferFloat out,
-                                          lc::BufferInt blk, lc::Int axis, lc::UInt mirror) {
-            DL_WHERE_MAKE;
-            lc::UInt v = lc::dispatch_id().x;
-            lc::Int3 p = voxel_of(blk, v);
-            lc::Int home_slot = lc::cast<int>(v / bv);
-            lc::Int3 home_block = p >> 3;
-            lc::Int3 e = lc::make_int3(lc::select(0, 1, axis == 0), lc::select(0, 1, axis == 1), lc::select(0, 1, axis == 2));
-            lc::Float lower = read_value(x, w, 0.f, none, home_slot, home_block, p - e);
-            lc::Float here = x.read(v);
-            // odd mirror at the box walls: the ghost cell next to a wall face holds minus the cell inside
-            $if ((mirror != 0u) & !inside(w, p - e)) { lower = -here; };
-            $if ((mirror != 0u) & !inside(w, p)) { here = -lower; };
-            out.write(v, face.read(v) - (here - lower) / w.h);
-        };
-        grad_sub_step = device.compile(grad_sub_kernel);
         lc::Kernel1D reduce_kernel = [](lc::BufferFloat in, lc::BufferFloat out) {
             auto b = lc::dispatch_id().x;
             lc::Float lo = in.read(b * 512u), hi = lo, sum = 0.f;
@@ -1554,7 +1274,7 @@ void BlockVolume::export_dense4(lc::Stream &stream, uint32_t channel, lc::Buffer
 uint32_t BlockVolume::add_blocks(lc::Stream &stream, const std::vector<int32_t> &coords) {
     auto &s = *impl_;
     if (coords.size() % 3u != 0u) throw std::invalid_argument("coords must hold x, y, z triples");
-    // 主机侧去重（候选只有发射源那一小撮）；扁平页表同时检查范围，并记下页表下标。
+    // 主机侧去重；扁平页表同时检查范围，并记下页表下标。
     std::vector<std::array<int32_t, 3>> cand;
     for (size_t i = 0; i < coords.size(); i += 3u) cand.push_back({coords[i], coords[i + 1], coords[i + 2]});
     std::sort(cand.begin(), cand.end(), [](auto &a, auto &b) {
@@ -2022,119 +1742,6 @@ std::vector<float> BlockVolume::reduce_blocks(lc::Stream &stream, uint32_t chann
     return host;
 }
 
-namespace {
-double dot_blocks(lc::Stream &stream, lc::Device &device, lc::Shader1D<FloatBuffer, FloatBuffer, FloatBuffer> &dot,
-                  const FloatBuffer &u, const FloatBuffer &v, uint32_t n) {
-    auto part = device.create_buffer<float>(n);
-    std::vector<float> host(n);
-    stream << dot(u, v, part).dispatch(n) << part.copy_to(host.data()) << lc::synchronize();
-    double total = 0.0;
-    for (float f : host) total += f;
-    return total;
-}
-}  // namespace
-
-uint32_t BlockVolume::project_cg(lc::Stream &stream, const uint32_t faces[3], uint32_t pressure, float tolerance,
-                                 uint32_t max_iterations, int32_t goal, bool open_box) {
-    auto &s = *impl_;
-    for (int a = 0; a < 3; ++a)
-        if (s.axes.at(faces[a]) != a) throw std::invalid_argument("face channels must have axes 0, 1, 2");
-    s.channels.at(pressure);
-    if (s.n == 0u) return 0u;
-    const auto size = s.n * bv;
-    auto &dev = s.device;
-    if (goal >= 0) s.channels.at(uint32_t(goal));
-    const uint32_t mirror = open_box ? 1u : 0u;
-    auto rhs = s.take(size);
-    stream << s.fill(rhs, 0u, 0.f).dispatch(size)   // voxels outside the bounds keep 0
-           << s.with_where(s.divergence_step, faces[0], s.channels[faces[0]], s.channels[faces[1]], s.channels[faces[2]],
-                           s.backgrounds[faces[0]], s.backgrounds[faces[1]], s.backgrounds[faces[2]], rhs, s.blocks)
-                  .dispatch(size);
-    if (goal >= 0) {   // lap p = div(u) - goal (the dense solver's expansion term)
-        auto adjusted = s.take(size);
-        stream << s.lin_step(rhs, s.channels[uint32_t(goal)], adjusted, 1.f, -1.f).dispatch(size);
-        std::swap(rhs, adjusted);
-        s.pool.push_back(std::move(adjusted));
-    }
-    auto x = dev.create_buffer<float>(size), r = dev.create_buffer<float>(size), d = dev.create_buffer<float>(size);
-    auto ap = dev.create_buffer<float>(size), tmp = dev.create_buffer<float>(size);
-    stream << s.lin_step(rhs, rhs, r, -1.f, 0.f).dispatch(size)        // r = b = -div
-           << s.lin_step(r, r, d, 1.f, 0.f).dispatch(size)             // d = r
-           << s.lin_step(r, r, x, 0.f, 0.f).dispatch(size);            // x = 0
-    double rs = dot_blocks(stream, dev, s.dot_step, r, r, s.n);
-    const double target = double(tolerance) * double(tolerance) * std::max(rs, 1e-300);
-    uint32_t it = 0;
-    for (; it < max_iterations && rs > target; ++it) {
-        stream << s.with_where(s.laplace_step, pressure, d, tmp, s.blocks, mirror).dispatch(size);
-        stream << s.lin_step(tmp, tmp, ap, 1.f, 0.f).dispatch(size);     // ap = -laplacian(d) (positive definite)
-        const double dap = dot_blocks(stream, dev, s.dot_step, d, ap, s.n);
-        const float alpha = float(rs / std::max(dap, 1e-300));
-        stream << s.lin_step(x, d, tmp, 1.f, alpha).dispatch(size);
-        std::swap(x, tmp);
-        stream << s.lin_step(r, ap, tmp, 1.f, -alpha).dispatch(size);
-        std::swap(r, tmp);
-        const double rs_new = dot_blocks(stream, dev, s.dot_step, r, r, s.n);
-        const float beta = float(rs_new / rs);
-        stream << s.lin_step(r, d, tmp, 1.f, beta).dispatch(size);
-        std::swap(d, tmp);
-        rs = rs_new;
-    }
-    FloatBuffer out[3] = {s.take(size), s.take(size), s.take(size)};
-    for (int a = 0; a < 3; ++a)
-        stream << s.with_where(s.grad_sub_step, faces[a], s.channels[faces[a]], x, out[a], s.blocks, a, mirror)
-                      .dispatch(size);
-    stream << lc::synchronize();   // the kernels still read the old face buffers: only now may they be replaced
-    for (int a = 0; a < 3; ++a) s.put(s.channels[faces[a]], std::move(out[a]));
-    s.put(s.channels[pressure], std::move(x));
-    return it;
-}
-
-uint32_t BlockVolume::potential_flow(lc::Stream &stream, uint32_t sdf, const uint32_t faces[3], uint32_t pressure,
-                                     const float velocity[3], float tolerance, uint32_t max_iterations) {
-    auto &s = *impl_;
-    for (int a = 0; a < 3; ++a)
-        if (s.axes.at(faces[a]) != a) throw std::invalid_argument("face channels must have axes 0, 1, 2");
-    s.channels.at(sdf);
-    s.channels.at(pressure);
-    if (s.n == 0u) return 0u;
-    const auto size = s.n * bv;
-    auto &dev = s.device;
-    auto mark = dev.create_buffer<float>(size);
-    auto rhs = dev.create_buffer<float>(size);
-    stream << s.solid_mark(s.channels[sdf], mark).dispatch(size)
-           << s.with_where(s.pf_div_step, pressure, mark, rhs, s.blocks,
-                           luisa::make_float3(velocity[0], velocity[1], velocity[2])).dispatch(size);
-    auto x = dev.create_buffer<float>(size), r = dev.create_buffer<float>(size), d = dev.create_buffer<float>(size);
-    auto ap = dev.create_buffer<float>(size), tmp = dev.create_buffer<float>(size);
-    stream << s.lin_step(rhs, rhs, r, -1.f, 0.f).dispatch(size) << s.lin_step(r, r, d, 1.f, 0.f).dispatch(size)
-           << s.lin_step(r, r, x, 0.f, 0.f).dispatch(size);
-    double rs = dot_blocks(stream, dev, s.dot_step, r, r, s.n);
-    const double target = double(tolerance) * double(tolerance) * std::max(rs, 1e-300);
-    uint32_t it = 0;
-    for (; it < max_iterations && rs > target; ++it) {
-        stream << s.with_where(s.pf_laplace_step, pressure, mark, d, tmp, s.blocks).dispatch(size);
-        stream << s.lin_step(tmp, tmp, ap, 1.f, 0.f).dispatch(size);
-        const double dap = dot_blocks(stream, dev, s.dot_step, d, ap, s.n);
-        const float alpha = float(rs / std::max(dap, 1e-300));
-        stream << s.lin_step(x, d, tmp, 1.f, alpha).dispatch(size);
-        std::swap(x, tmp);
-        stream << s.lin_step(r, ap, tmp, 1.f, -alpha).dispatch(size);
-        std::swap(r, tmp);
-        const double rs_new = dot_blocks(stream, dev, s.dot_step, r, r, s.n);
-        const float beta = float(rs_new / rs);
-        stream << s.lin_step(r, d, tmp, 1.f, beta).dispatch(size);
-        std::swap(d, tmp);
-        rs = rs_new;
-    }
-    FloatBuffer out[3] = {s.take(size), s.take(size), s.take(size)};
-    for (int a = 0; a < 3; ++a)
-        stream << s.with_where(s.pf_vel_step, faces[a], mark, x, out[a], s.blocks, a, velocity[a]).dispatch(size);
-    stream << lc::synchronize();   // the kernels still read the old buffers: replace them only after
-    for (int a = 0; a < 3; ++a) s.put(s.channels[faces[a]], std::move(out[a]));
-    s.put(s.channels[pressure], std::move(x));
-    return it;
-}
-
 void BlockVolume::convolve(lc::Stream &stream, uint32_t src, uint32_t dst, const std::vector<float> &weights,
                            uint32_t radius) {
     auto &s = *impl_;
@@ -2164,92 +1771,6 @@ void BlockVolume::median(lc::Stream &stream, uint32_t channel, uint32_t radius) 
                   .dispatch(s.n * bv)
            << lc::synchronize();
     s.put(s.channels[channel], std::move(out));
-}
-
-void BlockVolume::gas_burn(lc::Stream &stream, const uint32_t cells[4], const float time[4], const float outputs[4],
-                           const float smoke[4], const float cop_flame[4], const float expansion_range[2]) {
-    auto &s = *impl_;
-    for (int a = 0; a < 4; ++a) s.channels.at(cells[a]);
-    if (s.n == 0u) return;
-    auto f4 = [](const float *p) { return luisa::make_float4(p[0], p[1], p[2], p[3]); };
-    stream << s.with_where(s.gas_burn_step, cells[0], s.blocks, s.channels[cells[0]], s.channels[cells[1]],
-                           s.channels[cells[2]], s.channels[cells[3]], f4(time), f4(outputs), f4(smoke), f4(cop_flame),
-                           luisa::make_float2(expansion_range[0], expansion_range[1]))
-                  .dispatch(s.n * bv)
-           << lc::synchronize();
-}
-
-void BlockVolume::gas_source(lc::Stream &stream, const uint32_t cells[4], const uint32_t src[4], float dt,
-                             bool is_rate, uint32_t mask) {
-    auto &s = *impl_;
-    for (int a = 0; a < 4; ++a) {
-        s.channels.at(cells[a]);
-        s.channels.at(src[a]);
-    }
-    if (s.n == 0u) return;
-    stream << s.with_where(s.gas_source_step, cells[0], s.blocks, s.channels[cells[0]], s.channels[cells[1]],
-                           s.channels[cells[2]], s.channels[cells[3]], s.channels[src[0]], s.channels[src[1]],
-                           s.channels[src[2]], s.channels[src[3]], dt, is_rate ? 1u : 0u, mask)
-                  .dispatch(s.n * bv)
-           << lc::synchronize();
-}
-
-void BlockVolume::gas_buoyancy(lc::Stream &stream, uint32_t v, uint32_t temperature, uint32_t density, float dt,
-                               float buoyancy, float weight) {
-    auto &s = *impl_;
-    s.channels.at(v);
-    s.channels.at(temperature);
-    s.channels.at(density);
-    if (s.n == 0u) return;
-    stream << s.with_where(s.gas_buoyancy_step, temperature, s.blocks, s.channels[v], s.channels[temperature],
-                           s.channels[density], s.backgrounds[temperature], s.backgrounds[density], dt, buoyancy,
-                           weight)
-                  .dispatch(s.n * bv)
-           << lc::synchronize();
-}
-
-void BlockVolume::gas_clear_solids(lc::Stream &stream, const uint32_t cells[4], uint32_t sdf) {
-    auto &s = *impl_;
-    for (int a = 0; a < 4; ++a) s.channels.at(cells[a]);
-    s.channels.at(sdf);
-    if (s.n == 0u) return;
-    stream << s.with_where(s.gas_solid_step, sdf, s.blocks, s.channels[cells[0]], s.channels[cells[1]],
-                           s.channels[cells[2]], s.channels[cells[3]], s.channels[sdf])
-                  .dispatch(s.n * bv)
-           << lc::synchronize();
-}
-
-void BlockVolume::gas_wall_faces(lc::Stream &stream, uint32_t face, uint32_t axis, uint32_t sdf) {
-    auto &s = *impl_;
-    s.channels.at(face);
-    s.channels.at(sdf);
-    if (axis > 2u) throw std::invalid_argument("axis must be 0, 1 or 2");
-    if (s.n == 0u) return;
-    stream << s.with_where(s.gas_wall_step, sdf, s.blocks, s.channels[face], s.channels[sdf], s.backgrounds[sdf],
-                           int(axis))
-                  .dispatch(s.n * bv)
-           << lc::synchronize();
-}
-
-void BlockVolume::gas_advect(lc::Stream &stream, const uint32_t cells[4], const uint32_t faces[3], float dt_over_h,
-                             bool midpoint) {
-    auto &s = *impl_;
-    for (int a = 0; a < 4; ++a) s.channels.at(cells[a]);
-    for (int a = 0; a < 3; ++a) {
-        s.channels.at(faces[a]);
-        if (s.axes.at(faces[a]) != a) throw std::invalid_argument("face channels must have axes 0, 1, 2");
-    }
-    if (s.n == 0u) return;
-    const uint32_t size = s.n * bv;
-    FloatBuffer out[7] = {s.take(size), s.take(size), s.take(size), s.take(size), s.take(size), s.take(size), s.take(size)};
-    stream << s.with_where(s.gas_advect_step, cells[0], s.blocks, s.channels[cells[0]], s.channels[cells[1]],
-                           s.channels[cells[2]], s.channels[cells[3]], s.channels[faces[0]], s.channels[faces[1]],
-                           s.channels[faces[2]], out[0], out[1], out[2], out[3], out[4], out[5], out[6], dt_over_h,
-                           midpoint ? 1u : 0u)
-                  .dispatch(size)
-           << lc::synchronize();
-    for (int a = 0; a < 4; ++a) s.put(s.channels[cells[a]], std::move(out[a]));
-    for (int a = 0; a < 3; ++a) s.put(s.channels[faces[a]], std::move(out[4 + a]));
 }
 
 void BlockVolume::advect(lc::Stream &stream, uint32_t channel, const uint32_t velocity[3], float dt) {
