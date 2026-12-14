@@ -543,6 +543,40 @@
             "--frames",
             "1"
           ]
+        },
+        {
+          "name": "example_eulerian_grid",
+          "kind": "binary",
+          "sources": [
+            "eulerian_grid/main.cpp",
+            "eulerian_grid/grid2d.cpp",
+            "eulerian_grid/ca2d.cpp",
+            "eulerian_grid/grid3d.cpp",
+            "eulerian_grid/raymarch.cpp",
+            "eulerian_grid/ui.cpp",
+            "eulerian_grid/options.h",
+            "eulerian_grid/validation.h",
+            "eulerian_grid/common_dsl.h",
+            "eulerian_grid/grid2d.h",
+            "eulerian_grid/ca2d.h",
+            "eulerian_grid/grid3d.h",
+            "eulerian_grid/raymarch.h",
+            "eulerian_grid/ui.h"
+          ],
+          "deps": [],
+          "requires": [
+            "gui"
+          ],
+          "mirror_as_test": true,
+          "gui_dep": true,
+          "headless_hint": "`--scene 2d|3d|both` (headless default 3d), `--method ns|ca` (2D), `--res2d N`, `--res3d XxYxZ`, `--seed N`, `--frames N` (default 120 for 2D, 48 for 3D), `--res WxH`, `--steps N`, `--shadow-steps N`, `--no-shadows`, `--no-detail`, `--capture <file>`, `--output-dir <dir>`, `--compare/-c <ref.png>`",
+          "notes": "multi-file example under src/simulation/eulerian_grid/: 2D interactive MAC Stable Fluids + cellular automata lab and 3D Eulerian smoke/fire volume rendered by volumetric ray marching; includes host-readback validation and deterministic repeatability probes",
+          "headless": [
+            "--scene",
+            "3d",
+            "--frames",
+            "48"
+          ]
         }
       ]
     },
@@ -1721,6 +1755,57 @@
           "mirror_as_test": false,
           "gui_dep": false,
           "headless_hint": "`example_qwen4 --list-modes` / `--help` need neither device nor model; `--mock --backend <dx|vk|cuda>` runs deterministic mock-weight inference.",
+          "headless": [
+            "--list-modes"
+          ],
+          "backend_style": "flag"
+        }
+      ]
+    },
+    {
+      "dir": "inference/inkling_2_mini",
+      "targets": [
+        {
+          "name": "lc-inference-inkling2-mini",
+          "kind": "static",
+          "group": "inference/inkling_2_mini",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "inkling2_*.cpp"
+          ],
+          "deps": [
+            "lc-yyjson"
+          ],
+          "public_deps": [
+            "lc-inference-common"
+          ],
+          "public_defines": [
+            {
+              "value": "INKLING2_ENABLE_BENCHMARK=1",
+              "when": "inkling2_benchmark"
+            }
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "static library, no entry point (tests live in tests/unit/inkling_2_mini and tests/integration/inkling_2_mini)",
+          "notes": "Inkling-2-Mini (inkling2_loop) looped-transformer inference library: 24 physical -> 48 virtual layer visits, Block Attention Residuals, cross-pass low-rank control gates, relative-position attention with learned sinks and log-scaled positions, static+dynamic causal shortconv4, sparse MoE with SiTU, and ReadOnlyBufferManager pure-LRU sparse MoE expert offloading keyed by PHYSICAL layer (so loop passes reuse resident experts). Deterministic mock modes (--mock / --mock-stress / --mock-perf) run without downloaded weights; the real GGUF path validates the mainline inkling2_loop manifest and fails closed on unsupported quant types. Zero lateral coupling: depends on lc-inference-common only. INKLING2_ENABLE_BENCHMARK=1 changes the layout of the engine's profiler context, so it is exported as a PUBLIC define for every consumer."
+        },
+        {
+          "name": "example_inkling2_mini",
+          "kind": "binary",
+          "group": "inference/inkling_2_mini",
+          "cxx_standard": "cxx23",
+          "sources": [
+            "example_inkling2_mini.cpp"
+          ],
+          "deps": [
+            "lc-inference-inkling2-mini"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "`example_inkling2_mini --list-modes` / `--help` need neither device nor model; `--mock --backend <dx|vk|cuda>` runs deterministic mock-weight inference, `--mock-perf` benchmarks the canonical geometry with procedurally generated weights.",
           "headless": [
             "--list-modes"
           ],

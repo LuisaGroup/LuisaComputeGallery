@@ -49,6 +49,7 @@ option(GALLERY_BUILD_APP "Build the gallery viewer application (app/)" ON)
 option(GALLERY_ENABLE_QWEN_TRAIN "Build Qwen3.5 training library, CLI, tests, and benchmarks" OFF)
 option(GALLERY_ENABLE_QWEN_TRAIN_PROFILE "Enable compile-time static-macro profiler in Qwen3.5 training" OFF)
 option(GALLERY_ENABLE_QWEN4_BENCHMARK "Enable compile-time static-macro benchmark/profiler stubs in Qwen4 inference" OFF)
+option(GALLERY_ENABLE_INKLING2_BENCHMARK "Enable compile-time static-macro benchmark/profiler stubs in Inkling-2-Mini inference" OFF)
 
 # ---------------------------------------------------------------------------
 # LuisaCompute

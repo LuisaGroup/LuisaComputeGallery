@@ -52,3 +52,13 @@ gallery_target(example_wave_equation
     HEADLESS
     HEADLESS_ARGS --frames 1
 )
+# multi-file example under src/simulation/eulerian_grid/: 2D interactive MAC Stable Fluids + cellular automata lab and 3D Eulerian smoke/fire volume rendered by volumetric ray marching; includes host-readback validation and deterministic repeatability probes
+gallery_target(example_eulerian_grid
+    SOURCES "eulerian_grid/main.cpp" "eulerian_grid/grid2d.cpp" "eulerian_grid/ca2d.cpp" "eulerian_grid/grid3d.cpp" "eulerian_grid/raymarch.cpp" "eulerian_grid/ui.cpp"
+    HEADERS "eulerian_grid/options.h" "eulerian_grid/validation.h" "eulerian_grid/common_dsl.h" "eulerian_grid/grid2d.h" "eulerian_grid/ca2d.h" "eulerian_grid/grid3d.h" "eulerian_grid/raymarch.h" "eulerian_grid/ui.h"
+    REQUIRES gui
+    GUI_DEP
+    MIRROR_AS_TEST
+    HEADLESS
+    HEADLESS_ARGS --scene 3d --frames 48
+)

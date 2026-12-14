@@ -41,15 +41,18 @@ or one whose feature only exists on some backends, says so in the same cell.
 | <a href="examples/example_fire_simulation.md"><img src="images/example_fire_simulation.jpg" width="220"></a> | <a href="examples/example_game_of_life.md"><img src="images/example_game_of_life.jpg" width="220"></a> | <a href="examples/example_mpm3d.md"><img src="images/example_mpm3d.jpg" width="220"></a> | <a href="examples/example_mpm88.md"><img src="images/example_mpm88.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
 | [example_fire_simulation](examples/example_fire_simulation.md) | [example_game_of_life](examples/example_game_of_life.md) | [example_mpm3d](examples/example_mpm3d.md) | [example_mpm88](examples/example_mpm88.md) |
-| <a href="examples/example_nbody_simulation.md"><img src="images/example_nbody_simulation.jpg" width="220"></a> | <a href="examples/example_wave_equation.md"><img src="images/example_wave_equation.jpg" width="220"></a> | <a href="examples/example_imgui.md"><img src="images/example_imgui.jpg" width="220"></a> | <a href="examples/example_swapchain.md"><img src="images/example_swapchain.jpg" width="220"></a> |
+| <a href="examples/example_nbody_simulation.md"><img src="images/example_nbody_simulation.jpg" width="220"></a> | <a href="examples/example_wave_equation.md"><img src="images/example_wave_equation.jpg" width="220"></a> | <a href="examples/example_eulerian_grid.md"><img src="images/example_eulerian_grid.jpg" width="220"></a> | <a href="examples/example_imgui.md"><img src="images/example_imgui.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
-| [example_nbody_simulation](examples/example_nbody_simulation.md) | [example_wave_equation](examples/example_wave_equation.md) | [example_imgui](examples/example_imgui.md) | [example_swapchain](examples/example_swapchain.md) |
-| <a href="examples/example_swapchain_static.md"><img src="images/example_swapchain_static.jpg" width="220"></a> | <a href="examples/example_win_hdr.md"><img src="images/example_win_hdr.jpg" width="220"></a> | <a href="examples/example_image_process.md"><img src="images/example_image_process.jpg" width="220"></a> | <a href="examples/example_procedural_tex.md"><img src="images/example_procedural_tex.jpg" width="220"></a> |
+| [example_nbody_simulation](examples/example_nbody_simulation.md) | [example_wave_equation](examples/example_wave_equation.md) | [example_eulerian_grid](examples/example_eulerian_grid.md) | [example_imgui](examples/example_imgui.md) |
+| <a href="examples/example_swapchain.md"><img src="images/example_swapchain.jpg" width="220"></a> | <a href="examples/example_swapchain_static.md"><img src="images/example_swapchain_static.jpg" width="220"></a> | <a href="examples/example_win_hdr.md"><img src="images/example_win_hdr.jpg" width="220"></a> | <a href="examples/example_image_process.md"><img src="images/example_image_process.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
-| [example_swapchain_static](examples/example_swapchain_static.md) | [example_win_hdr](examples/example_win_hdr.md) | [example_image_process](examples/example_image_process.md) | [example_procedural_tex](examples/example_procedural_tex.md) |
-| <a href="examples/example_image_processing.md"><img src="images/example_image_processing.jpg" width="220"></a> | <a href="examples/example_coro_external_stage_neural_sdf.md"><img src="images/example_coro_external_stage_neural_sdf.jpg" width="220"></a> | <a href="examples/example_coro_on_demand_texture.md"><img src="images/example_coro_on_demand_texture.jpg" width="220"></a> | <a href="examples/luisa_ntc_viewer.md"><img src="images/luisa_ntc_viewer.jpg" width="220"></a> |
+| [example_swapchain](examples/example_swapchain.md) | [example_swapchain_static](examples/example_swapchain_static.md) | [example_win_hdr](examples/example_win_hdr.md) | [example_image_process](examples/example_image_process.md) |
+| <a href="examples/example_procedural_tex.md"><img src="images/example_procedural_tex.jpg" width="220"></a> | <a href="examples/example_image_processing.md"><img src="images/example_image_processing.jpg" width="220"></a> | <a href="examples/example_coro_external_stage_neural_sdf.md"><img src="images/example_coro_external_stage_neural_sdf.jpg" width="220"></a> | <a href="examples/example_coro_on_demand_texture.md"><img src="images/example_coro_on_demand_texture.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
-| [example_image_processing](examples/example_image_processing.md) | [example_coro_external_stage_neural_sdf](examples/example_coro_external_stage_neural_sdf.md) | [example_coro_on_demand_texture](examples/example_coro_on_demand_texture.md) | [luisa_ntc_viewer](examples/luisa_ntc_viewer.md) |
+| [example_procedural_tex](examples/example_procedural_tex.md) | [example_image_processing](examples/example_image_processing.md) | [example_coro_external_stage_neural_sdf](examples/example_coro_external_stage_neural_sdf.md) | [example_coro_on_demand_texture](examples/example_coro_on_demand_texture.md) |
+| <a href="examples/luisa_ntc_viewer.md"><img src="images/luisa_ntc_viewer.jpg" width="220"></a> |
+| :-: |
+| [luisa_ntc_viewer](examples/luisa_ntc_viewer.md) |
 
 
 ## rendering
@@ -87,6 +90,7 @@ or one whose feature only exists on some backends, says so in the same cell.
 | [example_mpm88](examples/example_mpm88.md) | The 2D Material Point Method: 20 000 particles transfer momentum to a 200x200 grid and back, 24 substeps per frame. | dx, vk, cuda |
 | [example_nbody_simulation](examples/example_nbody_simulation.md) | A 2048-body gravitational simulation with an all-pairs force kernel and a depth-resolved, deterministic particle rasteriser. | dx, vk, cuda |
 | [example_wave_equation](examples/example_wave_equation.md) | A finite-difference solver for the 2D wave equation on a 512x512 grid, shaded as rippling water with caustics. | dx, vk, cuda |
+| [example_eulerian_grid](examples/example_eulerian_grid.md) | Eulerian grid methods in one target: a 2D interactive Stable Fluids lab (plus a cellular-automata material mode) and a 3D smoke/fire volume rendered by volumetric ray marching, both with deterministic headless... | dx, vk, cuda |
 
 ## gui
 
@@ -167,7 +171,19 @@ or one whose feature only exists on some backends, says so in the same cell.
 | [example_embed_dump_golden](examples/example_embed_dump_golden.md) | Dumps the per-layer activations of one encoded sentence to raw `fp32` files, optionally comparing them against pinned golden layer states. | dx, vk, cuda |
 | [example_embed_text](examples/example_embed_text.md) | Encodes sentences with the bge-m3 embedding engine on the GPU and prints the dense vector plus, on request, the sparse lexical and ColBERT heads. | dx, vk, cuda |
 
-## embedding_mm
+## inference/qwen3_5
+
+| Example | What it shows | Backends |
+|---|---|---|
+| [example_qwen](examples/example_qwen.md) | Text-only, single-sequence Qwen3.5-4B inference on LuisaCompute: six explicitly selectable engine variants (ordinary DSL or Tile kernels × BF16, true FP8 E4M3, native Q8_0 int8-block or W4A16 group-wise weights), an... | dsl: cuda, dx, vk; tile: dx, vk (real-model inference and device suite); Tile CUDA is unavailable in this build |
+
+## inference/qwen4
+
+| Example | What it shows | Backends |
+|---|---|---|
+| [example_qwen4](examples/example_qwen4.md) | Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference front-end (Plans 01-04B): N-file GGUF shard-set checkpoint loading (plus optional external MTP), Rule-1 ReadOnlyBufferManager MoE-only weight offload, dual-mode... | cuda, dx, vk (DSL); cuda additionally cuda_nvrtc |
+
+## inference/embedding_mm
 
 | Example | What it shows | Backends |
 |---|---|---|
@@ -179,13 +195,6 @@ or one whose feature only exists on some backends, says so in the same cell.
 |---|---|---|
 | [example_ocr](examples/example_ocr.md) | Command-line front end of the LuisaCompute OCR engine: validates a complete recognition request, prints the model support report offline, and refuses unvalidated models instead of inventing text. | none (offline tool, no device) |
 | [example_ocr_bench](examples/example_ocr_bench.md) | Correctness-gated benchmark harness for the OCR engine: runs a suite of synthetic workloads on the device and reports latency statistics, counters and correctness flags as JSON. | dx, vk, cuda |
-
-## qwen
-
-| Example | What it shows | Backends |
-|---|---|---|
-| [example_qwen](examples/example_qwen.md) | Text-only, single-sequence Qwen3.5-4B inference on LuisaCompute: six explicitly selectable engine variants (ordinary DSL or Tile kernels × BF16, true FP8 E4M3, native Q8_0 int8-block or W4A16 group-wise weights), an... | dsl: cuda, dx, vk; tile: dx, vk (real-model inference and device suite); Tile CUDA is unavailable in this build |
-| [example_qwen4](examples/example_qwen4.md) | Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference front-end (Plans 01-04B): two-file GGUF checkpoint loading, Rule-1 ReadOnlyBufferManager MoE-only weight offload, dual-mode Host-Fiber/Device-Shader N-gram PLE,... | cuda, dx, vk (DSL); cuda additionally cuda_nvrtc |
 
 ## ntc
 
@@ -201,7 +210,7 @@ or one whose feature only exists on some backends, says so in the same cell.
 | Group | Pages |
 |---|---|
 | rendering | 20 |
-| simulation | 6 |
+| simulation | 7 |
 | gui | 6 |
 | compute | 14 |
 | tensor | 1 |
@@ -211,8 +220,9 @@ or one whose feature only exists on some backends, says so in the same cell.
 | dx | 1 |
 | interop | 3 |
 | embedding | 3 |
-| embedding_mm | 1 |
+| inference/qwen3_5 | 1 |
+| inference/qwen4 | 1 |
+| inference/embedding_mm | 1 |
 | ocr | 2 |
-| qwen | 2 |
 | ntc | 4 |
-| **total** | **69** |
+| **total** | **70** |

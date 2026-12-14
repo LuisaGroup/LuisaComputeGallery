@@ -323,6 +323,40 @@ end
       cxx_standard = "cxx23",
   })
 
+-- Inkling-2-Mini (src/inference/inkling_2_mini): host-only model/checkpoint and
+-- FP64 oracle tests. No device, no backend, no downloaded checkpoint needed.
+gallery_test("test_inkling2_model_weights", {
+    sources = {"unit/inkling_2_mini/test_inkling2_model_weights.cpp"},
+    deps = {"lc-inference-inkling2-mini"},
+    cxx_standard = "cxx23",
+})
+gallery_test("test_inkling2_ops_ref", {
+    sources = {"unit/inkling_2_mini/test_inkling2_ops_ref.cpp"},
+    deps = {"lc-inference-inkling2-mini"},
+    cxx_standard = "cxx23",
+})
+
+  -- Inkling-2-Mini DSpark drafter (src/inference/inkling_2_mini): host-only
+  -- manifest/round-trip/reference tests. No device, no downloaded checkpoint.
+  gallery_test("test_inkling2_dspark", {
+      sources = {"unit/inkling_2_mini/test_inkling2_dspark.cpp"},
+      deps = {"lc-inference-inkling2-mini"},
+      cxx_standard = "cxx23",
+  })
+  -- Inkling-2-Mini (src/inference/inkling_2_mini): device end-to-end test of the
+  -- mock_small offload path (run with the backend name as the first argument).
+  gallery_test("test_inkling2_offload_e2e", {
+      sources = {"integration/inkling_2_mini/test_inkling2_offload_e2e.cpp"},
+      deps = {"lc-inference-inkling2-mini"},
+      cxx_standard = "cxx23",
+  })
+  -- DSpark drafter device parity test (BF16 + Q8_0 vs the FP64 reference).
+  gallery_test("test_inkling2_dspark_e2e", {
+      sources = {"integration/inkling_2_mini/test_inkling2_dspark_e2e.cpp"},
+      deps = {"lc-inference-inkling2-mini"},
+      cxx_standard = "cxx23",
+  })
+
 -- M0 training core: host-only tests, isolated behind the training build option.
 -- QWEN_TRAIN_ENABLE_PROFILE=1 is exported publicly by lc-inference-qwen3_5-train.
 if has_config("gallery_enable_qwen_train") then

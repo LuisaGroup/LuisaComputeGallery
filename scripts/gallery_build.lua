@@ -46,6 +46,7 @@ local gallery_condition_config = {
     qwen_train = "gallery_enable_qwen_train",
     qwen_train_profile = "gallery_enable_qwen_train_profile",
     qwen4_benchmark = "gallery_enable_qwen4_benchmark",
+ inkling2_benchmark = "gallery_enable_inkling2_benchmark",
 }
 
 function gallery_condition_holds(key)

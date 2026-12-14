@@ -7,4 +7,5 @@
 add_subdirectory(common)
 add_subdirectory(qwen3_5)
 add_subdirectory(qwen4)
+add_subdirectory(inkling_2_mini)
 add_subdirectory(embedding_mm)

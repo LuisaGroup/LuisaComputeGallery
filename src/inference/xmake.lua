@@ -7,4 +7,5 @@
 includes("common")
 includes("qwen3_5")
 includes("qwen4")
+includes("inkling_2_mini")
 includes("embedding_mm")

@@ -1,0 +1,7 @@
+-- GENERATED FILE - do not edit.
+-- Source of truth: scripts/gallery_targets.json
+-- Regenerate with: python scripts/gen_build.py
+
+-- Inkling-2-Mini (inkling2_loop) looped-transformer inference library: 24 physical -> 48 virtual layer visits, Block Attention Residuals, cross-pass low-rank control gates, relative-position attention with learned sinks and log-scaled positions, static+dynamic causal shortconv4, sparse MoE with SiTU, and ReadOnlyBufferManager pure-LRU sparse MoE expert offloading keyed by PHYSICAL layer (so loop passes reuse resident experts). Deterministic mock modes (--mock / --mock-stress / --mock-perf) run without downloaded weights; the real GGUF path validates the mainline inkling2_loop manifest and fails closed on unsupported quant types. Zero lateral coupling: depends on lc-inference-common only. INKLING2_ENABLE_BENCHMARK=1 changes the layout of the engine's profiler context, so it is exported as a PUBLIC define for every consumer.
+gallery_example("lc-inference-inkling2-mini", {kind = "static", group = "inference/inkling_2_mini", sources = {"inkling2_*.cpp"}, deps = {"lc-yyjson"}, public_deps = {"lc-inference-common"}, public_defines = {{value = "INKLING2_ENABLE_BENCHMARK=1", when = "inkling2_benchmark"}}, cxx_standard = "cxx23"})
+gallery_example("example_inkling2_mini", {group = "inference/inkling_2_mini", sources = {"example_inkling2_mini.cpp"}, deps = {"lc-inference-inkling2-mini"}, cxx_standard = "cxx23"})

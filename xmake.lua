@@ -30,6 +30,9 @@ option("gallery_enable_qwen_train_profile", {default = false,
 option("gallery_enable_qwen4_benchmark", {default = false,
     description = "Enable compile-time static-macro benchmark/profiler stubs in Qwen4 inference (QWEN4_ENABLE_BENCHMARK=1).",
     showmenu = true})
+option("gallery_enable_inkling2_benchmark", {default = false,
+    description = "Enable compile-time static-macro benchmark/profiler stubs in Inkling-2-Mini inference (INKLING2_ENABLE_BENCHMARK=1).",
+    showmenu = true})
 
 -- ---------------------------------------------------------------------------
 -- 1. local options (git-ignored): LC_DIR and lc_options

@@ -312,6 +312,54 @@ gallery_test(test_qwen4_benchmark_on
         CXX_STANDARD cxx23
         LABELS "unit;unit_qwen4")
 
+# Inkling-2-Mini (src/inference/inkling_2_mini): host-only model/checkpoint and
+# FP64 oracle tests. No device, no backend, no downloaded checkpoint needed.
+gallery_test(test_inkling2_model_weights
+        SOURCES "unit/inkling_2_mini/test_inkling2_model_weights.cpp"
+        DEPS lc-inference-inkling2-mini
+        CXX_STANDARD cxx23
+        LABELS "unit;unit_inkling2")
+
+gallery_test(test_inkling2_ops_ref
+        SOURCES "unit/inkling_2_mini/test_inkling2_ops_ref.cpp"
+        DEPS lc-inference-inkling2-mini
+        CXX_STANDARD cxx23
+        LABELS "unit;unit_inkling2")
+
+  # Inkling-2-Mini DSpark drafter: host-only manifest/round-trip/reference tests.
+  gallery_test(test_inkling2_dspark
+          SOURCES "unit/inkling_2_mini/test_inkling2_dspark.cpp"
+          DEPS lc-inference-inkling2-mini
+          CXX_STANDARD cxx23
+          LABELS "unit;unit_inkling2")
+  # Inkling-2-Mini (src/inference/inkling_2_mini): device end-to-end test of the
+  # mock_small offload path (explicit backend argument, like the Qwen4 device test).
+  gallery_test(test_inkling2_offload_e2e NO_CTEST
+        SOURCES "integration/inkling_2_mini/test_inkling2_offload_e2e.cpp"
+        DEPS lc-inference-inkling2-mini
+        CXX_STANDARD cxx23)
+if (LUISA_QWEN_DEVICE_BACKEND)
+    add_test(NAME test_inkling2_offload_e2e
+            COMMAND $<TARGET_FILE:test_inkling2_offload_e2e> ${LUISA_QWEN_DEVICE_BACKEND})
+    set_tests_properties(test_inkling2_offload_e2e PROPERTIES
+            LABELS "integration;integration_inkling2"
+            TIMEOUT 900
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+endif ()
+# DSpark drafter device parity test (BF16 + Q8_0 vs the FP64 reference).
+gallery_test(test_inkling2_dspark_e2e NO_CTEST
+        SOURCES "integration/inkling_2_mini/test_inkling2_dspark_e2e.cpp"
+        DEPS lc-inference-inkling2-mini
+        CXX_STANDARD cxx23)
+if (LUISA_QWEN_DEVICE_BACKEND)
+    add_test(NAME test_inkling2_dspark_e2e
+            COMMAND $<TARGET_FILE:test_inkling2_dspark_e2e> ${LUISA_QWEN_DEVICE_BACKEND})
+    set_tests_properties(test_inkling2_dspark_e2e PROPERTIES
+            LABELS "integration;integration_inkling2"
+            TIMEOUT 900
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-output")
+endif ()
+
 # M0 training core: host-only tests, isolated behind the training build option.
 # QWEN_TRAIN_ENABLE_PROFILE=1 is exported PUBLIC by lc-inference-qwen3_5-train.
 if (GALLERY_ENABLE_QWEN_TRAIN)
