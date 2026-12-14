@@ -1,5 +1,14 @@
 #pragma once
 
+// The basis references are listed in noise.h. For octave-based turbulence,
+// see Ken Perlin, "An Image Synthesizer," SIGGRAPH 1985.
+// https://doi.org/10.1145/325165.325247
+//
+// This example normalizes the octave weights and supplies its own squared
+// ridge and seeded coordinate warp. Value noise interpolates hashed lattice
+// values. The cellular variants reuse Worley feature points with Euclidean,
+// Manhattan, or Chebyshev distance and expose F1 and F2.
+
 #include <luisa_kernels/noise.h>
 #include <type_traits>
 

@@ -1,5 +1,29 @@
 #pragma once
 
+// Algorithm references for the LuisaCompute C++ DSL implementation.
+//
+// Perlin gradient noise: Ken Perlin, "Improving Noise," SIGGRAPH 2002.
+// https://doi.org/10.1145/566654.566636
+// Uses the quintic fade with seed-hashed unit gradients.
+//
+// Simplex noise: Ken Perlin, "Noise Hardware," SIGGRAPH 2001 course notes.
+// https://userpages.cs.umbc.edu/olano/s2001c24/ch09.html
+// See also Stefan Gustavson, "Simplex Noise Demystified" (2005), for the
+// skewed lattice and corner attenuation used in the 2D and 3D forms.
+// https://itn-web.it.liu.se/~stegu76/TNM084-2019/simplexnoise.pdf
+//
+// Cellular noise: Steven Worley, "A Cellular Texture Basis Function,"
+// SIGGRAPH 1996. https://doi.org/10.1145/237170.237267
+// This implementation places one seed-hashed feature point in each cell.
+//
+// Curl noise: Robert Bridson, Jim Hourihan, and Marcus Nordenstam,
+// "Curl-Noise for Procedural Fluid Flow," SIGGRAPH 2007.
+// https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph2007-curlnoise.pdf
+// Uses centered differences of a 2D scalar or 3D vector potential.
+//
+// The lattice hash uses the lowbias32 finalizer from skeeto/hash-prospector.
+// https://github.com/skeeto/hash-prospector
+
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
 
