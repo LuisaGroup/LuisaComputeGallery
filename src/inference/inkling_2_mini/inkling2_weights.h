@@ -114,9 +114,12 @@ public:
         uint32_t sparse_tile_bytes, uint64_t persistent_bytes, uint64_t expert_bytes,
         bool is_vulkan) noexcept;
 
+    // `owned_model` (optional): when provided, the store takes ownership of this
+    // already-loaded model instead of reopening the GGUF a second time.
     [[nodiscard]] static Result<Ptr> create(compute::Device &device, compute::Stream &stream,
                                             const Inkling2Model &model,
-                                            const Inkling2WeightConfig &config) noexcept;
+                                            const Inkling2WeightConfig &config,
+                                            Inkling2Model::Ptr owned_model = {}) noexcept;
     [[nodiscard]] static Result<Ptr> create_from_mock(compute::Device &device, compute::Stream &stream,
                                                       const Inkling2MockCheckpoint &mock,
                                                       const Inkling2WeightConfig &config) noexcept;

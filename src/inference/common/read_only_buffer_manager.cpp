@@ -873,7 +873,9 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
         return plan_result.status;
     }
     auto plan = std::move(*plan_result.value);
-    if (plan.max_physical_pages > kCommonVkAllocationLimit)
+    const auto backend = luisa::string_view{device.backend_name()};
+    if ((backend == "vk" || backend == "vulkan") &&
+        plan.max_physical_pages > kCommonVkAllocationLimit)
     {
         LUISA_WARNING("Qwen read-only buffer manager needs {} page heaps at full residency, "
                       "above the common Vulkan maxMemoryAllocationCount of {}; raise "
@@ -1134,6 +1136,7 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
         // stream writes into those virtual pages.
         _stream.synchronize();
     }
+    luisa::vector<luisa::vector<std::byte>> prealloc_release;
     for (auto& u : _units)
     {
         if (!u.preallocated) { continue; }
@@ -1144,13 +1147,30 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
             auto &entry = *_entries_by_id[bi];
             if (auto s = upload_entry(entry); !s.ok())
             {
+                if (!prealloc_release.empty()) { _stream.synchronize(); }
                 reset();
                 return s;
             }
             entry.resident = true;
             entry.last_access_tick = 1u;
             entry.access_count = 0u;
+            if (_config.release_factory_host_data_after_upload && entry.factory_backed &&
+                !entry.host_data.empty())
+            {
+                // Detach on the calling thread and move ownership into the
+                // stream callback so the heap buffer outlives the queued H2D
+                // copy without mutating BufferEntry from a callback thread.
+                prealloc_release.emplace_back(std::move(entry.host_data));
+            }
         }
+    }
+    if (!prealloc_release.empty())
+    {
+        CommandList release = CommandList::create(0u, 1u);
+        release.add_callback([staging = std::move(prealloc_release)]() mutable noexcept {
+            staging.clear();
+        });
+        _stream << release.commit();
     }
     _access_tick = 1u;
     return Status::success();
@@ -1556,6 +1576,7 @@ Status ReadOnlyBufferManager::ensure_units_resident(
     {
         _stream.synchronize();
     }
+    luisa::vector<luisa::vector<std::byte>> upload_release;
     for (const auto id : incoming)
     {
         auto &u = _units[id];
@@ -1573,11 +1594,28 @@ Status ReadOnlyBufferManager::ensure_units_resident(
             auto &entry = *_entries_by_id[bi];
             if (auto s = upload_entry(entry); !s.ok())
             {
+                if (!upload_release.empty()) { _stream.synchronize(); }
                 return s;
             }
             entry.resident = true;
             entry.last_access_tick = ++_access_tick;
+            if (_config.release_factory_host_data_after_upload && entry.factory_backed &&
+                !entry.host_data.empty())
+            {
+                // Detach on the calling thread and move ownership into the
+                // stream callback so the heap buffer outlives the queued H2D
+                // copy without mutating BufferEntry from a callback thread.
+                upload_release.emplace_back(std::move(entry.host_data));
+            }
         }
+    }
+    if (!upload_release.empty())
+    {
+        CommandList release = CommandList::create(0u, 1u);
+        release.add_callback([staging = std::move(upload_release)]() mutable noexcept {
+            staging.clear();
+        });
+        _stream << release.commit();
     }
     return Status::success();
 }

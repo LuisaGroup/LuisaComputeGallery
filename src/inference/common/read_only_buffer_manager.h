@@ -191,6 +191,13 @@ struct ReadOnlyBufferScheduleConfig {
     float frequency_boost{0.05f};
     float preallocate_budget_ratio{1.0f};
     bool pack_small_buffers{true};
+    // When true, factory-backed Offload entries release their materialized host
+    // bytes through a stream completion callback right after the GPU upload is
+    // queued (instead of keeping them resident until eviction). Host RAM is then
+    // bounded by the in-flight upload wave rather than the resident expert count.
+    // Default false preserves the retained-until-eviction contract and the
+    // host_data() inspection API used by the existing manager tests.
+    bool release_factory_host_data_after_upload{false};
     // Optional non-owning DirectStorage transfer context (must outlive the
     // active schedule). Required when any request uses `file_slice`; when set,
     // file-slice uploads stream through DStorage (with automatic fallback).

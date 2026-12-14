@@ -7,14 +7,15 @@
 //    of the geometry reserved near the top of the unpadded vocabulary). It exists
 //    so the whole pipeline (chat wrapper -> prefill -> decode -> detokenize) runs
 //    without a checkpoint.
-//  * load_from_gguf(): the real o200k-style BPE vocabulary of an
-//    inkling2_loop GGUF. This build reuses the common GGUF BPE loader and fails
-//    CLOSED with an explicit diagnostic when the vocabulary does not match the
-//    pre-tokenizer family the common loader validates -- it never silently
-//    substitutes a different tokenization.
-//  * The chat wrapper mirrors the single-turn template of the reference model
-//    (system/user/assistant markers + reasoning effort), and rejects raw special
-//    token strings in the user prompt so a prompt cannot spoof the wrapper.
+//  * load_from_gguf(): the real GPT-2 byte-level BPE vocabulary of an Inkling-2
+//    GGUF (tokenizer.ggml.model == "gpt2", pre == "inkling2"). The vocabulary is
+//    synthesized into an HF tokenizer.json by the shared DSpark tokenizer
+//    adapter; legacy non-inkling2 pre-tokenizers fall back to the common Qwen
+//    GGUF loader, and anything else fails CLOSED with an explicit diagnostic.
+//  * The chat wrapper mirrors the real single-turn Inkling-2 template
+//    (<|message_system|> effort system message, user message, <|message_model|>)
+//    and rejects raw special token strings in the user prompt so a prompt cannot
+//    spoof the wrapper.
 //
 // Library code never throws and never uses RTTI.
 #include <cstdint>
@@ -59,6 +60,13 @@ public:
     [[nodiscard]] static Result<Ptr> create_mock(const Inkling2Geometry &geometry) noexcept;
     // `model` must stay alive only for this call.
     [[nodiscard]] static Result<Ptr> load_from_gguf(Inkling2Model &model) noexcept;
+    // GgufReader-based loader used by both the Inkling-2 GGUF path and the
+    // tests that validate tokenizer.ggml.pre == "inkling2" checkpoints (e.g. the
+    // shipped DSpark drafter files) without an Inkling2Model manifest.
+    [[nodiscard]] static Result<Ptr> load_from_gguf(const luisa::inference::GgufReader &gguf,
+                                                    uint32_t vocab_size_unpadded,
+                                                    uint32_t eos_id,
+                                                    uint32_t pad_id) noexcept;
     ~Inkling2Tokenizer() noexcept;
     Inkling2Tokenizer(const Inkling2Tokenizer &) = delete;
     Inkling2Tokenizer &operator=(const Inkling2Tokenizer &) = delete;
@@ -89,7 +97,12 @@ private:
     uint32_t _pad_id{0u};
     // Mock vocabulary: id -> UTF-8 piece (ids >= 256 are reserved specials).
     luisa::vector<luisa::string> _pieces;
-    // Real vocabulary (GGUF): the common BPE tokenizer.
+    // Real vocabulary (GGUF): the Inkling-2 GPT-2 byte-level BPE synthesized by
+    // the shared GGUF tokenizer adapter (tokenizer.ggml.pre == "inkling2").
+    luisa::unique_ptr<luisa::inference::Tokenizer, luisa::inference::TokenizerDeleter>
+        _inkling_bpe;
+    // Legacy fallback for non-inkling2 pre-tokenizers understood by the common
+    // Qwen GGUF loader (never used for a real Inkling-2 checkpoint).
     luisa::unique_ptr<luisa::inference::QwenTokenizer,
                       luisa::inference::QwenTokenizerDeleter>
         _bpe;

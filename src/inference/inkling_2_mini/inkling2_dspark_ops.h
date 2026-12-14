@@ -76,12 +76,14 @@ public:
                                   compute::BufferView<float> markov) noexcept;
     // col[v] = softcap(base[i*base_stride+v] + w2[v,:] . markov + w2_bias[v]);
     // w2 packed; base_stride is the LM-head row pitch (vocab_padded).
+    // `w2_storage` selects the BF16 or Q8_0 packed decode path.
     [[nodiscard]] Status markov_combine(compute::CommandList &cmd, compute::BufferView<float> base,
                                         uint32_t slot, compute::BufferView<uint32_t> w2,
                                         compute::BufferView<float> w2_scales,
                                         compute::BufferView<float> w2_bias,
                                         compute::BufferView<float> markov,
-                                        compute::BufferView<float> col) noexcept;
+                                        compute::BufferView<float> col,
+                                        Inkling2WeightFormat w2_storage) noexcept;
 
 private:
     DsparkOps() noexcept = default;
@@ -90,32 +92,36 @@ private:
 
     DsparkGeometry _geometry{};
     Inkling2DslOps *_shared{nullptr};
-    compute::Shader1D<compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    compute::Shader2D<compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                       uint32_t, float>
         _rope_shader;
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
                       float>
         _head_norm_shader;
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       uint32_t, uint32_t, uint32_t>
         _block_input_shader;
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
         _attn_shader;
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       uint32_t>
         _swiglu_shader;
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float>
         _tap_mix_shader;
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       uint32_t>
         _gru_shader;
-    compute::Shader1D<compute::Buffer<float>, uint32_t, compute::Buffer<uint32_t>,
+    compute::Shader2D<compute::Buffer<float>, uint32_t, compute::Buffer<uint32_t>,
                       compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float, uint32_t>
-        _combine_shader;
+        _combine_bf16_shader;
+    compute::Shader2D<compute::Buffer<float>, uint32_t, compute::Buffer<uint32_t>,
+                      compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+                      compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float, uint32_t>
+        _combine_q8_shader;
 };
 
 }// namespace luisa::inkling2

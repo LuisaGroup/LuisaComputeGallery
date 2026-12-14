@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "inference/common/dtypes.h"
+
 namespace luisa::inkling2
 {
 
@@ -50,6 +52,36 @@ Result<luisa::vector<float>> dspark_synthetic_table(uint32_t rows, uint32_t cols
         }
     }
     return R::success(std::move(table));
+}
+
+Status dspark_synthetic_packed_bf16_table(uint32_t rows, uint32_t cols, uint64_t seed,
+                                          luisa::vector<uint32_t> &words) noexcept
+{
+    if (rows == 0u || cols == 0u)
+    {
+        return err(StatusCode::invalid_argument, "synthetic table has a zero dimension");
+    }
+    if ((static_cast<uint64_t>(rows) * cols) % 2u != 0u || cols % 2u != 0u)
+    {
+        return err(StatusCode::invalid_argument,
+                   "packed synthetic BF16 table needs an even row width");
+    }
+    const double scale = 1.0 / std::sqrt(static_cast<double>(cols));
+    const uint64_t words_per_row = static_cast<uint64_t>(cols) / 2u;
+    words.assign(static_cast<size_t>(rows) * words_per_row, 0u);
+    for (uint32_t r = 0u; r < rows; ++r)
+    {
+        uint32_t *row_words = words.data() + static_cast<size_t>(r) * words_per_row;
+        for (uint32_t c = 0u; c < cols; c += 2u)
+        {
+            const uint32_t lo = luisa::inference::f32_to_bf16(
+                static_cast<float>(hash_value(seed, r, c) * scale));
+            const uint32_t hi = luisa::inference::f32_to_bf16(
+                static_cast<float>(hash_value(seed, r, c + 1u) * scale));
+            row_words[c / 2u] = lo | (hi << 16u);
+        }
+    }
+    return Status::success();
 }
 
 Status dspark_synthetic_features(luisa::span<const uint32_t> tokens, uint32_t num_taps,
@@ -300,7 +332,9 @@ Status DsparkRefSession::inject(luisa::span<const float> features, uint32_t toke
             fuse_mix(il, _weights->tensor(DsparkRole::dflare_norm, il), _mix.data());
             src = _mix.data();
         }
-        const bool ctx_proj = g.has_markov_context;
+        const bool ctx_proj = _weights->tensor(DsparkRole::attn_k_ctx, il) != nullptr &&
+                              _weights->tensor(DsparkRole::attn_v_ctx, il) != nullptr &&
+                              _weights->tensor(DsparkRole::attn_k_ctx_norm, il) != nullptr;
         const float *wk = _weights->tensor(ctx_proj ? DsparkRole::attn_k_ctx : DsparkRole::attn_k, il);
         const float *wv = _weights->tensor(ctx_proj ? DsparkRole::attn_v_ctx : DsparkRole::attn_v, il);
         project(wk, g.kv_dim(), H, src, tokens, _proj_k.data());

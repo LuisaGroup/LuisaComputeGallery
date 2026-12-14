@@ -15,9 +15,9 @@ namespace
 {
 
 
-using KDsDenseGemv = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsDenseGemv = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                             compute::Buffer<float>, uint32_t, uint32_t, uint32_t)>;
-using KDsRowGather = compute::Kernel1D<void(compute::Buffer<uint32_t>, compute::Buffer<uint32_t>,
+using KDsRowGather = compute::Kernel2D<void(compute::Buffer<uint32_t>, compute::Buffer<uint32_t>,
                                             compute::Buffer<float>, compute::Buffer<float>,
                                             uint32_t, uint32_t)>;
 
@@ -169,41 +169,59 @@ Result<DsparkEngine::Ptr> DsparkEngine::create(compute::Device &device, compute:
             {
                 return R::failure(st);
             }
+            ExactSource source;
+            source.gguf_type = info->type;
+            source.bytes = std::move(raw);
             exact.emplace(static_cast<size_t>(r) * (model.geometry().num_layers + 1u) +
                               (per_layer ? s : model.geometry().num_layers),
-                          std::move(raw));
+                          std::move(source));
         }
     }
-    auto result = create_impl(device, stream, *weights.value, tables, options,
-                              luisa::string{model.path()}, &exact);
-    if (!result.ok()) { return result; }
-    // Exactness bookkeeping: BF16 sources packed as BF16 are bit-exact; Q8_0
-    // sources packed as Q8_0 keep codes+scales exactly (the RTN re-pack of the
-    // decoded values reproduces the stored quantization). Any other pairing is
-    // a deterministic requantization.
-    bool requantized = false;
-    const auto &g = model.geometry();
+    return create_impl(device, stream, *weights.value, &tables, nullptr, options,
+                       luisa::string{model.path()}, &exact);
+}
+
+Result<DsparkEngine::Ptr> DsparkEngine::create_with_packed_tables(
+    compute::Device &device, compute::Stream &stream, const DsparkModel &model,
+    const DsparkPackedBorrowedTables &tables, const DsparkEngineOptions &options) noexcept
+{
+    using R = Result<Ptr>;
+    auto weights = const_cast<DsparkModel &>(model).read_host_weights();
+    if (!weights.ok()) { return R::failure(weights.status); }
+    ExactSources exact;
     for (uint32_t r = 0u; r < kDsparkRoleCount; ++r)
     {
         const auto role = static_cast<DsparkRole>(r);
         if (dspark_role_is_dense_f32(role) || role == DsparkRole::mask_embd) { continue; }
         const bool per_layer = dspark_role_is_per_layer(role);
-        const uint32_t slots = per_layer ? g.num_layers : 1u;
+        const uint32_t slots = per_layer ? model.geometry().num_layers : 1u;
         for (uint32_t s = 0u; s < slots; ++s)
         {
             const auto *info = model.tensor(role, s);
             if (info == nullptr) { continue; }
-            uint32_t rows = 0u, cols = 0u;
-            if (!dspark_tensor_shape(role, s, g, rows, cols)) { continue; }
-            const auto storage = resolve_storage(options.format, cols);
-            const bool src_bf16 = info->type == static_cast<uint32_t>(luisa::inference::GgufTensorType::bf16);
-            const bool src_q8 = info->type == static_cast<uint32_t>(luisa::inference::GgufTensorType::q8_0);
-            if (storage == Inkling2WeightFormat::bf16 && !src_bf16) { requantized = true; }
-            if (storage == Inkling2WeightFormat::q8_0 && !src_q8) { requantized = true; }
+            const auto type = static_cast<luisa::inference::GgufTensorType>(info->type);
+            if (type != luisa::inference::GgufTensorType::bf16 &&
+                type != luisa::inference::GgufTensorType::q8_0)
+            {
+                continue;
+            }
+            luisa::vector<std::byte> raw(static_cast<size_t>(info->data_size));
+            if (auto st = const_cast<luisa::inference::GgufReader &>(model.gguf())
+                              .read_tensor_bytes(*info, luisa::span<std::byte>{raw.data(), raw.size()});
+                !st.ok())
+            {
+                return R::failure(st);
+            }
+            ExactSource source;
+            source.gguf_type = info->type;
+            source.bytes = std::move(raw);
+            exact.emplace(static_cast<size_t>(r) * (model.geometry().num_layers + 1u) +
+                              (per_layer ? s : model.geometry().num_layers),
+                          std::move(source));
         }
     }
-    (*result.value)->_info.requantized = requantized;
-    return result;
+    return create_impl(device, stream, *weights.value, nullptr, &tables, options,
+                       luisa::string{model.path()}, &exact);
 }
 
 Result<DsparkEngine::Ptr> DsparkEngine::create_from_host(compute::Device &device,
@@ -212,13 +230,21 @@ Result<DsparkEngine::Ptr> DsparkEngine::create_from_host(compute::Device &device
                                                          const DsparkBorrowedTables &tables,
                                                          const DsparkEngineOptions &options) noexcept
 {
-    return create_impl(device, stream, weights, tables, options, "host", nullptr);
+    return create_impl(device, stream, weights, &tables, nullptr, options, "host", nullptr);
+}
+
+Result<DsparkEngine::Ptr> DsparkEngine::create_from_host_with_packed_tables(
+    compute::Device &device, compute::Stream &stream, const DsparkHostWeights &weights,
+    const DsparkPackedBorrowedTables &tables, const DsparkEngineOptions &options) noexcept
+{
+    return create_impl(device, stream, weights, nullptr, &tables, options, "host", nullptr);
 }
 
 Result<DsparkEngine::Ptr> DsparkEngine::create_impl(compute::Device &device,
                                                     compute::Stream &stream,
                                                     const DsparkHostWeights &weights,
-                                                    const DsparkBorrowedTables &tables,
+                                                    const DsparkBorrowedTables *tables,
+                                                    const DsparkPackedBorrowedTables *packed_tables,
                                                     const DsparkEngineOptions &options,
                                                     luisa::string source,
                                                     const ExactSources *exact) noexcept
@@ -228,7 +254,38 @@ Result<DsparkEngine::Ptr> DsparkEngine::create_impl(compute::Device &device,
     const auto &g = weights.geometry;
     if (auto s = g.validate(); !s.ok()) { return R::failure(s); }
     const uint64_t need = static_cast<uint64_t>(g.vocab_padded) * g.hidden;
-    if (tables.token_embd.size() < need || tables.output.size() < need)
+    if (packed_tables != nullptr)
+    {
+        const auto check_table = [&](const DsparkPackedTable &t, const char *name) -> Status {
+            if (!t.valid())
+            {
+                return err(StatusCode::invalid_argument, "packed borrowed table is missing", name);
+            }
+            if (t.rows < g.vocab_padded || t.cols != g.hidden)
+            {
+                return err(StatusCode::invalid_argument,
+                           "packed borrowed tables must cover [vocab_padded, H]", name);
+            }
+            if (t.storage != Inkling2WeightFormat::bf16 &&
+                t.storage != Inkling2WeightFormat::q8_0 &&
+                t.storage != Inkling2WeightFormat::fp8_e4m3 &&
+                t.storage != Inkling2WeightFormat::w4_a16)
+            {
+                return err(StatusCode::unsupported, "packed borrowed table format", name);
+            }
+            return Status::success();
+        };
+        if (auto s = check_table(packed_tables->token_embd, "token_embd"); !s.ok())
+        {
+            return R::failure(s);
+        }
+        if (auto s = check_table(packed_tables->output, "output"); !s.ok())
+        {
+            return R::failure(s);
+        }
+    }
+    else if (tables == nullptr || tables->token_embd.size() < need ||
+             tables->output.size() < need)
     {
         return R::failure(err(StatusCode::invalid_argument,
                               "borrowed tables must cover [vocab_padded, H]"));
@@ -239,27 +296,122 @@ Result<DsparkEngine::Ptr> DsparkEngine::create_impl(compute::Device &device,
     engine->_info.weight_format = options.format;
     engine->_info.max_context = options.max_context;
     engine->_info.weight_source = std::move(source);
+    if (auto s = engine->upload_weights(weights, exact); !s.ok()) { return R::failure(s); }
+    // ---- select the primary packed shader format ---------------------------
+    // The shared operator set compiles the primary format plus a BF16 fallback
+    // whenever the primary is not BF16; a mixed native GGUF (Q8_0 projections +
+    // BF16 Markov head) therefore runs on primary Q8_0 with BF16 fallback.
+    bool need_q8 = false;
+    bool has_other = false;
+    Inkling2WeightFormat other = Inkling2WeightFormat::bf16;
+    bool mixed_precision = false;
+    Inkling2WeightFormat first_storage = Inkling2WeightFormat::bf16;
+    bool first_seen = false;
+    const auto add_format = [&](Inkling2WeightFormat f, bool track_mixed) {
+        if (track_mixed)
+        {
+            if (first_seen && f != first_storage) { mixed_precision = true; }
+            first_seen = true;
+            first_storage = f;
+        }
+        if (f == Inkling2WeightFormat::bf16) { return; }
+        if (f == Inkling2WeightFormat::q8_0)
+        {
+            need_q8 = true;
+            return;
+        }
+        has_other = true;
+        other = f;
+    };
+    for (const auto &t : engine->_weights)
+    {
+        if (t.valid() && !t.dense) { add_format(t.storage, true); }
+    }
+    if (packed_tables != nullptr)
+    {
+        add_format(packed_tables->token_embd.storage, false);
+        add_format(packed_tables->output.storage, false);
+    }
+    if (need_q8 && has_other)
+    {
+        return R::failure(err(StatusCode::unsupported,
+                              "cannot mix q8_0 with fp8_e4m3/w4_a16 storage in one DSpark engine"));
+    }
+    const Inkling2WeightFormat primary =
+        need_q8 ? Inkling2WeightFormat::q8_0
+                : (has_other ? other : Inkling2WeightFormat::bf16);
+    engine->_info.weight_format = primary;
+    engine->_info.mixed_precision = mixed_precision;
+    // Exactness bookkeeping against the stored GGUF types (when available).
+    if (exact != nullptr)
+    {
+        bool requantized = false;
+        const uint32_t slots = g.num_layers + 1u;
+        for (uint32_t r = 0u; r < kDsparkRoleCount; ++r)
+        {
+            const auto role = static_cast<DsparkRole>(r);
+            if (dspark_role_is_dense_f32(role) || role == DsparkRole::mask_embd) { continue; }
+            const bool per_layer = dspark_role_is_per_layer(role);
+            const uint32_t count = per_layer ? g.num_layers : 1u;
+            for (uint32_t s = 0u; s < count; ++s)
+            {
+                const auto slot = static_cast<size_t>(r) * slots +
+                                  (per_layer ? s : g.num_layers);
+                const auto &t = engine->_weights[slot];
+                if (!t.valid() || t.dense) { continue; }
+                const auto it = exact->find(slot);
+                if (it == exact->end())
+                {
+                    requantized = true;
+                    continue;
+                }
+                const auto src = it->second.gguf_type;
+                const bool exact_bf16 = src == static_cast<uint32_t>(
+                                                   luisa::inference::GgufTensorType::bf16) &&
+                                        t.storage == Inkling2WeightFormat::bf16;
+                const bool exact_q8 = src == static_cast<uint32_t>(
+                                                 luisa::inference::GgufTensorType::q8_0) &&
+                                      t.storage == Inkling2WeightFormat::q8_0;
+                if (!exact_bf16 && !exact_q8) { requantized = true; }
+            }
+        }
+        engine->_info.requantized = requantized;
+    }
     // Shared packed kernels only (the DSpark kernels live in DsparkOps);
     // Inkling2DslOps compiles the bf16 fallback pair when the format differs.
-    auto shared = Inkling2DslOps::create_shared(device, g.head_dim, options.format, 64u);
+    auto shared = Inkling2DslOps::create_shared(device, g.head_dim, primary, 64u);
     if (!shared.ok()) { return R::failure(shared.status); }
     engine->_shared_ops = std::move(*shared.value);
     auto ops = DsparkOps::create(device, g, *engine->_shared_ops);
     if (!ops.ok()) { return R::failure(ops.status); }
     engine->_ops = std::move(*ops.value);
     engine->_dense_gemv_shader = device.compile(make_dense_gemv_kernel());
-    const bool q8 = options.format == Inkling2WeightFormat::q8_0;
-    engine->_row_gather_shader = device.compile(make_packed_row_gather_kernel(q8));
+    engine->_row_gather_bf16_shader = device.compile(make_packed_row_gather_kernel(false));
+    engine->_row_gather_q8_shader = device.compile(make_packed_row_gather_kernel(true));
     engine->_argmax_partial_shader = device.compile(luisa::inference::dsl::make_qwen_greedy_argmax_partial_kernel());
     engine->_argmax_finish_shader = device.compile(luisa::inference::dsl::make_qwen_greedy_argmax_finish_kernel());
-    if (auto s = engine->upload_weights(weights, exact); !s.ok()) { return R::failure(s); }
-    engine->_token_embd = device.create_buffer<float>(static_cast<size_t>(need));
-    engine->_output = device.create_buffer<float>(static_cast<size_t>(need));
-    stream << engine->_token_embd.view().copy_from(luisa::span<const float>{tables.token_embd.data(), static_cast<size_t>(need)})
-           << engine->_output.view().copy_from(luisa::span<const float>{tables.output.data(), static_cast<size_t>(need)});
-    engine->_info.table_bytes = 2u * need * sizeof(float);
+    if (packed_tables != nullptr)
+    {
+        engine->_packed_tables = true;
+        engine->_borrowed_token_embd = packed_tables->token_embd;
+        engine->_borrowed_output = packed_tables->output;
+        engine->_info.table_bytes = 0u;// borrowed views, no device copy
+    }
+    else
+    {
+        engine->_token_embd = device.create_buffer<float>(static_cast<size_t>(need));
+        engine->_output = device.create_buffer<float>(static_cast<size_t>(need));
+        stream << engine->_token_embd.view().copy_from(luisa::span<const float>{
+                     tables->token_embd.data(), static_cast<size_t>(need)})
+               << engine->_output.view().copy_from(luisa::span<const float>{
+                     tables->output.data(), static_cast<size_t>(need)});
+        engine->_info.table_bytes = 2u * need * sizeof(float);
+    }
     if (auto s = engine->allocate_state(); !s.ok()) { return R::failure(s); }
     stream << synchronize();
+    // The initial uploads completed: release the host staging vectors.
+    engine->_upload_words_staging.clear();
+    engine->_upload_scales_staging.clear();
     if (auto s = engine->reset(); !s.ok()) { return R::failure(s); }
     return R::success(std::move(engine));
 }
@@ -358,38 +510,57 @@ Status DsparkEngine::upload_weights(const DsparkHostWeights &weights, const Exac
                 total += count * sizeof(float);
                 continue;
             }
-            const auto storage = resolve_storage(_options.format, cols);
-            tensor.storage = storage;
-            luisa::vector<uint32_t> words;
-            luisa::vector<float> scales;
-            const luisa::vector<std::byte> *raw = nullptr;
-            uint32_t raw_type = 0xFFFFFFFFu;
+            const ExactSource *exact_source = nullptr;
             if (exact != nullptr)
             {
                 const auto it = exact->find(static_cast<size_t>(r) * (g.num_layers + 1u) +
                                             (per_layer ? s : g.num_layers));
-                if (it != exact->end())
+                if (it != exact->end()) { exact_source = &it->second; }
+            }
+            auto storage = resolve_storage(_options.format, cols);
+            if (exact_source != nullptr && _options.preserve_native_format)
+            {
+                const auto src_type = exact_source->gguf_type;
+                const bool bf16_even = (count % 2u) == 0u;
+                if (src_type == static_cast<uint32_t>(luisa::inference::GgufTensorType::bf16) &&
+                    bf16_even)
                 {
-                    raw = &it->second;
-                    // The source type is recoverable from the payload size.
-                    raw_type = raw->size() == count * 2u
-                                   ? static_cast<uint32_t>(luisa::inference::GgufTensorType::bf16)
-                                   : static_cast<uint32_t>(luisa::inference::GgufTensorType::q8_0);
+                    storage = Inkling2WeightFormat::bf16;
+                }
+                else if (src_type ==
+                             static_cast<uint32_t>(luisa::inference::GgufTensorType::q8_0) &&
+                         cols % 32u == 0u)
+                {
+                    storage = Inkling2WeightFormat::q8_0;
                 }
             }
+            tensor.storage = storage;
+            luisa::vector<uint32_t> words;
+            luisa::vector<float> scales;
+            const luisa::vector<std::byte> *raw =
+                exact_source != nullptr ? &exact_source->bytes : nullptr;
+            const uint32_t raw_type = exact_source != nullptr ? exact_source->gguf_type : 0xFFFFFFFFu;
             if (auto st = pack_tensor(role, rows, cols, values, raw, raw_type, storage, words, scales);
                 !st.ok())
             {
                 return st;
             }
-        tensor.words = _device->create_buffer<uint32_t>(words.size());
-            *_stream << tensor.words.view().copy_from(luisa::span<const uint32_t>{words.data(), words.size()});
-            total += words.size() * sizeof(uint32_t);
+            tensor.words = _device->create_buffer<uint32_t>(words.size());
+            _upload_words_staging.emplace_back(std::move(words));
+            {
+                const auto &staged = _upload_words_staging.back();
+                *_stream << tensor.words.view().copy_from(
+                    luisa::span<const uint32_t>{staged.data(), staged.size()});
+                total += staged.size() * sizeof(uint32_t);
+            }
             if (!scales.empty())
             {
                 tensor.scales = _device->create_buffer<float>(scales.size());
-                *_stream << tensor.scales.view().copy_from(luisa::span<const float>{scales.data(), scales.size()});
-                total += scales.size() * sizeof(float);
+                _upload_scales_staging.emplace_back(std::move(scales));
+                const auto &staged = _upload_scales_staging.back();
+                *_stream << tensor.scales.view().copy_from(
+                    luisa::span<const float>{staged.data(), staged.size()});
+                total += staged.size() * sizeof(float);
             }
         }
     }
@@ -419,8 +590,11 @@ Status DsparkEngine::allocate_state() noexcept
     alloc(_cur, static_cast<size_t>(B) * H);
     alloc(_norm, static_cast<size_t>(B) * H);
     alloc(_q, static_cast<size_t>(B) * g.q_dim());
-    alloc(_k, static_cast<size_t>(B) * g.kv_dim());
-    alloc(_v, static_cast<size_t>(B) * g.kv_dim());
+    // inject() projects up to _inject_chunk (64) context positions into _k/_v,
+    // while draft_block uses B rows; size for the larger of the two.
+    const uint32_t kv_rows = std::max<uint32_t>(B, _inject_chunk);
+    alloc(_k, static_cast<size_t>(kv_rows) * g.kv_dim());
+    alloc(_v, static_cast<size_t>(kv_rows) * g.kv_dim());
     alloc(_attn, static_cast<size_t>(B) * g.q_dim());
     alloc(_res, static_cast<size_t>(B) * H);
     alloc(_gate, static_cast<size_t>(B) * g.ffn_hidden);
@@ -515,7 +689,7 @@ Status DsparkEngine::dense_matmul(compute::CommandList &cmd, compute::BufferView
     auto plan = plan_flat(static_cast<uint64_t>(rows) * outputs * 32u, 32u);
     if (!plan.ok()) { return plan.status; }
     cmd << _dense_gemv_shader(x, w, y, rows, outputs, contraction)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -614,10 +788,12 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
         return err(StatusCode::invalid_argument, "feature span too small");
     }
     luisa::vector<float> enc;
+    luisa::vector<float> ctx_enc;
     luisa::vector<float> norm_row;
     if (!g.has_markov_context)
     {
         enc.assign(static_cast<size_t>(_inject_chunk) * H, 0.0f);
+        ctx_enc.assign(H, 0.0f);
         norm_row.resize(H);
     }
     for (uint32_t done = 0u; done < tokens;)
@@ -625,9 +801,7 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
         const uint32_t chunk = tokens - done < _inject_chunk ? tokens - done : _inject_chunk;
         const size_t count = static_cast<size_t>(chunk) * T * H;
         const float *chunk_feats = features.data() + static_cast<size_t>(done) * T * H;
-        fprintf(stderr, "[dbg] feats upload count=%zu\n", count);
-        _cmd << _feats.view().copy_from(luisa::span<const float>{chunk_feats, count});
-        fprintf(stderr, "[dbg] feats upload queued\n");
+        _cmd << _feats.view(0u, count).copy_from(luisa::span<const float>{chunk_feats, count});
         const uint32_t pos0 = _position + done;
         for (uint32_t il = 0u; il < g.num_layers; ++il)
         {
@@ -648,16 +822,15 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
                 // Per-layer softmax fuse row il + dflare_norm.
                 const auto *flare = tensor(DsparkRole::dflare_norm, il);
                 if (flare == nullptr) { return err_missing(DsparkRole::dflare_norm, il); }
-                fprintf(stderr, "[dbg] il=%u flare readback\n", il);
                 _cmd << flare->f32.view().copy_to(luisa::span<float>{norm_row.data(), static_cast<size_t>(H)});
                 if (auto s = commit_and_wait(); !s.ok()) { return s; }
-                fprintf(stderr, "[dbg] il=%u flare readback done\n", il);
                 host_fuse_mix(chunk_feats, chunk, il, norm_row.data(), enc.data());
-                fprintf(stderr, "[dbg] il=%u mix upload\n", il);
-                _cmd << _mix.view().copy_from(luisa::span<const float>{enc.data(), static_cast<size_t>(chunk) * H});
+                _cmd << _mix.view(0u, static_cast<size_t>(chunk) * H)
+                            .copy_from(luisa::span<const float>{enc.data(), static_cast<size_t>(chunk) * H});
             }
-            fprintf(stderr, "[dbg] il=%u k proj\n", il);
-            const bool ctx = g.has_markov_context;
+            const bool ctx = tensor(DsparkRole::attn_k_ctx, il) != nullptr &&
+                             tensor(DsparkRole::attn_v_ctx, il) != nullptr &&
+                             tensor(DsparkRole::attn_k_ctx_norm, il) != nullptr;
             if (auto s = project(ctx ? DsparkRole::attn_k_ctx : DsparkRole::attn_k, il,
                                  _mix.view(), _k.view(), chunk);
                 !s.ok())
@@ -672,7 +845,6 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
             }
             const auto *knorm = tensor(ctx ? DsparkRole::attn_k_ctx_norm : DsparkRole::attn_k_norm, il);
             if (knorm == nullptr) { return err_missing(DsparkRole::attn_k_norm, il); }
-            fprintf(stderr, "[dbg] il=%u head_norm\n", il);
             if (auto s = _ops->head_norm(_cmd, _k.view(), knorm->f32.view(), chunk, g.num_kv_heads);
                 !s.ok())
             {
@@ -682,7 +854,6 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
             {
                 return s;
             }
-            fprintf(stderr, "[dbg] il=%u kv_append\n", il);
             if (auto s = _shared_ops->kv_append(_cmd, _k.view(), _v.view(), _k_cache[il].view(),
                                                 _v_cache[il].view(), pos0, chunk, g.kv_dim(),
                                                 _options.max_context, false);
@@ -709,8 +880,10 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
                 {
                     return err_missing(DsparkRole::markov_ctx_mix, 0u);
                 }
-                _cmd << _feats.view().copy_from(luisa::span<const float>{
-                    chunk_feats + static_cast<size_t>(last) * T * H, static_cast<size_t>(T) * H});
+                _cmd << _feats.view(0u, static_cast<size_t>(T) * H)
+                            .copy_from(luisa::span<const float>{
+                                chunk_feats + static_cast<size_t>(last) * T * H,
+                                static_cast<size_t>(T) * H});
                 if (auto s = _ops->tap_mix(_cmd, _feats.view(), mix->f32.view(), mnorm->f32.view(),
                                            _context_state.view(), 1u);
                     !s.ok())
@@ -722,10 +895,13 @@ Status DsparkEngine::inject(luisa::span<const float> features, uint32_t tokens) 
             {
                 // context = mix_target_features(features, n_layer, dspark_norm):
                 // the LAST fuse row with the global dspark_norm, kept for the
-                // Markov head's features segment.
+                // Markov head's features segment. Use a separate host buffer so
+                // the final layer's async _mix H2D copy from `enc` is never
+                // overwritten before commit_and_wait().
                 host_fuse_mix(chunk_feats + static_cast<size_t>(last) * T * H, 1u,
-                              g.num_layers, _host_dnorm.data(), enc.data());
-                _cmd << _context_state.view().copy_from(luisa::span<const float>{enc.data(), static_cast<size_t>(H)});
+                              g.num_layers, _host_dnorm.data(), ctx_enc.data());
+                _cmd << _context_state.view().copy_from(
+                    luisa::span<const float>{ctx_enc.data(), static_cast<size_t>(H)});
             }
         }
         done += chunk;
@@ -751,9 +927,22 @@ Status DsparkEngine::draft_block(uint32_t anchor_token, uint32_t drafts,
     // ---- input block --------------------------------------------------------
     _host_ids.assign(1u, anchor_token);
     _cmd << _ids.view().copy_from(luisa::span<const uint32_t>{_host_ids.data(), 1u});
-    if (auto s = _shared_ops->gather_rows(_cmd, _token_embd.view(), _ids.view(), _embd_row.view(),
-                                          1u, H);
-        !s.ok())
+    if (_packed_tables)
+    {
+        const auto scales = static_cast<bool>(_borrowed_token_embd.scales)
+                                ? _borrowed_token_embd.scales
+                                : _dummy.view();
+        if (auto s = _shared_ops->embed_with_format(
+                _cmd, _borrowed_token_embd.storage, _borrowed_token_embd.group, _ids.view(),
+                _borrowed_token_embd.words, scales, _embd_row.view(), 1u, H, g.vocab_padded);
+            !s.ok())
+        {
+            return s;
+        }
+    }
+    else if (auto s = _shared_ops->gather_rows(_cmd, _token_embd.view(), _ids.view(),
+                                               _embd_row.view(), 1u, H);
+             !s.ok())
     {
         return s;
     }
@@ -833,10 +1022,26 @@ Status DsparkEngine::draft_block(uint32_t anchor_token, uint32_t drafts,
     {
         return s;
     }
-    // Borrowed LM head (dense F32, exact). The borrowed table has vocab_padded
-    // rows; the Markov path reads the first V columns of each padded row.
+    // Borrowed LM head. Packed borrowed tables run the packed matmul kernel
+    // directly on the shared device views; the FP32 path uses the exact dense
+    // GEMV. The borrowed table has vocab_padded rows; the Markov path reads the
+    // first V columns of each padded row.
     const uint32_t VP = g.vocab_padded;
-    if (auto s = dense_matmul(_cmd, _hidden.view(), _output.view(), _base.view(), B, VP, H); !s.ok())
+    if (_packed_tables)
+    {
+        const auto scales = static_cast<bool>(_borrowed_output.scales)
+                                ? _borrowed_output.scales
+                                : _dummy.view();
+        if (auto s = _shared_ops->packed_matmul_with_format(
+                _cmd, _borrowed_output.storage, _borrowed_output.group, _hidden.view(),
+                _borrowed_output.words, scales, _base.view(), B, VP, H);
+            !s.ok())
+        {
+            return s;
+        }
+    }
+    else if (auto s = dense_matmul(_cmd, _hidden.view(), _output.view(), _base.view(), B, VP, H);
+             !s.ok())
     {
         return s;
     }
@@ -866,10 +1071,12 @@ Status DsparkEngine::draft_block(uint32_t anchor_token, uint32_t drafts,
         _cmd << _joint.view(0u, R).copy_from(_state.view());
         _host_ids.assign(1u, prev);
         _cmd << _ids.view().copy_from(luisa::span<const uint32_t>{_host_ids.data(), 1u});
-        _cmd << _row_gather_shader(_ids.view(), w1->words.view(),
-                                   static_cast<bool>(w1->scales) ? w1->scales.view() : _dummy.view(),
-                                   _joint.view(R, R), R, w1->rows)
-                   .dispatch(gather_plan.value->first);
+        auto &row_gather = w1->storage == Inkling2WeightFormat::q8_0 ? _row_gather_q8_shader
+                                                                     : _row_gather_bf16_shader;
+        _cmd << row_gather(_ids.view(), w1->words.view(),
+                           static_cast<bool>(w1->scales) ? w1->scales.view() : _dummy.view(),
+                           _joint.view(R, R), R, w1->rows)
+                   .dispatch(gather_plan.value->first, gather_plan.value->second);
         // features = [hidden_i | context_state] in BOTH variants (mainline
         // f_rnn / unsloth fused context of the last committed position).
         _cmd << _joint.view(2u * R, H).copy_from(_hidden.view(static_cast<size_t>(i) * H, H));
@@ -894,7 +1101,7 @@ Status DsparkEngine::draft_block(uint32_t anchor_token, uint32_t drafts,
                                                                             : _dummy.view(),
                                               w2b != nullptr ? w2b->f32.view()
                                                              : compute::BufferView<float>{},
-                                              _markov.view(), _col.view());
+                                              _markov.view(), _col.view(), w2->storage);
                 !s.ok())
             {
                 return s;
@@ -918,9 +1125,23 @@ Status DsparkEngine::draft_block(uint32_t anchor_token, uint32_t drafts,
             {
                 return s;
             }
-            if (auto s = dense_matmul(_cmd, _correction.view(), _output.view(), _bias_row.view(),
-                                      1u, V, H);
-                !s.ok())
+            if (_packed_tables)
+            {
+                const auto scales = static_cast<bool>(_borrowed_output.scales)
+                                        ? _borrowed_output.scales
+                                        : _dummy.view();
+                if (auto s = _shared_ops->packed_matmul_with_format(
+                        _cmd, _borrowed_output.storage, _borrowed_output.group,
+                        _correction.view(), _borrowed_output.words, scales, _bias_row.view(), 1u,
+                        V, H);
+                    !s.ok())
+                {
+                    return s;
+                }
+            }
+            else if (auto s = dense_matmul(_cmd, _correction.view(), _output.view(),
+                                           _bias_row.view(), 1u, V, H);
+                     !s.ok())
             {
                 return s;
             }

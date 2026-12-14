@@ -64,6 +64,11 @@ struct DsparkGeometry
     uint32_t eos_id{0u};              // tokenizer.ggml.eos_token_id
     uint32_t pad_id{0u};              // tokenizer.ggml.padding_token_id (optional)
     bool has_markov_context{false};   // mainline RNN-head variant
+    // Both shipped variants carry the context K/V projections
+    // (attn_k_ctx / attn_v_ctx / attn_k_ctx_norm); legacy/synthetic Unsloth
+    // fixtures may omit them, in which case the attn_k/attn_v/attn_k_norm
+    // fallback is used. Detected from the GGUF manifest by the loader.
+    bool has_ctx_projections{false};
     bool sample_from_anchor{false};   // dflash.sample_from_anchor (must be false here)
 
     [[nodiscard]] uint32_t q_dim() const noexcept { return num_heads * head_dim; }

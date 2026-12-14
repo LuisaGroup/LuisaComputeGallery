@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include <luisa/core/clock.h>
+#include <luisa/core/logging.h>
 
 #include "inference/common/backend_caps.h"
 
@@ -26,6 +28,84 @@ namespace
 {
     return ctrl >= 3u;
 }
+
+// Deterministic activation footprint of Inkling2Engine::allocate_activations()
+// for a prefill chunk of T tokens (excludes the optional tap capture buffer,
+// which the caller adds when capture_taps is enabled).
+[[nodiscard]] uint64_t inkling2_activation_bytes(const Inkling2Geometry &g, uint32_t T) noexcept
+{
+    const uint64_t t = T;
+    const uint64_t H = g.hidden_size;
+    const uint64_t Q = g.q_dim();
+    const uint64_t KV = g.kv_dim();
+    const uint64_t R = g.rel_dim();
+    const uint64_t E = g.moe_num_experts;
+    const uint64_t I = g.moe_intermediate_size;
+    const uint64_t K = g.moe_top_k;
+    const uint64_t NH = g.num_attention_heads;
+    const uint64_t NKV = g.num_kv_heads;
+    const uint64_t C = g.conv_channels();
+    const uint64_t rel = g.rel_extent;
+    const uint64_t blocks = g.num_blocks();
+    const uint64_t bank = g.max_bank_blocks() + 1u;
+    const uint64_t rank = g.loop_gate_rank;
+    const uint64_t V = g.vocab_size_unpadded;
+    const uint64_t sum_floats =
+        t * H +// _cur
+        t * H +// _inp_sa
+        t * H +// _ffn_inp
+        t * H +// _prelude
+        t * H +// _bank_out
+        4u * t * H +// _messages
+        4u * t * H +// _mix_out
+        3u * t * H +// _attn_in[3]
+        t * 2u * H +// _ctrl_concat
+        t * rank +// _ctrl_h
+        t * H +// _ctrl_gain
+        t * H +// _ctrl_forget
+        t * Q +// _q
+        t * KV +// _k
+        t * KV +// _v
+        t * R +// _r
+        t * NH +// _sinks
+        t * Q +// _gate
+        t * g.sconv_kernel_size * NKV +// _dyn
+        t * C +// _conv_tmp
+        t * H +// _conv_out
+        t * H +// _conv_h
+        t * NH * (rel + 1u) +// _bias
+        t * Q +// _attn_out
+        t * H +// _moe_x
+        t * E +// _router_logits
+        t * K +// _router_weights
+        t * K * H +// _x_grouped
+        t * K * g.gate_up_cols() +// _expert_gu
+        t * K * I +// _expert_act
+        t * K * H +// _expert_y
+        t * K * H +// _slot_outs
+        t * H +// _moe_out
+        H +// _lm_row
+        V +// _logits_dev
+        t +// _tau
+        2u * blocks * t * H +// _blocks + _prelude_blocks
+        bank * t * H;// _bank_states
+    const uint64_t tk = t * K < 1u ? 1u : t * K;
+    const uint64_t tv = t < 1u ? 1u : t;
+    const uint64_t sum_u32 = 4u * tk + 1u + tv;// router_indices,srows,perm,slot_ids + lm_index + ids_dev
+    return 4u * sum_floats + 4u * sum_u32;
+}
+
+// Realistic per-engine budget breakdown shared by the auto-explicit paths.
+struct Inkling2BudgetPlan
+{
+    uint64_t total_budget_bytes{0u};
+    uint64_t manager_budget_bytes{0u};
+    uint64_t kv_conv_bytes{0u};
+    uint64_t activation_bytes{0u};
+    uint64_t drafter_reserve_bytes{0u};
+    uint64_t safety_headroom_bytes{0u};
+    uint64_t available_ceiling_bytes{0u};
+};
 
 }// namespace
 
@@ -85,7 +165,8 @@ Result<Inkling2Engine::Ptr> Inkling2Engine::create_with_sources(compute::Device 
                                                                 const Inkling2EngineOptions &options,
                                                                 const Inkling2Model *model,
                                                                 const Inkling2MockCheckpoint *mock,
-                                                                const Inkling2PerfMockProvider *perf) noexcept
+                                                                const Inkling2PerfMockProvider *perf,
+                                                                Inkling2Model::Ptr owned_model) noexcept
 {
     using R = Result<Inkling2Engine::Ptr>;
     if (auto s = options.validate(); !s.ok())
@@ -106,26 +187,136 @@ Result<Inkling2Engine::Ptr> Inkling2Engine::create_with_sources(compute::Device 
                                      "MoE offloading requires (use --no-offload to override)",
                                      luisa::string{device.backend_name()}));
     }
+    // ---- validate tap capture configuration --------------------------------
+    if (resolved.capture_taps)
+    {
+        for (const uint32_t tap : resolved.tap_layers)
+        {
+            if (tap > geometry.num_virtual_layers())
+            {
+                return R::failure(err_engine(
+                    StatusCode::invalid_argument,
+                    "capture tap layer is outside the virtual visit schedule",
+                    std::to_string(tap).c_str()));
+            }
+        }
+    }
+    // ---- deterministic non-weight device footprints -------------------------
+    auto state = Inkling2SequenceState::create(device, geometry, resolved.max_context,
+                                               resolved.max_prefill_chunk);
+    if (!state.ok())
+    {
+        return R::failure(state.status);
+    }
+    const uint64_t kv_conv_bytes = (*state.value)->total_bytes();
+    const uint64_t base_activation_bytes =
+        inkling2_activation_bytes(geometry, resolved.max_prefill_chunk);
+    const uint64_t tap_count = resolved.capture_taps ? resolved.tap_layers.size() : 0u;
+    const uint64_t tap_bytes =
+        tap_count * static_cast<uint64_t>(resolved.max_context) * geometry.hidden_size * sizeof(float);
+    const uint64_t activation_bytes = base_activation_bytes + tap_bytes;
+    const uint64_t total_vram = caps.total_memory_bytes;
+    const uint64_t safety_headroom = std::max<uint64_t>(
+        1536ull * 1024ull * 1024ull, total_vram > 0u ? total_vram * 12ull / 100ull : 0ull);
+    Inkling2WeightConfig weight_config = resolved.weights;
+    Inkling2BudgetPlan budget;
+    budget.kv_conv_bytes = kv_conv_bytes;
+    budget.activation_bytes = activation_bytes;
+    budget.drafter_reserve_bytes = resolved.drafter_reserve_bytes;
+    budget.safety_headroom_bytes = safety_headroom;
+    if (weight_config.vram_budget_bytes == 0u)
+    {
+        // Auto: start from LIVE free VRAM when the backend reports it (Windows
+        // WDDM leaves ~3 GiB used before the process allocates anything), else
+        // 75% of total, then subtract KV/conv state, activation scratch, the
+        // optional co-resident drafter and a >=1.5 GiB / 12% safety headroom.
+        uint64_t ceiling = 0u;
+        if (caps.free_memory_bytes > 0u)
+        {
+            ceiling = caps.total_memory_bytes > 0u
+                          ? std::min(caps.free_memory_bytes, caps.total_memory_bytes)
+                          : caps.free_memory_bytes;
+        }
+        else if (caps.total_memory_bytes > 0u)
+        {
+            ceiling = caps.total_memory_bytes / 4u * 3u;
+        }
+        else
+        {
+            ceiling = 6ull * 1024ull * 1024ull * 1024ull;
+        }
+        const uint64_t deductions =
+            kv_conv_bytes + activation_bytes + resolved.drafter_reserve_bytes + safety_headroom;
+        const uint64_t manager_budget = ceiling > deductions ? ceiling - deductions : 0u;
+        // total_budget is the available ceiling; manager_pool is what remains
+        // for persistent trunk + sparse routed experts after state/scratch/
+        // drafter/headroom. tracked_total <= total_budget always holds.
+        budget.total_budget_bytes = ceiling;
+        budget.manager_budget_bytes = manager_budget;
+        budget.available_ceiling_bytes = ceiling;
+        weight_config.vram_budget_bytes = manager_budget;
+    }
+    else
+    {
+        // Explicit --vram-budget caps the TOTAL engine tracked VRAM: KV/conv
+        // state and activation scratch are subtracted to derive the weight
+        // manager budget (which covers persistent trunk + sparse offload pool).
+        const uint64_t explicit_budget = weight_config.vram_budget_bytes;
+        const uint64_t deductions = kv_conv_bytes + activation_bytes + resolved.drafter_reserve_bytes;
+        const uint64_t manager_budget = explicit_budget > deductions ? explicit_budget - deductions : 0u;
+        budget.total_budget_bytes = explicit_budget;
+        budget.manager_budget_bytes = manager_budget;
+        budget.available_ceiling_bytes = explicit_budget;
+        budget.safety_headroom_bytes = 0u;
+        weight_config.vram_budget_bytes = manager_budget;
+    }
+    weight_config.sparse_tile_bytes = resolved.sparse_tile_bytes;
     Inkling2Engine::Ptr engine{new (luisa::allocate_with_allocator<Inkling2Engine>())
                                    Inkling2Engine{device, stream}};
     engine->_geometry = geometry;
     engine->_options = resolved;
     engine->_bench_ctx.set_timing_mode(resolved.bench_mode);
+    engine->_state = std::move(*state.value);
+    engine->_tap_layers = resolved.tap_layers;
+    engine->_tap_count = static_cast<uint32_t>(tap_count);
+    engine->_total_budget_bytes = budget.total_budget_bytes;
+    engine->_offload_pool_budget_bytes = budget.manager_budget_bytes;
     // ---- weights -----------------------------------------------------------
-    Inkling2WeightConfig weight_config = resolved.weights;
-    if (weight_config.vram_budget_bytes == 0u)
-    {
-        const uint64_t total = caps.total_memory_bytes;
-        const uint64_t auto_budget = total > 0u ? total / 4u * 3u : 6ull * 1024ull * 1024ull * 1024ull;
-        weight_config.vram_budget_bytes = std::max<uint64_t>(auto_budget, 2ull * 1024ull * 1024ull * 1024ull);
-    }
-    weight_config.sparse_tile_bytes = resolved.sparse_tile_bytes;
     Result<Inkling2WeightStore::Ptr> store =
-        model != nullptr ? Inkling2WeightStore::create(device, stream, *model, weight_config)
+        model != nullptr ? Inkling2WeightStore::create(device, stream, *model, weight_config,
+                                                       std::move(owned_model))
         : mock != nullptr ? Inkling2WeightStore::create_from_mock(device, stream, *mock, weight_config)
                           : Inkling2WeightStore::create_from_perf_mock(device, stream, *perf, weight_config);
     if (!store.ok())
     {
+        if (store.status.code == StatusCode::out_of_memory)
+        {
+            luisa::string detail = store.status.message;
+            if (!store.status.detail.empty())
+            {
+                detail += ": ";
+                detail += store.status.detail;
+            }
+            const auto append_kv = [&detail](const char *key, uint64_t value) {
+                detail += " ";
+                detail += key;
+                detail += "=";
+                detail += std::to_string(value).c_str();
+            };
+            detail += " | engine budget:";
+            append_kv("total", budget.total_budget_bytes);
+            append_kv("manager_pool", budget.manager_budget_bytes);
+            append_kv("kv_state", kv_conv_bytes);
+            append_kv("activations", activation_bytes);
+            append_kv("drafter_reserve", resolved.drafter_reserve_bytes);
+            append_kv("safety_headroom", budget.safety_headroom_bytes);
+            append_kv("backend_free", caps.free_memory_bytes);
+            append_kv("backend_total", caps.total_memory_bytes);
+            return R::failure(err_engine(
+                StatusCode::out_of_memory,
+                "Inkling-2 VRAM budget cannot hold the persistent trunk plus one routed expert",
+                std::move(detail)));
+        }
         return R::failure(store.status);
     }
     engine->_weights = std::move(*store.value);
@@ -136,13 +327,6 @@ Result<Inkling2Engine::Ptr> Inkling2Engine::create_with_sources(compute::Device 
         return R::failure(ops.status);
     }
     engine->_ops = std::move(*ops.value);
-    auto state = Inkling2SequenceState::create(device, geometry, resolved.max_context,
-                                               resolved.max_prefill_chunk);
-    if (!state.ok())
-    {
-        return R::failure(state.status);
-    }
-    engine->_state = std::move(*state.value);
     if (auto s = engine->allocate_activations(); !s.ok())
     {
         return R::failure(s);
@@ -174,12 +358,33 @@ Result<Inkling2Engine::Ptr> Inkling2Engine::create_with_sources(compute::Device 
     info.sparse_offload = !weight_config.disable_offload;
     info.pinned_router_download = false;// pinned staging is not wired on this path
     info.backend_total_bytes = caps.total_memory_bytes;
-    info.backend_free_bytes = 0u;
+    info.backend_free_bytes = caps.free_memory_bytes;
+    info.total_budget_bytes = budget.total_budget_bytes;
+    info.offload_pool_budget_bytes = budget.manager_budget_bytes;
     info.startup_ms = std::chrono::duration<double, std::milli>(end - begin).count();
     info.jit_compile_ms = std::chrono::duration<double, std::milli>(jit_end - jit_begin).count();
     info.weight_source = model != nullptr ? luisa::string{"gguf"}
                         : mock != nullptr ? luisa::string{"mock_small"}
                                           : luisa::string{"mock_perf"};
+    {
+        const auto &stats = engine->_weights->buffer_stats();
+        const uint64_t persistent_mib = (stats.persistent_bytes + 524287ull) / 1048576ull;
+        const uint64_t kv_mib = (kv_conv_bytes + 524287ull) / 1048576ull;
+        const uint64_t act_mib = (activation_bytes + 524287ull) / 1048576ull;
+        const uint64_t pool_mib = (budget.manager_budget_bytes + 524287ull) / 1048576ull;
+        const uint64_t offload_mib =
+            budget.manager_budget_bytes > stats.persistent_bytes
+                ? (budget.manager_budget_bytes - stats.persistent_bytes + 524287ull) / 1048576ull
+                : 0ull;
+        LUISA_INFO("Inkling-2 VRAM budget: total={} MiB persistent_weights={} MiB kv_state={} MiB "
+                   "activations={} MiB manager_pool={} MiB offload_pool={} MiB "
+                   "max_resident_experts={} backend_free={} MiB backend_total={} MiB {}",
+                   (budget.total_budget_bytes + 524287ull) / 1048576ull, persistent_mib, kv_mib,
+                   act_mib, pool_mib, offload_mib, engine->_weights->max_wave_experts(),
+                   (caps.free_memory_bytes + 524287ull) / 1048576ull,
+                   (caps.total_memory_bytes + 524287ull) / 1048576ull,
+                   resolved.weights.vram_budget_bytes == 0u ? "auto" : "explicit");
+    }
     engine->update_memory_snapshot();
     return R::success(std::move(engine));
 }
@@ -189,6 +394,20 @@ Result<Inkling2Engine::Ptr> Inkling2Engine::create(compute::Device &device, comp
                                                    const Inkling2EngineOptions &options) noexcept
 {
     return create_with_sources(device, stream, model.geometry(), options, &model, nullptr, nullptr);
+}
+
+Result<Inkling2Engine::Ptr> Inkling2Engine::create(compute::Device &device, compute::Stream &stream,
+                                                   Inkling2Model::Ptr model,
+                                                   const Inkling2EngineOptions &options) noexcept
+{
+    if (model == nullptr)
+    {
+        return Result<Ptr>::failure(
+            err_engine(StatusCode::invalid_argument, "Inkling2Engine::create got a null model"));
+    }
+    const Inkling2Geometry geometry = model->geometry();
+    return create_with_sources(device, stream, geometry, options, model.get(), nullptr, nullptr,
+                               std::move(model));
 }
 
 Result<Inkling2Engine::Ptr> Inkling2Engine::create_from_mock(compute::Device &device,
@@ -279,6 +498,11 @@ Status Inkling2Engine::allocate_activations() noexcept
     _logits_dev = make(g.vocab_size_unpadded);
     _dummy_scales = _device->create_buffer<float>(1u);
     _dummy_ids = _device->create_buffer<uint32_t>(1u);
+    if (_tap_count > 0u)
+    {
+        _taps_dev = _device->create_buffer<float>(
+            static_cast<size_t>(_tap_count) * _options.max_context * H);
+    }
     _activation_bytes =
         4ull * (static_cast<uint64_t>(_cur.size()) + _inp_sa.size() + _ffn_inp.size() +
                 _prelude.size() + _bank_out.size() + _messages.size() + _mix_out.size() +
@@ -292,7 +516,8 @@ Status Inkling2Engine::allocate_activations() noexcept
                 _lm_row.size() + _logits_dev.size() + _tau.size()) +
         4ull * (_blocks.size() + _prelude_blocks.size() + _bank_states.size()) +
         4ull * (_router_indices.size() + _slot_rows.size() + _token_perm.size() + _slot_ids.size() +
-                _lm_index.size() + _ids_dev.size());
+                _lm_index.size() + _ids_dev.size()) +
+        static_cast<uint64_t>(_tap_count) * _options.max_context * H * sizeof(float);
     // Router identity map (slot_rows[t * K + k] == t * K + k).
     _host_slot_rows.resize(static_cast<size_t>(T) * K);
     for (uint32_t i = 0u; i < T * K; ++i)
@@ -766,6 +991,8 @@ Status Inkling2Engine::run_layer(uint32_t pass, uint32_t ip, uint32_t T) noexcep
     {
         return s;
     }
+    // Optional speculative-decoding tap: capture the post-visit hidden state.
+    capture_tap(il, _cur.view(), T);
     (void)controlled;
     (void)ctrl_is_ffn;
     return Status::success();
@@ -1176,6 +1403,8 @@ Status Inkling2Engine::forward(luisa::span<const uint32_t> tokens,
     {
         return s;
     }
+    // Final hidden-state tap (tap index == num_virtual_layers()).
+    capture_tap(g.num_virtual_layers(), _cur.view(), T);
     _host_ids[0] = T - 1u;
     _cmd << _lm_index.view().copy_from(luisa::span<const uint32_t>{_host_ids.data(), 1u});
     if (auto s = _ops->gather_rows(_cmd, _cur.view(), _lm_index.view(), _lm_row.view(), 1u, H);
@@ -1208,6 +1437,62 @@ Status Inkling2Engine::forward(luisa::span<const uint32_t> tokens,
         logits_out->assign(_host_logits.begin(), _host_logits.end());
     }
     _position += T;
+    return Status::success();
+}
+
+void Inkling2Engine::capture_tap(uint32_t tap_id, compute::BufferView<float> src,
+                                 uint32_t tokens) noexcept
+{
+    if (_tap_count == 0u || !_taps_dev || tokens == 0u)
+    {
+        return;
+    }
+    const uint32_t H = _geometry.hidden_size;
+    const uint32_t context = _options.max_context;
+    for (uint32_t j = 0u; j < _tap_count; ++j)
+    {
+        if (_tap_layers[j] != tap_id) { continue; }
+        const uint64_t offset =
+            static_cast<uint64_t>(j) * context * H + static_cast<uint64_t>(_position) * H;
+        auto dst = _taps_dev.view().subview(offset, static_cast<size_t>(tokens) * H);
+        (void)_ops->copy(_cmd, src, dst, tokens * H);
+    }
+}
+
+Status Inkling2Engine::read_taps(uint32_t token_begin, uint32_t token_count,
+                                 luisa::vector<float> &out) noexcept
+{
+    if (_tap_count == 0u || !_taps_dev)
+    {
+        return err_engine(StatusCode::invalid_argument, "tap capture is not enabled on this engine");
+    }
+    if (token_count == 0u || static_cast<uint64_t>(token_begin) + token_count > _position ||
+        static_cast<uint64_t>(token_begin) + token_count > _options.max_context)
+    {
+        return err_engine(StatusCode::invalid_argument, "tap token range is out of bounds",
+                          std::to_string(token_begin).c_str());
+    }
+    const uint32_t H = _geometry.hidden_size;
+    const size_t per_tap = static_cast<size_t>(token_count) * H;
+    luisa::vector<float> tmp(static_cast<size_t>(_tap_count) * per_tap, 0.0f);
+    for (uint32_t j = 0u; j < _tap_count; ++j)
+    {
+        const uint64_t offset = static_cast<uint64_t>(j) * _options.max_context * H +
+                                static_cast<uint64_t>(token_begin) * H;
+        auto src = _taps_dev.view().subview(offset, per_tap);
+        _cmd << src.copy_to(luisa::span<float>{tmp.data() + j * per_tap, per_tap});
+    }
+    if (auto s = commit_and_wait(); !s.ok()) { return s; }
+    out.assign(static_cast<size_t>(token_count) * _tap_count * H, 0.0f);
+    for (uint32_t t = 0u; t < token_count; ++t)
+    {
+        for (uint32_t j = 0u; j < _tap_count; ++j)
+        {
+            const float *src = tmp.data() + j * per_tap + static_cast<size_t>(t) * H;
+            float *dst = out.data() + (static_cast<size_t>(t) * _tap_count + j) * H;
+            std::memcpy(dst, src, static_cast<size_t>(H) * sizeof(float));
+        }
+    }
     return Status::success();
 }
 
@@ -1283,22 +1568,36 @@ void Inkling2Engine::update_memory_snapshot() noexcept
                                   snapshot.vram_offload_resident +
                                   snapshot.vram_offload_free_heaps +
                                   (_state ? _state->total_bytes() : 0u) + _activation_bytes;
-    snapshot.vram_peak_tracked = std::max(snapshot.vram_peak_tracked,
-                                          snapshot.vram_total_tracked);
-    const auto caps = _device != nullptr ? luisa::inference::qwen_probe_backend_caps(*_device)
-                                         : luisa::inference::QwenBackendCaps{};
-    snapshot.vram_backend_free = 0u;
-    snapshot.vram_backend_total = caps.total_memory_bytes;
+    // Persist the true high-water mark across calls (a fresh local snapshot
+    // always starts at 0, so comparing a local value never tracked a peak).
+    _vram_peak_tracked = std::max(_vram_peak_tracked, snapshot.vram_total_tracked);
+    snapshot.vram_peak_tracked = _vram_peak_tracked;
+    uint64_t backend_total = 0u;
+    uint64_t backend_free = 0u;
+    if (_device != nullptr)
+    {
+        (void)luisa::inference::qwen_query_device_memory(*_device, backend_total, backend_free);
+    }
+    snapshot.vram_backend_free = backend_free;
+    snapshot.vram_backend_total = backend_total;
     inkling2_process_memory(snapshot.host_process_rss, snapshot.host_peak_rss);
     _bench_ctx.set_memory(snapshot);
     _info.offload_resident_bytes = snapshot.vram_offload_resident;
     _info.total_tracked_bytes = snapshot.vram_total_tracked;
+    _info.total_budget_bytes = _total_budget_bytes;
+    _info.offload_pool_budget_bytes = _offload_pool_budget_bytes;
+    _info.backend_total_bytes = backend_total;
+    _info.backend_free_bytes = backend_free;
     if (_weights)
     {
         _info.cache_hits = _weights->cache_hits();
         _info.cache_misses = _weights->cache_misses();
         _info.evictions = _weights->evictions();
         _info.upload_bytes = _weights->upload_bytes();
+        const auto stats = _weights->buffer_stats();
+        _info.max_physical_pages = stats.max_physical_pages;
+        _info.heap_alloc_count = stats.heap_alloc_count;
+        _info.reload_count = stats.reload_count;
     }
 }
 

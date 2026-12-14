@@ -41,54 +41,54 @@ namespace luisa::inkling2
 // ---------------------------------------------------------------------------
 // Kernel signatures (host-side factories; device-free declarations).
 // ---------------------------------------------------------------------------
-using KInkRmsNorm = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkRmsNorm = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                            compute::Buffer<float>, uint32_t, uint32_t, float,
                                            uint32_t)>;
-using KInkMix = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkMix = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                        compute::Buffer<float>, compute::Buffer<float>, uint32_t,
                                        uint32_t, uint32_t, uint32_t, float)>;
-using KInkCtrlConcat = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkCtrlConcat = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                               compute::Buffer<float>, uint32_t, uint32_t, float)>;
-using KInkCtrlApply = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkCtrlApply = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, uint32_t)>;
-using KInkShortConv = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkShortConv = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
                                              uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                              float)>;
-using KInkConvHistory = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkConvHistory = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                                compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
                                                uint32_t)>;
-using KInkHeadClip = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkHeadClip = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                             compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
                                             uint32_t, float, uint32_t, uint32_t, float)>;
-using KInkKvAppend = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkKvAppend = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                             compute::Buffer<float>, compute::Buffer<float>,
                                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>;
-using KInkRelBias = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkRelBias = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                            compute::Buffer<float>, compute::Buffer<float>,
                                            uint32_t, uint32_t, uint32_t, uint32_t)>;
-using KInkAttention = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkAttention = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, compute::Buffer<float>,
                                              uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                              uint32_t, uint32_t, uint32_t, uint32_t,
                                              uint32_t)>;
-using KInkRouter = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkRouter = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                           compute::Buffer<uint32_t>, compute::Buffer<float>,
                                           uint32_t, uint32_t, uint32_t, float, uint32_t)>;
-using KInkSitu = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>, uint32_t,
+using KInkSitu = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>, uint32_t,
                                         uint32_t, float, float)>;
-using KInkGather = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<uint32_t>,
+using KInkGather = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<uint32_t>,
                                           compute::Buffer<float>, uint32_t, uint32_t)>;
-using KInkScatter = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<uint32_t>,
+using KInkScatter = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<uint32_t>,
                                            compute::Buffer<float>, uint32_t, uint32_t)>;
-using KInkMoeReduce = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KInkMoeReduce = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<uint32_t>, compute::Buffer<float>,
                                              uint32_t, uint32_t, uint32_t)>;
-using KInkSoftcap = compute::Kernel1D<void(compute::Buffer<float>, uint32_t, float)>;
+using KInkSoftcap = compute::Kernel2D<void(compute::Buffer<float>, uint32_t, float)>;
 
 // Host launch plan of a flat (block-per-item or elementwise) dispatch.
 struct Inkling2Launch
@@ -143,6 +143,16 @@ public:
                                compute::BufferView<uint32_t> table, compute::BufferView<float> scales,
                                compute::BufferView<float> out, uint32_t tokens, uint32_t hidden,
                                uint32_t vocab) noexcept;
+    // Embedding gather with explicit storage format: the compiled primary
+    // format or its BF16 fallback (compiled whenever the primary format is not
+    // bf16), so a packed borrowed table can be gathered directly.
+    [[nodiscard]] Status embed_with_format(compute::CommandList &cmd,
+                                           Inkling2WeightFormat storage, uint32_t group,
+                                           compute::BufferView<uint32_t> ids,
+                                           compute::BufferView<uint32_t> table,
+                                           compute::BufferView<float> scales,
+                                           compute::BufferView<float> out, uint32_t tokens,
+                                           uint32_t hidden, uint32_t vocab) noexcept;
     [[nodiscard]] Status add(compute::CommandList &cmd, compute::BufferView<float> a,
                              compute::BufferView<float> b, compute::BufferView<float> out,
                              uint32_t count) noexcept;
@@ -253,45 +263,47 @@ private:
         _bf16_gemm_shader{};
     compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
         _embed_shader{};
+    compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
+        _bf16_embed_shader{};
     compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t>
         _add_shader{};
     compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, uint32_t>
         _copy_shader{};
     compute::Shader1D<compute::Buffer<float>, uint32_t>
         _zero_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float, uint32_t>
         _rmsnorm_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, float>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, float>
         _mix_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float>
         _ctrl_concat_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t>
         _ctrl_apply_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float>
         _conv_shader{};
- compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+ compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
  uint32_t, uint32_t, uint32_t, uint32_t>
  _hist_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t, float>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t, float>
         _clip_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
         _kv_append_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>
         _bias_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>
         _attn_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float, uint32_t>
         _router_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float, float>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float, float>
         _situ_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t>
         _gather_shader{};
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>
         _moe_reduce_shader{};
- compute::Shader1D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>,
+ compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>,
  uint32_t, uint32_t>
  _scatter_shader{};
-    compute::Shader1D<compute::Buffer<float>, uint32_t, float>
+    compute::Shader2D<compute::Buffer<float>, uint32_t, float>
         _softcap_shader{};
 };
 

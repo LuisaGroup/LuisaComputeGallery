@@ -51,6 +51,16 @@ struct Inkling2EngineOptions
     // 0 = probe the backend (the sparse tile size comes from the common
     // capability probe); a nonzero value overrides it (tests only).
     uint32_t sparse_tile_bytes{0u};
+    // Optional co-resident reserve deducted from the auto VRAM budget when a
+    // DSpark drafter shares the device (coupled --model/--mock-perf --drafter).
+    uint64_t drafter_reserve_bytes{0u};
+    // Optional hidden-state tap capture for coupled speculative decoding.
+    // tap_layers holds VIRTUAL visit indices (0..num_virtual_layers-1), plus
+    // num_virtual_layers for the final post-output-norm hidden state; the
+    // output feature order follows tap_layers exactly (matching the drafter
+    // target_layers order).
+    bool capture_taps{false};
+    luisa::vector<uint32_t> tap_layers{};
     [[nodiscard]] Status validate() const noexcept;
 };
 
@@ -73,6 +83,12 @@ struct Inkling2EngineInfo
     uint64_t total_tracked_bytes{0u};
     uint64_t backend_total_bytes{0u};
     uint64_t backend_free_bytes{0u};
+    // Holistic VRAM budget accounting (auto free-VRAM based or explicit).
+    uint64_t total_budget_bytes{0u};
+    uint64_t offload_pool_budget_bytes{0u};
+    uint32_t max_physical_pages{0u};
+    uint64_t heap_alloc_count{0u};
+    uint64_t reload_count{0u};
     uint64_t cache_hits{0u};
     uint64_t cache_misses{0u};
     uint64_t evictions{0u};
@@ -95,6 +111,11 @@ public:
 
     [[nodiscard]] static Result<Ptr> create(compute::Device &device, compute::Stream &stream,
                                             const Inkling2Model &model,
+                                            const Inkling2EngineOptions &options) noexcept;
+    // Ownership-transferring overload: the engine/weight store keeps the loaded
+    // model alive without a duplicate Inkling2Model::load handle.
+    [[nodiscard]] static Result<Ptr> create(compute::Device &device, compute::Stream &stream,
+                                            Inkling2Model::Ptr model,
                                             const Inkling2EngineOptions &options) noexcept;
     [[nodiscard]] static Result<Ptr> create_from_mock(compute::Device &device,
                                                       compute::Stream &stream,
@@ -125,6 +146,19 @@ public:
     [[nodiscard]] const Inkling2EngineInfo &info() const noexcept { return _info; }
     [[nodiscard]] Inkling2MemSnapshot memory_snapshot() noexcept;
     [[nodiscard]] const Inkling2Geometry &geometry() const noexcept { return _geometry; }
+    // Borrowed persistent weight tensor (e.g. token_embd/output packed views for
+    // a co-resident DSpark drafter). Valid for the engine lifetime.
+    [[nodiscard]] const Inkling2PersistentTensor *persistent_tensor(
+        Inkling2TensorRole role, uint32_t layer) const noexcept
+    {
+        return tensor(role, layer);
+    }
+    // Target hidden-state tap capture (see Inkling2EngineOptions::capture_taps).
+    [[nodiscard]] uint32_t tap_count() const noexcept { return _tap_count; }
+    // Read tokens [token_begin, token_begin + token_count) of the captured taps
+    // as [token_count, tap_count, hidden] host floats.
+    [[nodiscard]] Status read_taps(uint32_t token_begin, uint32_t token_count,
+                                   luisa::vector<float> &out) noexcept;
     [[nodiscard]] Inkling2BenchContext &bench_context() noexcept { return _bench_ctx; }
     [[nodiscard]] const Inkling2BenchContext &bench_context() const noexcept { return _bench_ctx; }
 
@@ -133,7 +167,8 @@ private:
     [[nodiscard]] static Result<Ptr> create_with_sources(
         compute::Device &device, compute::Stream &stream, const Inkling2Geometry &geometry,
         const Inkling2EngineOptions &options, const Inkling2Model *model,
-        const Inkling2MockCheckpoint *mock, const Inkling2PerfMockProvider *perf) noexcept;
+        const Inkling2MockCheckpoint *mock, const Inkling2PerfMockProvider *perf,
+        Inkling2Model::Ptr owned_model = {}) noexcept;
 
     [[nodiscard]] Status allocate_activations() noexcept;
     [[nodiscard]] Status build_persistent_index() noexcept;
@@ -159,6 +194,7 @@ private:
     [[nodiscard]] Status err_missing(Inkling2TensorRole role, uint32_t layer) const noexcept;
     [[nodiscard]] Status commit_and_wait() noexcept;
     [[nodiscard]] Status submit() noexcept;
+    void capture_tap(uint32_t tap_id, compute::BufferView<float> src, uint32_t tokens) noexcept;
     void update_memory_snapshot() noexcept;
 
     compute::Device *_device{nullptr};
@@ -223,6 +259,14 @@ private:
     compute::Buffer<float> _lm_row{};
     compute::Buffer<float> _logits_dev{};
     uint64_t _activation_bytes{0u};
+    // ---- optional target hidden-state tap capture --------------------------
+    compute::Buffer<float> _taps_dev{};
+    luisa::vector<uint32_t> _tap_layers{};
+    uint32_t _tap_count{0u};
+    // ---- holistic budget / persistent peak tracking ------------------------
+    uint64_t _total_budget_bytes{0u};
+    uint64_t _offload_pool_budget_bytes{0u};
+    uint64_t _vram_peak_tracked{0u};
 
     // ---- host routing scratch (no per-step allocations) --------------------
     luisa::vector<uint32_t> _host_ids;

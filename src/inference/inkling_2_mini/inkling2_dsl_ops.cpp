@@ -798,6 +798,12 @@ Result<Inkling2DslOps::Ptr> Inkling2DslOps::create_shared(compute::Device &devic
         auto s = device.compile(luisa::inference::dsl::make_qwen_embedding_kernel(qwen_format));
         ops->_embed_shader = std::move(s);
     }
+    if (format != Inkling2WeightFormat::bf16)
+    {
+        auto s = device.compile(luisa::inference::dsl::make_qwen_embedding_kernel(
+            luisa::inference::dsl::QwenWeightFormat::bf16));
+        ops->_bf16_embed_shader = std::move(s);
+    }
     {
         auto s = device.compile(luisa::inference::dsl::make_qwen_residual_add_kernel());
         ops->_add_shader = std::move(s);
@@ -929,17 +935,37 @@ Status Inkling2DslOps::embed(compute::CommandList &cmd, compute::BufferView<uint
                              compute::BufferView<float> out, uint32_t tokens, uint32_t hidden,
                              uint32_t vocab) noexcept
 {
+    return embed_with_format(cmd, _format, _group, ids, table, scales, out, tokens, hidden, vocab);
+}
+
+Status Inkling2DslOps::embed_with_format(compute::CommandList &cmd, Inkling2WeightFormat storage,
+                                         uint32_t group, compute::BufferView<uint32_t> ids,
+                                         compute::BufferView<uint32_t> table,
+                                         compute::BufferView<float> scales,
+                                         compute::BufferView<float> out, uint32_t tokens,
+                                         uint32_t hidden, uint32_t vocab) noexcept
+{
     if (tokens == 0u || hidden == 0u)
     {
         return Status::success();
+    }
+    const bool use_bf16_fallback =
+        (storage == Inkling2WeightFormat::bf16 && _format != Inkling2WeightFormat::bf16);
+    if (!use_bf16_fallback && storage != _format)
+    {
+        return err_ops(StatusCode::invalid_argument,
+                       "embed storage format does not match the compiled shader");
     }
     auto plan = luisa::inference::dsl::plan_qwen_embedding_dispatch(tokens, hidden);
     if (!plan.ok())
     {
         return plan.status;
     }
-    cmd << _embed_shader(ids, table, scales, out, tokens, hidden, vocab, _group,
-                         plan.value->padded_cols)
+    const auto scales_view = static_cast<bool>(scales) ? scales : _dummy.view();
+    const uint32_t eff_group = use_bf16_fallback ? 0u : (group != 0u ? group : _group);
+    auto &shader = use_bf16_fallback ? _bf16_embed_shader : _embed_shader;
+    cmd << shader(ids, table, scales_view, out, tokens, hidden, vocab, eff_group,
+                  plan.value->padded_cols)
                .dispatch(plan.value->total_x, plan.value->total_y);
     return Status::success();
 }
@@ -1014,7 +1040,7 @@ Status Inkling2DslOps::rmsnorm_rows(compute::CommandList &cmd, compute::BufferVi
         return plan.status;
     }
     cmd << _rmsnorm_shader(x, has_weight ? weight : x, y, rows, dim, eps, has_weight ? 1u : 0u)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1040,7 +1066,7 @@ Status Inkling2DslOps::attn_res_mix(compute::CommandList &cmd, compute::BufferVi
         return plan.status;
     }
     cmd << _mix_shader(states, cur, query, out, num_blocks, tokens, dim, num_queries, eps)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1058,7 +1084,7 @@ Status Inkling2DslOps::ctrl_concat(compute::CommandList &cmd, compute::BufferVie
         return plan.status;
     }
     cmd << _ctrl_concat_shader(cur, msg, out, tokens, dim, eps)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1077,7 +1103,7 @@ Status Inkling2DslOps::ctrl_apply(compute::CommandList &cmd, compute::BufferView
         return plan.status;
     }
     cmd << _ctrl_apply_shader(x, msg, gain, forget, out, count)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1106,7 +1132,7 @@ Status Inkling2DslOps::shortconv4(compute::CommandList &cmd, compute::BufferView
                         has_residual ? residual : history_in, tokens, channels,
                         _geometry.sconv_kernel_size, history_stride, dyn_heads, dyn_dim,
                         has_dynamic ? 1u : 0u, has_residual ? 1u : 0u, inv_scale)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     // History update (ordered after the convolution on the same stream; 1 thread/channel).
     const uint32_t history_length = _geometry.sconv_kernel_size - 1u;
     auto history_plan = plan_items(static_cast<uint64_t>(channels), 256u);
@@ -1116,7 +1142,7 @@ Status Inkling2DslOps::shortconv4(compute::CommandList &cmd, compute::BufferView
     }
     cmd << _hist_shader(x, history_in, history_out, tokens, channels, history_stride,
                         history_length)
-               .dispatch(history_plan.value->first * history_plan.value->second);
+               .dispatch(history_plan.value->first, history_plan.value->second);
     return Status::success();
 }
 
@@ -1136,7 +1162,7 @@ Status Inkling2DslOps::head_clip(compute::CommandList &cmd, compute::BufferView<
     }
     cmd << _clip_shader(x, has_scale ? scale : x, has_tau ? tau : _dummy.view(), rows, heads, width,
                         mode, clip, has_scale ? 1u : 0u, has_tau ? 1u : 0u, eps)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1162,7 +1188,7 @@ Status Inkling2DslOps::kv_append(compute::CommandList &cmd, compute::BufferView<
     }
     cmd << _kv_append_shader(k_src, v_src, k_cache, v_cache, pos0, tokens, kv_dim, ring_capacity,
                              is_ring ? 1u : 0u)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1182,7 +1208,7 @@ Status Inkling2DslOps::rel_bias(compute::CommandList &cmd, compute::BufferView<f
         return plan.status;
     }
     cmd << _bias_shader(r, table, sinks, out, tokens, heads, rel_dim, extent)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1208,7 +1234,7 @@ Status Inkling2DslOps::rel_attention(compute::CommandList &cmd, compute::BufferV
     }
     cmd << _attn_shader(q, k_cache, v_cache, bias, gate, out, tokens, pos0, heads, kv_heads,
                         head_dim, kv_dim, rel_extent, window, ring_capacity, is_swa ? 1u : 0u)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1230,7 +1256,7 @@ Status Inkling2DslOps::router_topk(compute::CommandList &cmd, compute::BufferVie
     }
     cmd << _router_shader(logits, bias, indices, weights, tokens, experts, top_k, route_scale,
                           has_bias ? 1u : 0u)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1248,7 +1274,7 @@ Status Inkling2DslOps::situ(compute::CommandList &cmd, compute::BufferView<float
         return plan.status;
     }
     cmd << _situ_shader(gate_up, out, rows, intermediate, beta, linear_beta)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1267,7 +1293,7 @@ Status Inkling2DslOps::gather_rows(compute::CommandList &cmd, compute::BufferVie
         return plan.status;
     }
     cmd << _gather_shader(src, index, dst, rows, cols)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1286,7 +1312,7 @@ Status Inkling2DslOps::scatter_rows(compute::CommandList &cmd, compute::BufferVi
         return plan.status;
     }
     cmd << _scatter_shader(src, row_index, dst, rows, cols)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1306,7 +1332,7 @@ Status Inkling2DslOps::moe_reduce(compute::CommandList &cmd, compute::BufferView
         return plan.status;
     }
     cmd << _moe_reduce_shader(grouped, weights, slot_rows, out, tokens, top_k, hidden)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -1323,7 +1349,7 @@ Status Inkling2DslOps::logit_softcap(compute::CommandList &cmd, compute::BufferV
         return plan.status;
     }
     cmd << _softcap_shader(logits, count, cap)
-               .dispatch(plan.value->first * plan.value->second);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 

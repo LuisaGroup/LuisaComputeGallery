@@ -20,6 +20,8 @@
 // Run with the backend name as argv[1]: cuda | dx | vk.
 #include "ut/ut.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -346,6 +348,27 @@ int main(int argc, char **argv)
         expect(info.evictions > 0u);
         expect(stats.vram_persistent_weights + stats.vram_offload_resident <=
                tight.weights.vram_budget_bytes);
+        // Holistic 16 GiB hardening: persisted peak, physical heap recycling,
+        // and exact numerical equivalence with the full-residency engine.
+        expect(stats.vram_peak_tracked > 0u);
+        expect(stats.vram_peak_tracked <= tight.weights.vram_budget_bytes);
+        expect(info.total_budget_bytes == tight.weights.vram_budget_bytes);
+        expect(info.heap_alloc_count <= info.max_physical_pages);
+        expect(stats.vram_persistent_weights + stats.vram_offload_resident +
+                   stats.vram_offload_free_heaps <=
+               info.offload_pool_budget_bytes);
+        luisa::vector<float> full_logits;
+        expect(engine.reset().ok());
+        expect(engine.prefill(prompt, &full_logits).ok());
+        double max_diff = 0.0;
+        for (size_t i = 0u; i < full_logits.size() && i < logits.size(); ++i)
+        {
+            max_diff = std::max<double>(max_diff, std::fabs(full_logits[i] - logits[i]));
+        }
+        std::printf("tight vs full-residency max |dlogit| = %.6g (reloads=%llu heap_allocs=%llu)\n",
+                    max_diff, static_cast<unsigned long long>(info.reload_count),
+                    static_cast<unsigned long long>(info.heap_alloc_count));
+        expect(max_diff < 1.0e-4);
         luisa::vector<float> ref_logits;
         expect((*reference.value)->reset().ok());
         expect((*reference.value)->prefill(prompt, &ref_logits).ok());
@@ -389,7 +412,9 @@ int main(int argc, char **argv)
         const auto tmp_gguf = luisa::filesystem::temp_directory_path() /
                               (luisa::string{"inkling2_e2e_roundtrip_"} +
                                luisa::string{device.backend_name()} + ".gguf");
-        expect(mock.write_gguf(tmp_gguf, false).ok());
+        // BF16 GGUF exercises the raw native-format persistent/expert
+        // passthrough (no F32 decode/RTN repack) against the same engine.
+        expect(mock.write_gguf(tmp_gguf, true).ok());
         auto loaded_model = Inkling2Model::load(tmp_gguf);
         expect(loaded_model.ok());
         if (loaded_model.ok())
@@ -405,10 +430,166 @@ int main(int argc, char **argv)
                 expect(engine.prefill(prompt, &mock_logits).ok());
                 expect(all_finite(gguf_logits));
                 expect(argmax(gguf_logits) == argmax(mock_logits));
+                double gguf_diff = 0.0;
+                for (size_t i = 0u; i < gguf_logits.size() && i < mock_logits.size(); ++i)
+                {
+                    gguf_diff = std::max<double>(gguf_diff,
+                                                 std::fabs(gguf_logits[i] - mock_logits[i]));
+                }
+                // The BF16 writer rounds every stored tensor (including dense
+                // norms) to BF16 while the mock engine keeps dense norms F32, so
+                // a small logit difference is expected; the raw BF16 expert /
+                // packed persistent passthrough must stay numerically close.
+                std::printf("bf16-gguf raw-passthrough vs mock max |dlogit| = %.6g\n", gguf_diff);
+                expect(gguf_diff < 0.01);
             }
         }
         std::error_code ec;
         luisa::filesystem::remove(tmp_gguf, ec);
+    };
+
+    "canonical_16gib_sparse_moe_lazy_offload"_test = [&] {
+        // Canonical 24 physical layers / 48 virtual visits / 128 experts per
+        // layer = 3,072 routed experts (48.9 GB BF16 / 25.8 GB Q8_0 logical),
+        // exercising the procedural lazy provider, zero pre-allocation, LRU
+        // eviction and physical heap recycling under both the auto 16 GiB
+        // budget and an explicit 6 GiB tight budget.
+        const auto canonical = Inkling2Geometry::canonical();
+        const auto now = [] {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+        for (const auto fmt : {Inkling2WeightFormat::bf16, Inkling2WeightFormat::q8_0})
+        {
+            Inkling2MockConfig mc;
+            mc.router_pattern = Inkling2MockRouterPattern::natural;
+            auto provider_result = Inkling2PerfMockProvider::create(canonical, mc, fmt, 64u);
+            expect(provider_result.ok());
+            if (!provider_result.ok())
+            {
+                std::fprintf(stderr, "canonical provider failed: %s\n",
+                             provider_result.status.message.c_str());
+                continue;
+            }
+            auto &provider = **provider_result.value;
+            const uint64_t expected_logical =
+                static_cast<uint64_t>(canonical.num_physical_layers) *
+                canonical.moe_num_experts * provider.expert_layout().total_bytes;
+            for (const bool tight : {false, true})
+            {
+                Inkling2EngineOptions opts;
+                opts.weights.format = fmt;
+                opts.weights.w4_group = 64u;
+                opts.weights.vram_budget_bytes =
+                    tight ? 6ull * 1024ull * 1024ull * 1024ull : 0ull;
+                opts.max_context = 2048u;
+                opts.max_prefill_chunk = 4u;
+                const double t0 = now();
+                auto engine_result =
+                    Inkling2Engine::create_from_perf_mock(device, stream, provider, opts);
+                const double create_ms = now() - t0;
+                if (!engine_result.ok())
+                {
+                    std::fprintf(stderr, "canonical %s %s create failed: %s\n",
+                                 luisa::string{inkling2_weight_format_name(fmt)}.c_str(),
+                                 tight ? "tight" : "auto",
+                                 engine_result.status.message.c_str());
+                }
+                expect(engine_result.ok());
+                if (!engine_result.ok()) { continue; }
+                auto &can = **engine_result.value;
+                const auto info = can.info();
+                expect(info.offload_logical_bytes == expected_logical);
+                if (fmt == Inkling2WeightFormat::bf16)
+                {
+                    expect(info.offload_logical_bytes > 40ull * 1000ull * 1000ull * 1000ull);
+                }
+                else
+                {
+                    expect(info.offload_logical_bytes > 20ull * 1000ull * 1000ull * 1000ull);
+                }
+                expect(info.sparse_offload);
+                expect(info.max_wave_experts >= canonical.moe_top_k);
+                expect(info.total_budget_bytes > info.persistent_bytes);
+                expect(info.offload_pool_budget_bytes > info.persistent_bytes);
+                const uint64_t budget = tight ? opts.weights.vram_budget_bytes
+                                              : info.total_budget_bytes;
+                // Invariant 1: nothing preloaded at startup.
+                const auto initial = can.memory_snapshot();
+                expect(initial.vram_offload_resident == 0u);
+                expect(initial.vram_persistent_weights == info.persistent_bytes);
+                expect(initial.vram_peak_tracked == initial.vram_total_tracked);
+                // Prefill + multi-step decode.
+                const luisa::vector<uint32_t> prompt = {1u, 2u, 3u, 4u};
+                luisa::vector<float> logits;
+                expect(can.prefill(prompt, &logits).ok());
+                expect(logits.size() == canonical.vocab_size_unpadded);
+                expect(all_finite(logits));
+                const uint32_t tok = argmax(logits);
+                expect(can.decode(tok, &logits).ok());
+                expect(all_finite(logits));
+                const auto snap = can.memory_snapshot();
+                const auto final_info = can.info();
+                std::printf("canonical %s %s: create=%.0f ms persistent=%.1f MiB "
+                            "pool=%.1f MiB tracked=%.1f MiB peak=%.1f MiB budget=%.1f MiB "
+                            "wave=%u hits=%llu misses=%llu evictions=%llu reloads=%llu "
+                            "heaps=%u/%u allocs=%llu\n",
+                            luisa::string{inkling2_weight_format_name(fmt)}.c_str(),
+                            tight ? "tight" : "auto", create_ms,
+                            final_info.persistent_bytes / 1048576.0,
+                            final_info.offload_pool_budget_bytes / 1048576.0,
+                            snap.vram_total_tracked / 1048576.0,
+                            snap.vram_peak_tracked / 1048576.0, budget / 1048576.0,
+                            final_info.max_wave_experts,
+                            static_cast<unsigned long long>(final_info.cache_hits),
+                            static_cast<unsigned long long>(final_info.cache_misses),
+                            static_cast<unsigned long long>(final_info.evictions),
+                            static_cast<unsigned long long>(final_info.reload_count),
+                            final_info.max_physical_pages, final_info.max_physical_pages,
+                            static_cast<unsigned long long>(final_info.heap_alloc_count));
+                expect(snap.vram_peak_tracked > 0u);
+                expect(snap.vram_peak_tracked <= budget);
+                expect(snap.vram_total_tracked <= budget);
+                expect(final_info.total_tracked_bytes == snap.vram_total_tracked);
+                // Live VRAM query must work on CUDA, DX12, and Vulkan (not 0 fallback).
+                const auto bn = luisa::string_view{device.backend_name()};
+                if (bn == "cuda" || bn == "dx" || bn == "vk" || bn == "vulkan")
+                {
+                    expect(snap.vram_backend_total > 0u);
+                    expect(final_info.backend_total_bytes == snap.vram_backend_total);
+                }
+                expect(final_info.cache_misses > 0u);
+                expect(final_info.cache_hits > 0u);
+                // Steady-state heap recycling: cumulative heap allocations never
+                // exceed the physical page budget.
+                expect(final_info.heap_alloc_count <= final_info.max_physical_pages);
+                expect(snap.vram_persistent_weights + snap.vram_offload_resident +
+                           snap.vram_offload_free_heaps <=
+                       final_info.offload_pool_budget_bytes);
+                if (tight)
+                {
+                    expect(final_info.evictions > 0u);
+                }
+                // Deterministic greedy output: a reset + replay yields the same
+                // greedy tokens and identical logits.
+                luisa::vector<float> logits2;
+                expect(can.reset().ok());
+                expect(can.prefill(prompt, &logits2).ok());
+                expect(all_finite(logits2));
+                const uint32_t tok2 = argmax(logits2);
+                expect(tok2 == tok);
+                expect(can.decode(tok2, &logits2).ok());
+                expect(all_finite(logits2));
+                double max_diff = 0.0;
+                for (size_t i = 0u; i < logits.size() && i < logits2.size(); ++i)
+                {
+                    max_diff = std::max<double>(max_diff, std::fabs(logits[i] - logits2[i]));
+                }
+                expect(max_diff < 1.0e-5);
+                expect(can.memory_snapshot().vram_peak_tracked <= budget);
+            }
+        }
     };
 
     return 0;

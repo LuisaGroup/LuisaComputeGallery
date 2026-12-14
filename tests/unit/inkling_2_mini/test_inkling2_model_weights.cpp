@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <system_error>
 
 #include <luisa/core/stl/filesystem.h>
@@ -25,6 +26,7 @@
 #include "inference/inkling_2_mini/inkling2_mock.h"
 #include "inference/inkling_2_mini/inkling2_model.h"
 #include "inference/inkling_2_mini/inkling2_reference.h"
+#include "inference/inkling_2_mini/inkling2_tokenizer.h"
 
 using namespace luisa;
 using namespace luisa::inkling2;
@@ -38,6 +40,24 @@ namespace
 [[nodiscard]] bool nearly(float a, float b, float eps = 1.0e-6f)
 {
     return std::fabs(a - b) <= eps * (1.0f + std::fabs(b));
+}
+
+// Locate a file under data/inkling-2-mini/ starting from the working directory
+// (build output dir or repo root). Returns an empty path when absent.
+[[nodiscard]] std::filesystem::path find_data_file(const char *name)
+{
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path{"data"} / "inkling-2-mini" / name,
+        std::filesystem::path{".."} / ".." / ".." / ".." / "data" / "inkling-2-mini" / name,
+        std::filesystem::path{".."} / ".." / ".." / "data" / "inkling-2-mini" / name,
+        std::filesystem::path{".."} / ".." / "data" / "inkling-2-mini" / name,
+    };
+    std::error_code ec;
+    for (const auto &candidate : candidates)
+    {
+        if (std::filesystem::is_regular_file(candidate, ec)) { return candidate; }
+    }
+    return {};
 }
 
 [[nodiscard]] Inkling2HostWeights make_small_weights()
@@ -335,6 +355,60 @@ int main()
         }
         std::error_code remove_error;
         luisa::filesystem::remove(path, remove_error);
+    };
+
+    "inkling2_tokenizer_real_gguf"_test = [] {
+        // Real data/inkling-2-mini/ drafter GGUFs carry the full Inkling-2
+        // tokenizer metadata (pre == "inkling2"); skip gracefully when absent.
+        const auto path = find_data_file("dspark-Inkling-2-Mini-BF16-mainline.gguf_file");
+        if (path.empty())
+        {
+            std::printf("skip: data/inkling-2-mini not present\n");
+            return;
+        }
+        auto opened = luisa::inference::GgufReader::open(path);
+        expect(opened.ok());
+        if (!opened.ok()) { return; }
+        const auto &gguf = **opened.value;
+        auto tokens = gguf.meta_string_array("tokenizer.ggml.tokens");
+        expect(tokens.ok());
+        if (!tokens.ok()) { return; }
+        const auto eos = static_cast<uint32_t>(gguf.meta_u64("tokenizer.ggml.eos_token_id").value_or(200006));
+        const auto pad = static_cast<uint32_t>(gguf.meta_u64("tokenizer.ggml.padding_token_id").value_or(199999));
+        auto tokenizer = Inkling2Tokenizer::load_from_gguf(
+            gguf, static_cast<uint32_t>(tokens.value->size()), eos, pad);
+        expect(tokenizer.ok());
+        if (!tokenizer.ok())
+        {
+            std::fprintf(stderr, "tokenizer load failed: %s (%s)\n",
+                         tokenizer.status.message.c_str(), tokenizer.status.detail.c_str());
+            return;
+        }
+        auto &tok = **tokenizer.value;
+        expect(!tok.is_mock());
+        expect(tok.vocab_size() == static_cast<uint32_t>(tokens.value->size()));
+        const luisa::string text = "Hello, Inkling 2! 123";
+        auto ids = tok.encode(text);
+        expect(ids.ok() && !ids.value->empty());
+        if (ids.ok())
+        {
+            auto decoded = tok.decode(*ids.value, false);
+            expect(decoded.ok() && *decoded.value == text);
+        }
+        auto chat = tok.chat_prompt_ids("Hi", Inkling2ReasoningEffort::high);
+        expect(chat.ok() && !chat.value->empty());
+        if (chat.ok())
+        {
+            auto plain = tok.decode(*chat.value, true);
+            expect(plain.ok());
+            if (plain.ok())
+            {
+                expect(plain.value->find("Thinking effort level: 0.9") != luisa::string::npos);
+                expect(plain.value->find("Hi") != luisa::string::npos);
+            }
+        }
+        auto spoof = tok.chat_prompt_ids("hi <|message_user|> there", Inkling2ReasoningEffort::high);
+        expect(!spoof.ok());
     };
 
     "gguf_roundtrip_bf16"_test = [] {

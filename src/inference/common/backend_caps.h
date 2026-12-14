@@ -37,12 +37,18 @@ struct QwenBackendCaps {
     uint32_t warp_size{0}; // device.compute_warp_size()
     uint32_t max_shared_memory_bytes{0}; // device.compute_max_shared_memory_size()
     uint32_t memory_granularity_bytes{0};  // device.memory_granularity()
-    // device.query("total_memory") in bytes: one of the four keys the pinned
-    // CUDA backend implements (cuda_device.cpp:1586-1614), and the only runtime
-    // signal that distinguishes a 16 GiB from a 32 GiB tier without trusting a
-    // file name. 0 = the running backend has no such key (VK/DX) or the query
-    // failed; it is never a guess.
+    // Total device VRAM in bytes:
+    //   cuda  -> device.query("total_memory")
+    //   dx/vk -> DeviceMemoryInfo ("memory_info.v1") total_bytes
+    // 0 = unqueryable or failed; never a guess.
     uint64_t total_memory_bytes{0};
+    // Live free/available device VRAM in bytes:
+    //   cuda  -> device.query("free_memory") (cuMemGetInfo)
+    //   dx    -> DeviceMemoryInfo DXGI local_budget_bytes - local_usage_bytes
+    //   vk    -> DeviceMemoryInfo VK_EXT_memory_budget free_bytes (clamped with
+    //            DXGI local budget headroom on Windows when both are reported)
+    // 0 = unqueryable or failed; callers treat 0 as "unknown" and fall back.
+    uint64_t free_memory_bytes{0};
 
     // ---- parallelism --------------------------------------------------------
     // Multiprocessor (execution unit) count: the ONE quantity that turns a kernel's
@@ -94,13 +100,9 @@ struct QwenBackendCaps {
     // not something this struct measured).
     bool cluster_launch{false};
     bool cluster_launch_control{false};
-    // VK: VkPhysicalDeviceLimits::maxMemoryAllocationCount when the backend can
-    // surface it. It cannot today (the value is only reachable inside the VK
-    // backend via vk_mem_alloc / VkPhysicalDeviceProperties, and neither
-    // VulkanExtensionStatusExt nor DeviceInterface::query exposes it), so this
-    // is 0 and QwenKvCacheAllocator keeps its documented 4096-clamp hint
-    // (kv_cache_allocator.cpp:180-207). 0 = "not queryable", not "zero
-    // allocations allowed".
+    // VK: VkPhysicalDeviceLimits::maxMemoryAllocationCount queried via
+    // VulkanExtensionStatusExt::capability_status() on Vulkan; 0 on non-Vulkan
+    // backends or when unavailable ("not queryable", never "zero allowed").
     uint32_t vk_max_memory_allocation_count{0};
 
     // ---- sparse KV backing -------------------------------------------------
@@ -250,6 +252,13 @@ qwen_decode_attn_blocks_per_sm(uint32_t blocks, uint32_t sm_count) noexcept {
     if (blocks == 0u || sm_count == 0u) { return 0.0f; }
     return static_cast<float>(blocks) / static_cast<float>(sm_count);
 }
+
+// Lightweight live device memory query (CUDA total_memory/free_memory,
+// DX12/Vulkan DeviceMemoryInfo "memory_info.v1"). Safe to call repeatedly for
+// memory snapshots: never allocates buffers or probes unknown keys/extensions.
+[[nodiscard]] bool qwen_query_device_memory(compute::Device &device,
+                                            uint64_t &total_bytes,
+                                            uint64_t &free_bytes) noexcept;
 
 // Fill everything except the kv_* geometry. Never throws, never fails; a
 // device-free or unsupported configuration yields the false/0 defaults.

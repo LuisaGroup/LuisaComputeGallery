@@ -44,6 +44,11 @@ struct DsparkBorrowedTables
 // Inkling-2 target weights (which are not part of the drafter files).
 [[nodiscard]] Result<luisa::vector<float>> dspark_synthetic_table(uint32_t rows, uint32_t cols,
                                                                 uint64_t seed) noexcept;
+// Packed BF16 form of dspark_synthetic_table: 2 BF16 codes per word, no scales
+// (half the device footprint of the FP32 table; standalone --drafter default).
+[[nodiscard]] Status dspark_synthetic_packed_bf16_table(uint32_t rows, uint32_t cols,
+                                                        uint64_t seed,
+                                                        luisa::vector<uint32_t> &words) noexcept;
 
 // Deterministic synthetic target features for the standalone CLI: one
 // [num_taps, H] block per token, hash-derived from (token id, tap, channel).

@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "inference/common/dtypes.h"
+
 namespace luisa::inkling2
 {
 
@@ -139,6 +141,125 @@ void append_zero(luisa::vector<std::byte> &out, size_t bytes)
                                     cols, rows, group, words, scales);
 }
 
+// Raw GGUF payload read helper: zero-copy from the reader's mmap when mapped,
+// else a bounded read into `out`.
+[[nodiscard]] Status read_raw_slice(Inkling2Model &model,
+                                    const luisa::inference::GgufTensorInfo &tensor,
+                                    uint64_t byte_offset, size_t byte_count,
+                                    luisa::vector<std::byte> &scratch) noexcept
+{
+    const auto mapped = model.gguf().mapped_bytes(tensor.data_offset + byte_offset, byte_count);
+    if (mapped.size() == byte_count && byte_count != 0u)
+    {
+        scratch.resize(byte_count);
+        std::memcpy(scratch.data(), mapped.data(), byte_count);
+        return Status::success();
+    }
+    scratch.resize(byte_count);
+    if (byte_count == 0u) { return Status::success(); }
+    return const_cast<luisa::inference::GgufReader &>(model.gguf())
+        .read_tensor_bytes_at(tensor, byte_offset,
+                              luisa::span<std::byte>{scratch.data(), scratch.size()});
+}
+
+// Raw passthrough of `rows` GGUF rows into the engine packed ABI. BF16 is a
+// byte-identical copy (2 codes/word little-endian); Q8_0 converts the stored
+// 34-byte blocks (fp16 scale + 32 int8 codes) directly into 4-codes/word + FP32
+// per-32 scale without ever materializing FP32 values or running RTN.
+[[nodiscard]] Status read_packed_raw_slice(Inkling2Model &model,
+                                           const luisa::inference::GgufTensorInfo &tensor,
+                                           Inkling2WeightFormat format, uint64_t row0,
+                                           uint32_t rows, uint32_t cols, uint32_t *words_out,
+                                           float *scales_out) noexcept
+{
+    const auto type = static_cast<luisa::inference::GgufTensorType>(tensor.type);
+    if (format == Inkling2WeightFormat::bf16 && type == luisa::inference::GgufTensorType::bf16)
+    {
+        const uint64_t row_bytes = static_cast<uint64_t>(cols) * 2u;
+        const uint64_t total_bytes = static_cast<uint64_t>(rows) * row_bytes;
+        if (total_bytes % 4u != 0u)
+        {
+            return err_weights(StatusCode::invalid_argument,
+                               "BF16 raw passthrough needs a word-multiple payload");
+        }
+        const uint64_t bytes_per_chunk = std::max<uint64_t>(row_bytes, 8ull * 1024ull * 1024ull);
+        const uint32_t chunk_rows = static_cast<uint32_t>(
+            std::max<uint64_t>(1u, std::min<uint64_t>(rows, bytes_per_chunk / row_bytes)));
+        luisa::vector<std::byte> scratch;
+        for (uint32_t done = 0u; done < rows;)
+        {
+            const uint32_t count = std::min<uint32_t>(chunk_rows, rows - done);
+            const uint64_t byte_offset = (row0 + done) * row_bytes;
+            const size_t byte_count = static_cast<size_t>(count) * static_cast<size_t>(row_bytes);
+            if (auto s = read_raw_slice(model, tensor, byte_offset, byte_count, scratch); !s.ok())
+            {
+                return s;
+            }
+            std::memcpy(reinterpret_cast<std::byte *>(words_out) +
+                            static_cast<size_t>(done) * static_cast<size_t>(row_bytes),
+                        scratch.data(), byte_count);
+            done += count;
+        }
+        return Status::success();
+    }
+    if (format == Inkling2WeightFormat::q8_0 && type == luisa::inference::GgufTensorType::q8_0)
+    {
+        if (cols % 32u != 0u)
+        {
+            return err_weights(StatusCode::invalid_argument, "q8_0 raw passthrough requires K % 32 == 0");
+        }
+        const uint32_t blocks_per_row = cols / 32u;
+        const uint64_t row_bytes = static_cast<uint64_t>(blocks_per_row) * 34u;
+        const uint64_t words_per_row = static_cast<uint64_t>(cols) / 4u;
+        const uint64_t bytes_per_chunk = std::max<uint64_t>(row_bytes, 8ull * 1024ull * 1024ull);
+        const uint32_t chunk_rows = static_cast<uint32_t>(
+            std::max<uint64_t>(1u, std::min<uint64_t>(rows, bytes_per_chunk / row_bytes)));
+        luisa::vector<std::byte> scratch;
+        for (uint32_t done = 0u; done < rows;)
+        {
+            const uint32_t count = std::min<uint32_t>(chunk_rows, rows - done);
+            const uint64_t byte_offset = (row0 + done) * row_bytes;
+            const size_t byte_count = static_cast<size_t>(count) * static_cast<size_t>(row_bytes);
+            if (auto s = read_raw_slice(model, tensor, byte_offset, byte_count, scratch); !s.ok())
+            {
+                return s;
+            }
+            for (uint32_t r = 0u; r < count; ++r)
+            {
+                const auto *row = reinterpret_cast<const uint8_t *>(scratch.data() + r * row_bytes);
+                uint32_t *dst_words = words_out + static_cast<size_t>(done + r) * words_per_row;
+                float *dst_scales = scales_out != nullptr
+                                        ? scales_out + static_cast<size_t>(done + r) * blocks_per_row
+                                        : nullptr;
+                for (uint32_t b = 0u; b < blocks_per_row; ++b)
+                {
+                    const uint8_t *block = row + b * 34u;
+                    uint16_t scale_bits = 0u;
+                    std::memcpy(&scale_bits, block, sizeof(uint16_t));
+                    if (dst_scales != nullptr)
+                    {
+                        dst_scales[b] = luisa::inference::fp16_to_f32(scale_bits);
+                    }
+                    const uint8_t *codes = block + 2u;
+                    for (uint32_t w = 0u; w < 8u; ++w)
+                    {
+                        uint32_t packed = 0u;
+                        for (uint32_t c = 0u; c < 4u; ++c)
+                        {
+                            packed |= static_cast<uint32_t>(codes[w * 4u + c]) << (8u * c);
+                        }
+                        dst_words[b * 8u + w] = packed;
+                    }
+                }
+            }
+            done += count;
+        }
+        return Status::success();
+    }
+    return err_weights(StatusCode::internal_error,
+                       "raw passthrough called for a mismatched source/storage type");
+}
+
 // Pack `rows` rows of an open GGUF tensor chunk by chunk, so a 1.8 GB embedding
 // table never materializes in FP32.
 [[nodiscard]] Status pack_model_tensor(Inkling2Model &model,
@@ -159,6 +280,15 @@ void append_zero(luisa::vector<std::byte> &out, size_t bytes)
     }
     words.assign(static_cast<size_t>(*word_count.value), 0u);
     scales.assign(static_cast<size_t>(*scale_count.value), 0.0f);
+    // Native-format passthrough: BF16 -> bf16 and Q8_0 -> q8_0 copy/convert the
+    // stored bytes directly (bit-exact for both; no FP32 decode or RTN).
+    const auto src_type = static_cast<luisa::inference::GgufTensorType>(tensor.type);
+    if ((format == Inkling2WeightFormat::bf16 && src_type == luisa::inference::GgufTensorType::bf16) ||
+        (format == Inkling2WeightFormat::q8_0 && src_type == luisa::inference::GgufTensorType::q8_0))
+    {
+        return read_packed_raw_slice(model, tensor, format, 0u, rows, cols, words.data(),
+                                     scales.empty() ? nullptr : scales.data());
+    }
     const uint32_t pack = inkling2_weight_pack(format);
     const uint64_t words_per_row = (cols + pack - 1u) / pack;
     const uint64_t scales_per_row = format == Inkling2WeightFormat::bf16 ? 0u
@@ -264,6 +394,10 @@ Result<ReadOnlyBufferScheduleConfig> Inkling2WeightStore::compute_schedule_confi
     sched.frequency_boost = config.frequency_boost;
     sched.preallocate_budget_ratio = config.preallocate_budget_ratio;
     sched.pack_small_buffers = config.pack_small_buffers;
+    // Inkling-2 lazy expert factories produce one expert blob per page-in; the
+    // manager may release those host bytes as soon as the upload completes so
+    // host RAM never grows with the resident expert count.
+    sched.release_factory_host_data_after_upload = true;
     return Result<ReadOnlyBufferScheduleConfig>::success(sched);
 }
 
@@ -273,7 +407,8 @@ Result<ReadOnlyBufferScheduleConfig> Inkling2WeightStore::compute_schedule_confi
 Result<Inkling2WeightStore::Ptr> Inkling2WeightStore::create(compute::Device &device,
                                                              compute::Stream &stream,
                                                              const Inkling2Model &model,
-                                                             const Inkling2WeightConfig &config) noexcept
+                                                             const Inkling2WeightConfig &config,
+                                                             Inkling2Model::Ptr owned_model) noexcept
 {
     using R = Result<Ptr>;
     const auto &geometry = model.geometry();
@@ -293,13 +428,22 @@ Result<Inkling2WeightStore::Ptr> Inkling2WeightStore::create(compute::Device &de
     store->_group = layout.value->scale_group;
     store->_expert_layout = *layout.value;
     store->_source_kind = SourceKind::gguf;
-    // The model stays alive inside the store: the lazy expert factories re-read it.
-    auto owned = Inkling2Model::load(luisa::filesystem::path{luisa::to_string(model.path())});
-    if (!owned.ok())
+    // The model stays alive inside the store: the lazy expert factories re-read
+    // it. When the caller transfers ownership we reuse that handle directly;
+    // otherwise reopen the GGUF once (lightweight: mmap + manifest validation).
+    if (owned_model != nullptr)
     {
-        return R::failure(owned.status);
+        store->_model_source = std::move(owned_model);
     }
-    store->_model_source = std::move(*owned.value);
+    else
+    {
+        auto owned = Inkling2Model::load(luisa::filesystem::path{luisa::to_string(model.path())});
+        if (!owned.ok())
+        {
+            return R::failure(owned.status);
+        }
+        store->_model_source = std::move(*owned.value);
+    }
 
     luisa::vector<ReadOnlyBufferRequest> requests;
     luisa::vector<PersistentSpec> specs;
@@ -889,6 +1033,45 @@ Result<luisa::vector<std::byte>> Inkling2WeightStore::pack_expert(uint32_t layer
             if (gate_tensor == nullptr || down_tensor == nullptr)
             {
                 return R::failure(err_weights(StatusCode::internal_error, "GGUF expert tensor is missing"));
+            }
+            // Native-format passthrough: a BF16 expert stored as BF16 (or Q8_0
+            // stored as Q8_0) is copied/converted straight from the stored bytes
+            // into the atomic blob, with no FP32 decode/RTN repack.
+            const auto raw_ok = [this](const luisa::inference::GgufTensorInfo *t) noexcept {
+                return (_format == Inkling2WeightFormat::bf16 &&
+                        t->type == static_cast<uint32_t>(luisa::inference::GgufTensorType::bf16)) ||
+                       (_format == Inkling2WeightFormat::q8_0 &&
+                        t->type == static_cast<uint32_t>(luisa::inference::GgufTensorType::q8_0));
+            };
+            if (raw_ok(gate_tensor) && raw_ok(down_tensor))
+            {
+                auto *gate_words = words + layout.gate_up_word_offset;
+                auto *down_words = words + layout.down_word_offset;
+                float *gate_scales = layout.scales_gate_up_words != 0u
+                                         ? scale_floats + layout.scales_gate_up_word_offset
+                                         : nullptr;
+                float *down_scales = layout.scales_gate_up_words != 0u
+                                         ? scale_floats + layout.scales_down_word_offset
+                                         : nullptr;
+                if (auto s = read_packed_raw_slice(
+                        *_model_source, *gate_tensor, _format,
+                        static_cast<uint64_t>(expert) * layout.gate_up_rows,
+                        static_cast<uint32_t>(layout.gate_up_rows),
+                        static_cast<uint32_t>(layout.gate_up_cols), gate_words, gate_scales);
+                    !s.ok())
+                {
+                    return R::failure(s);
+                }
+                if (auto s = read_packed_raw_slice(
+                        *_model_source, *down_tensor, _format,
+                        static_cast<uint64_t>(expert) * layout.down_rows,
+                        static_cast<uint32_t>(layout.down_rows),
+                        static_cast<uint32_t>(layout.down_cols), down_words, down_scales);
+                    !s.ok())
+                {
+                    return R::failure(s);
+                }
+                return R::success(std::move(blob));
             }
             luisa::vector<float> gate_f32(static_cast<size_t>(layout.gate_up_rows) * layout.gate_up_cols);
             luisa::vector<float> down_f32(static_cast<size_t>(layout.down_rows) * layout.down_cols);

@@ -15,6 +15,7 @@
 #include <luisa/backends/ext/cuda/cuda_pdl_ext.h>
 #include <luisa/backends/ext/vk_extension_ext.h>
 #include <luisa/core/logging.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
 #include <luisa/runtime/sparse_buffer.h>
 
 #include "inference/common/kv_cache_allocator.h"
@@ -54,6 +55,54 @@ void add_note(luisa::string &notes, luisa::string_view note) noexcept {
 }
 
 }// namespace
+
+bool qwen_query_device_memory(compute::Device &device,
+                              uint64_t &total_bytes,
+                              uint64_t &free_bytes) noexcept {
+    total_bytes = 0u;
+    free_bytes = 0u;
+    if (!device) { return false; }
+    const auto backend = luisa::string_view{device.backend_name()};
+    if (backend == "cuda") {
+        (void)query_u64(device, "total_memory", total_bytes);
+        (void)query_u64(device, "free_memory", free_bytes);
+        if (total_bytes > 0u && free_bytes > total_bytes) {
+            free_bytes = total_bytes;
+        }
+        return total_bytes > 0u || free_bytes > 0u;
+    }
+    if (backend == "dx" || backend == "vk" || backend == "vulkan") {
+        const auto encoded = luisa::string{device.query(compute::DeviceMemoryInfo::query_name)};
+        if (const auto info = compute::DeviceMemoryInfo::decode(encoded); info.has_value()) {
+            if (info->total_bytes.has_value()) {
+                total_bytes = *info->total_bytes;
+            }
+            const bool has_budget_headroom =
+                info->local_budget_bytes.has_value() && info->local_usage_bytes.has_value();
+            const uint64_t budget_headroom =
+                has_budget_headroom && *info->local_budget_bytes > *info->local_usage_bytes
+                    ? (*info->local_budget_bytes - *info->local_usage_bytes)
+                    : 0u;
+            if (info->free_bytes.has_value()) {
+                // Vulkan VK_EXT_memory_budget reports device-local heap headroom;
+                // on Windows DXGI also reports the per-process WDDM budget, so
+                // clamp to the tighter of the two when both are present.
+                free_bytes = has_budget_headroom
+                                 ? std::min(*info->free_bytes, budget_headroom)
+                                 : *info->free_bytes;
+            } else if (has_budget_headroom) {
+                // DX12 reports DedicatedVideoMemory + DXGI per-process local
+                // budget/usage; budget - usage is the live local headroom.
+                free_bytes = budget_headroom;
+            }
+            if (total_bytes > 0u && free_bytes > total_bytes) {
+                free_bytes = total_bytes;
+            }
+            return total_bytes > 0u || free_bytes > 0u;
+        }
+    }
+    return false;
+}
 
 QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
     QwenBackendCaps caps;
@@ -98,25 +147,29 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
     // say exactly why: a reader must never conclude "the hardware lacks it" from
     // them.
     // ------------------------------------------------------------------
-    if (luisa::string_view{caps.backend_name} == "cuda") {
-        if (query_u64(device, "total_memory", caps.total_memory_bytes)) {
-            // 15.0 GiB usable on T16 / 31.0 GiB on T32 (08 section 1): the only
-            // runtime tier signal this API exposes.
+    if (qwen_query_device_memory(device, caps.total_memory_bytes, caps.free_memory_bytes)) {
+        if (luisa::string_view{caps.backend_name} == "cuda") {
+            if (caps.total_memory_bytes > 0u) {
+                add_note(caps.notes,
+                         "total_memory is the one tier signal the CUDA query exposes");
+            }
+            if (caps.free_memory_bytes > 0u) {
+                add_note(caps.notes,
+                         "free_memory is a live cuMemGetInfo-backed query used by the "
+                         "Inkling-2 16 GiB VRAM budget");
+            }
+        } else {
             add_note(caps.notes,
-                     "total_memory is the one tier signal the CUDA query exposes");
+                     "total_memory_bytes and free_memory_bytes come from "
+                     "DeviceMemoryInfo (memory_info.v1: DXGI/VK_EXT_memory_budget)");
         }
     }
     {
         // Nothing here can be answered on any pinned backend; say it once.
         add_note(caps.notes,
-                 "cuda_arch/cuda_toolkit_version, l2_cache_bytes, cluster_launch/"
-                 "cluster_launch_control and vk_max_memory_allocation_count have no "
-                 "query or extension in the pinned LuisaCompute (CUDA implements "
-                 "device_name/shader_bfloat16/total_memory/free_memory and, since "
-                 "patches/luisa-cuda-multiprocessor-query.patch, "
-                 "multi_processor_count); 0/false means "
-                 "'not queryable', never 'the device lacks it' -- the benchmark harness "
-                 "records CC/toolkit from nvidia-smi and the tier explicitly (08 section 7)");
+                 "cuda_arch/cuda_toolkit_version, l2_cache_bytes and cluster_launch/"
+                 "cluster_launch_control have no query or extension in the pinned "
+                 "LuisaCompute; 0/false means 'not queryable', never 'the device lacks it'");
     }
 
     // Sparse-buffer support and the mapping granularity. This is the same probe
@@ -178,113 +231,111 @@ QwenBackendCaps qwen_probe_backend_caps(compute::Device &device) noexcept {
 
     // cp.async: a static property of the backend implementation (see caps.h).
     caps.async_copy_native = luisa::string_view{caps.backend_name} == "cuda";
-
-    // Vulkan optional-extension negotiation. Same null-pointer guard: on DX and
-    // CUDA this extension does not exist and every field stays false, which is
-    // the correct "not available" answer for those backends too.
-    if (auto *vk_status = device.extension<compute::VulkanExtensionStatusExt>()) {
-        // "enabled" (the extension is on the logical device, so a split-barrier
-        // kernel compiles and runs) vs "active" (a compiled shader already declared
-        // SPV_EXT_split_barrier). Phase 9c LCV-3 needs the first answer to decide
-        // whether the split path may be attempted at all.
-        caps.split_barrier_enabled =
-            vk_status->is_enabled("VK_EXT_shader_split_barrier");
-        caps.split_barrier = vk_status->is_active("VK_EXT_shader_split_barrier");
-        // VK_KHR_cooperative_matrix and VK_NV_cooperative_vector are negotiated
-        // inside the Vulkan backend (it picks KHR -> NV2 -> NV, and requires the
-        // Vulkan memory model + replicated composites for vectors), OUTSIDE the
-        // optional-extension registry. They are therefore read through
-        // VulkanExtensionStatusExt::cooperative_status(), which reports the
-        // recorded negotiation instead of the registry's "unknown name" answer
-        // (phase 9c LCV-1; before that patch these two fields were always false
-        // on a device that had both extensions enabled).
-        const auto cooperative = vk_status->cooperative_status();
-        caps.cooperative_vector = cooperative.vector_enabled;
-        caps.cooperative_vector_fp32_config = cooperative.vector_fp32_config;
-        caps.cooperative_vector_usable =
-            cooperative.vector_enabled && cooperative.vector_fp32_config;
-        caps.cooperative_vector_config_count = cooperative.vector_config_count;
-        caps.cooperative_matrix = cooperative.matrix_enabled;
-        caps.cooperative_matrix_extension = cooperative.matrix_extension;
-        // ---- Vulkan matrix cores (plan P0-2) -------------------------------
-        // Same record, three more answers: the integer dot product feature the
-        // DP4A GEMM needs, and the two cooperative-matrix configurations a prefill
-        // GEMM can be built from. `vk_coopmat_bf16` is the CONJUNCTION the kernel
-        // has to read (extension + BF16 component type + the queried shape), not
-        // the extension bit alone.
-        caps.vk_integer_dot_product = cooperative.integer_dot_product_enabled;
-        caps.vk_coopmat_enabled =
-            cooperative.matrix_enabled && cooperative.matrix_config_count != 0u;
-        caps.vk_coopmat_config_count = cooperative.matrix_config_count;
-        caps.vk_coopmat_bf16 =
-            cooperative.matrix_enabled && cooperative.matrix_bf16_supported &&
-            cooperative.bfloat16_coopmat_enabled;
-        caps.vk_coopmat_fp16 = cooperative.matrix_enabled && cooperative.matrix_fp16_supported;
-        // INT8 cooperative matrix additionally needs shaderInt8 for the int8_t
-        // operand type; the backend reports the queried configuration but not that
-        // feature bit, so it is read as "the shape exists" and the kernel
-        // compilation is the final gate (fail closed at create time).
-        caps.vk_coopmat_int8 = cooperative.matrix_enabled && cooperative.matrix_int8_supported;
-        caps.vk_coopmat_bf16_m = cooperative.matrix_bf16_m;
-        caps.vk_coopmat_bf16_n = cooperative.matrix_bf16_n;
-        caps.vk_coopmat_bf16_k = cooperative.matrix_bf16_k;
-        caps.vk_coopmat_int8_m = cooperative.matrix_int8_m;
-        caps.vk_coopmat_int8_n = cooperative.matrix_int8_n;
-        caps.vk_coopmat_int8_k = cooperative.matrix_int8_k;
-        if (cooperative.vector_enabled && !cooperative.vector_fp32_config) {
-            add_note(caps.notes,
-                     "VK_NV_cooperative_vector is ENABLED but the driver enumerates no "
-                     "FLOAT32/FLOAT32/FLOAT32/FLOAT32 transpose=false configuration, which is "
-                     "the only one the SPIR-V codegen can emit: the extension is negotiated, "
-                     "not usable (cooperative_vector_usable=false)");
-        }
-        if (cooperative.vector_physical_support && !cooperative.vector_enabled) {
-            add_note(caps.notes,
-                     "VK_NV_cooperative_vector is supported by the device but was not "
-                     "enabled: SPV_NV_cooperative_vector needs vulkanMemoryModel + "
-                     "vulkanMemoryModelDeviceScope and SPV_EXT_replicated_composites");
-        }
-        if (!caps.cooperative_matrix) {
-            add_note(caps.notes,
-                     "no cooperative-matrix extension was enabled on this device "
-                     "(no qwen kernel emits one either way)");
-        }
-        if (caps.cooperative_matrix && !caps.vk_coopmat_enabled) {
-            add_note(caps.notes,
-                     "VK_KHR_cooperative_matrix is enabled but the driver enumerates no "
-                     "configuration: no cooperative-matrix kernel can be built");
-        }
-        if (caps.cooperative_matrix && !caps.vk_coopmat_bf16) {
-            add_note(caps.notes,
-                     "no usable 16x16x16 BF16 cooperative-matrix configuration "
-                     "(matrix_bf16_supported && shaderBFloat16CooperativeMatrix): the BF16 "
-                     "prefill GEMM keeps the DP4A / DSL MT path");
-        }
-        if (!caps.vk_integer_dot_product) {
-            add_note(caps.notes,
-                     "VK_KHR_shader_integer_dot_product is not enabled: dsl::dot4x8 and the "
-                     "DP4A prefill GEMM fall back to the portable bitfield sequence");
-        }
-        if (!caps.split_barrier_enabled) {
-            add_note(caps.notes,
-                     "VK_EXT_shader_split_barrier is not enabled on this device: a "
-                     "split-barrier kernel cannot compile, stage boundaries keep the full "
-                     "sync_block() path");
+    // Vulkan optional-extension negotiation. Gate on the Vulkan backend so
+    // non-Vulkan backends (CUDA/DX) do not emit an "Unknown device extension"
+    // warning on every probe while keeping every field false/0 fail-closed.
+    if (const auto bn = luisa::string_view{caps.backend_name}; bn == "vk" || bn == "vulkan") {
+        if (auto *vk_status = device.extension<compute::VulkanExtensionStatusExt>()) {
+            caps.vk_max_memory_allocation_count =
+                vk_status->capability_status().max_memory_allocation_count;
+            // "enabled" (the extension is on the logical device, so a split-barrier
+            // kernel compiles and runs) vs "active" (a compiled shader already declared
+            // SPV_EXT_split_barrier). Phase 9c LCV-3 needs the first answer to decide
+            // whether the split path may be attempted at all.
+            caps.split_barrier_enabled =
+                vk_status->is_enabled("VK_EXT_shader_split_barrier");
+            caps.split_barrier = vk_status->is_active("VK_EXT_shader_split_barrier");
+            // VK_KHR_cooperative_matrix and VK_NV_cooperative_vector are negotiated
+            // inside the Vulkan backend (it picks KHR -> NV2 -> NV, and requires the
+            // Vulkan memory model + replicated composites for vectors), OUTSIDE the
+            // optional-extension registry. They are therefore read through
+            // VulkanExtensionStatusExt::cooperative_status(), which reports the
+            // recorded negotiation instead of the registry's "unknown name" answer
+            // (phase 9c LCV-1; before that patch these two fields were always false
+            // on a device that had both extensions enabled).
+            const auto cooperative = vk_status->cooperative_status();
+            caps.cooperative_vector = cooperative.vector_enabled;
+            caps.cooperative_vector_fp32_config = cooperative.vector_fp32_config;
+            caps.cooperative_vector_usable =
+                cooperative.vector_enabled && cooperative.vector_fp32_config;
+            caps.cooperative_vector_config_count = cooperative.vector_config_count;
+            caps.cooperative_matrix = cooperative.matrix_enabled;
+            caps.cooperative_matrix_extension = cooperative.matrix_extension;
+            // ---- Vulkan matrix cores (plan P0-2) -------------------------------
+            // Same record, three more answers: the integer dot product feature the
+            // DP4A GEMM needs, and the two cooperative-matrix configurations a prefill
+            // GEMM can be built from. `vk_coopmat_bf16` is the CONJUNCTION the kernel
+            // has to read (extension + BF16 component type + the queried shape), not
+            // the extension bit alone.
+            caps.vk_integer_dot_product = cooperative.integer_dot_product_enabled;
+            caps.vk_coopmat_enabled =
+                cooperative.matrix_enabled && cooperative.matrix_config_count != 0u;
+            caps.vk_coopmat_config_count = cooperative.matrix_config_count;
+            caps.vk_coopmat_bf16 =
+                cooperative.matrix_enabled && cooperative.matrix_bf16_supported &&
+                cooperative.bfloat16_coopmat_enabled;
+            caps.vk_coopmat_fp16 = cooperative.matrix_enabled && cooperative.matrix_fp16_supported;
+            // INT8 cooperative matrix additionally needs shaderInt8 for the int8_t
+            // operand type; the backend reports the queried configuration but not that
+            // feature bit, so it is read as "the shape exists" and the kernel
+            // compilation is the final gate (fail closed at create time).
+            caps.vk_coopmat_int8 = cooperative.matrix_enabled &&
+                                   cooperative.matrix_int8_supported;
+            caps.vk_coopmat_bf16_m = cooperative.matrix_bf16_m;
+            caps.vk_coopmat_bf16_n = cooperative.matrix_bf16_n;
+            caps.vk_coopmat_bf16_k = cooperative.matrix_bf16_k;
+            caps.vk_coopmat_int8_m = cooperative.matrix_int8_m;
+            caps.vk_coopmat_int8_n = cooperative.matrix_int8_n;
+            caps.vk_coopmat_int8_k = cooperative.matrix_int8_k;
+            if (cooperative.vector_enabled && !cooperative.vector_fp32_config) {
+                add_note(caps.notes,
+                         "VK_NV_cooperative_vector is ENABLED but the driver enumerates no "
+                         "FLOAT32/FLOAT32/FLOAT32/FLOAT32 transpose=false configuration, which is "
+                         "the only one the SPIR-V codegen can emit: the extension is negotiated, "
+                         "not usable (cooperative_vector_usable=false)");
+            }
+            if (cooperative.vector_physical_support && !cooperative.vector_enabled) {
+                add_note(caps.notes,
+                         "VK_NV_cooperative_vector is supported by the device but was not "
+                         "enabled: SPV_NV_cooperative_vector needs vulkanMemoryModel + "
+                         "vulkanMemoryModelDeviceScope and SPV_EXT_replicated_composites");
+            }
+            if (!caps.cooperative_matrix) {
+                add_note(caps.notes,
+                         "no cooperative-matrix extension was enabled on this device "
+                         "(no qwen kernel emits one either way)");
+            }
+            if (caps.cooperative_matrix && !caps.vk_coopmat_enabled) {
+                add_note(caps.notes,
+                         "VK_KHR_cooperative_matrix is enabled but the driver enumerates no "
+                         "configuration: no cooperative-matrix kernel can be built");
+            }
+            if (caps.cooperative_matrix && !caps.vk_coopmat_bf16) {
+                add_note(caps.notes,
+                         "no usable 16x16x16 BF16 cooperative-matrix configuration "
+                         "(matrix_bf16_supported && shaderBFloat16CooperativeMatrix): the BF16 "
+                         "prefill GEMM keeps the DP4A / DSL MT path");
+            }
+            if (!caps.vk_integer_dot_product) {
+                add_note(caps.notes,
+                         "VK_KHR_shader_integer_dot_product is not enabled: dsl::dot4x8 and the "
+                         "DP4A prefill GEMM fall back to the portable bitfield sequence");
+            }
+            if (!caps.split_barrier_enabled) {
+                add_note(caps.notes,
+                         "VK_EXT_shader_split_barrier is not enabled on this device: a "
+                         "split-barrier kernel cannot compile, stage boundaries keep the full "
+                         "sync_block() path");
+            }
         }
     }
-    // Parallelism: ask for a real SM count once and record the ANSWER, including
-    // "there is none". The CUDA backend answers this key with the driver attribute
-    // (patches/luisa-cuda-multiprocessor-query.patch), so a cuda device reports its
-    // real execution-unit count; DX and VK implement no such key, log ONE
-    // "Unknown device property 'multi_processor_count'" line here and answer
-    // nothing, which is recorded as sm_count = 0 / "unqueryable". That warning is
-    // the documented, expected outcome of an honest probe -- it is not an error, and
-    // the split-KV bound then falls back to its documented default
-    // (dsl_ops.h qwen_attn_decode_split_bound) instead of guessing a device
-    // property from the device name, the tier or the compute capability.
+    // Parallelism: ask CUDA for its real SM count; DX and VK implement no
+    // "multi_processor_count" key (probing it on DX logs a warning), so record
+    // 0 / "unqueryable" directly without guessing.
     {
         uint64_t sm = 0u;
-        if (query_u64(device, "multi_processor_count", sm) && sm != 0u) {
+        if (luisa::string_view{caps.backend_name} == "cuda" &&
+            query_u64(device, "multi_processor_count", sm) && sm != 0u) {
             caps.sm_count = saturate_u32(sm);
             caps.sm_count_source = "device_query:multi_processor_count";
         } else {
@@ -362,7 +413,7 @@ void qwen_log_backend_caps(const QwenBackendCaps &caps) noexcept {
     };
     LUISA_INFO("Qwen backend caps:\n"
                "  device: backend '{}', warp {}, max shared {} B, memory granularity {} B, "
-               "total memory {} B\n"
+               "total memory {} B, free memory {} B\n"
                "  architecture: cuda arch '{}', cuda toolkit {}, L2 {} B, "
                "cluster launch {}, cluster launch control {} (0/false = not queryable)\n"
                  "  parallelism: sm count {}, source '{}' (0 = unqueryable, never a guess)\n"
@@ -385,6 +436,7 @@ void qwen_log_backend_caps(const QwenBackendCaps &caps) noexcept {
                "  notes: {}",
                caps.backend_name, caps.warp_size, caps.max_shared_memory_bytes,
                caps.memory_granularity_bytes, u64_or(caps.total_memory_bytes),
+               u64_or(caps.free_memory_bytes),
                caps.cuda_arch.empty() ? luisa::string_view{"unknown"} : luisa::string_view{caps.cuda_arch},
                u32_or(caps.cuda_toolkit_version), u32_or(caps.l2_cache_bytes),
                caps.cluster_launch, caps.cluster_launch_control,

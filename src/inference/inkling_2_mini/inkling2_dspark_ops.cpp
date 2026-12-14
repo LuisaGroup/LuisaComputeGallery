@@ -14,25 +14,25 @@ namespace
 {
 
 
-using KDsRope = compute::Kernel1D<void(compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
+using KDsRope = compute::Kernel2D<void(compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
                                        uint32_t, uint32_t, uint32_t, float)>;
-using KDsHeadNorm = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsHeadNorm = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                            uint32_t, uint32_t, uint32_t, float)>;
-using KDsBlockInput = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsBlockInput = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                              compute::Buffer<float>, uint32_t, uint32_t, uint32_t)>;
-using KDsAttn = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsAttn = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                        compute::Buffer<float>, compute::Buffer<float>,
                                        compute::Buffer<float>, compute::Buffer<float>,
                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                        uint32_t)>;
-using KDsSwiglu = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsSwiglu = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                          compute::Buffer<float>, uint32_t)>;
-using KDsTapMix = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsTapMix = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                          compute::Buffer<float>, compute::Buffer<float>,
                                          uint32_t, uint32_t, uint32_t, float)>;
-using KDsGru = compute::Kernel1D<void(compute::Buffer<float>, compute::Buffer<float>,
+using KDsGru = compute::Kernel2D<void(compute::Buffer<float>, compute::Buffer<float>,
                                       compute::Buffer<float>, uint32_t)>;
-using KDsCombine = compute::Kernel1D<void(compute::Buffer<float>, uint32_t,
+using KDsCombine = compute::Kernel2D<void(compute::Buffer<float>, uint32_t,
                                           compute::Buffer<uint32_t>, compute::Buffer<float>,
                                           compute::Buffer<float>, compute::Buffer<float>,
                                           compute::Buffer<float>, uint32_t, uint32_t, uint32_t,
@@ -377,7 +377,6 @@ Result<DsparkOps::Ptr> DsparkOps::create(compute::Device &device, const DsparkGe
     Ptr ops{new (luisa::allocate_with_allocator<DsparkOps>()) DsparkOps{}};
     ops->_geometry = geometry;
     ops->_shared = &shared;
-    const bool q8 = shared.weight_format() == Inkling2WeightFormat::q8_0;
     ops->_rope_shader = device.compile(make_rope_kernel(geometry.head_dim));
     ops->_head_norm_shader = device.compile(make_head_norm_kernel(geometry.head_dim));
     ops->_block_input_shader = device.compile(make_block_input_kernel());
@@ -385,7 +384,8 @@ Result<DsparkOps::Ptr> DsparkOps::create(compute::Device &device, const DsparkGe
     ops->_swiglu_shader = device.compile(make_swiglu_kernel());
     ops->_tap_mix_shader = device.compile(make_tap_mix_kernel(128u));
     ops->_gru_shader = device.compile(make_gru_kernel(256u));
-    ops->_combine_shader = device.compile(make_combine_kernel(q8));
+    ops->_combine_bf16_shader = device.compile(make_combine_kernel(false));
+    ops->_combine_q8_shader = device.compile(make_combine_kernel(true));
     return R::success(std::move(ops));
 }
 
@@ -423,7 +423,7 @@ Status DsparkOps::rope_heads(compute::CommandList &cmd, compute::BufferView<floa
     if (plan.value->first == 0u) { return Status::success(); }
     cmd << _rope_shader(x, rows, heads, _geometry.head_dim, _geometry.rope_dim, pos0,
                         _geometry.head_dim, _geometry.rope_theta)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -435,7 +435,7 @@ Status DsparkOps::head_norm(compute::CommandList &cmd, compute::BufferView<float
     auto plan = plan_items(static_cast<uint64_t>(rows) * heads * 32u, 32u);
     if (!plan.ok()) { return plan.status; }
     cmd << _head_norm_shader(x, weight, rows, heads, _geometry.head_dim, _geometry.rms_eps)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -445,8 +445,15 @@ Status DsparkOps::block_input(compute::CommandList &cmd, compute::BufferView<flo
 {
     auto plan = plan_items(static_cast<uint64_t>(drafts) * _geometry.hidden, 256u);
     if (!plan.ok()) { return plan.status; }
-    cmd << _block_input_shader(embd, mask, out, drafts, _geometry.hidden, _geometry.mask_rows())
-               .dispatch(plan.value->first);
+    // Use the shape table of mask_embd: mainline [mask_rows, H], unsloth [1, H]
+    // (the shared mask vector serves every draft slot).
+    uint32_t mask_rows = 1u, mask_cols = 0u;
+    if (!dspark_tensor_shape(DsparkRole::mask_embd, 0u, _geometry, mask_rows, mask_cols))
+    {
+        mask_rows = _geometry.has_markov_context ? _geometry.mask_rows() : 1u;
+    }
+    cmd << _block_input_shader(embd, mask, out, drafts, _geometry.hidden, mask_rows)
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -463,7 +470,7 @@ Status DsparkOps::block_attention(compute::CommandList &cmd, compute::BufferView
     cmd << _attn_shader(q, block_k, block_v, k_cache, v_cache, out, drafts, pos0,
                         _geometry.num_heads, _geometry.num_kv_heads, _geometry.kv_dim(),
                         is_swa ? _geometry.swa_window_effective : 0u, is_swa ? 1u : 0u)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -475,7 +482,7 @@ Status DsparkOps::swiglu(compute::CommandList &cmd, compute::BufferView<float> g
     auto plan = plan_items(count, 256u);
     if (!plan.ok()) { return plan.status; }
     cmd << _swiglu_shader(gate, up, out, count)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -488,7 +495,7 @@ Status DsparkOps::tap_mix(compute::CommandList &cmd, compute::BufferView<float> 
     if (!plan.ok()) { return plan.status; }
     cmd << _tap_mix_shader(feats, mix, norm, out, tokens, _geometry.num_taps(), _geometry.hidden,
                            _geometry.rms_eps)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -499,7 +506,7 @@ Status DsparkOps::gru_step(compute::CommandList &cmd, compute::BufferView<float>
     auto plan = plan_items(_geometry.markov_rank, 256u);
     if (!plan.ok()) { return plan.status; }
     cmd << _gru_shader(gru, state, markov, _geometry.markov_rank)
-               .dispatch(plan.value->first);
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 
@@ -508,14 +515,22 @@ Status DsparkOps::markov_combine(compute::CommandList &cmd, compute::BufferView<
                                  compute::BufferView<float> w2_scales,
                                  compute::BufferView<float> w2_bias,
                                  compute::BufferView<float> markov,
-                                 compute::BufferView<float> col) noexcept
+                                 compute::BufferView<float> col,
+                                 Inkling2WeightFormat w2_storage) noexcept
 {
+    if (w2_storage != Inkling2WeightFormat::bf16 && w2_storage != Inkling2WeightFormat::q8_0)
+    {
+        return err_ops(StatusCode::unsupported,
+                       "markov_combine supports bf16 and q8_0 packed weights only");
+    }
     auto plan = plan_items(static_cast<uint64_t>(_geometry.vocab) * 32u, 32u);
     if (!plan.ok()) { return plan.status; }
-    cmd << _combine_shader(base, slot, w2, w2_scales, w2_bias, markov, col, _geometry.vocab,
-                           _geometry.markov_rank, static_cast<bool>(w2_bias) ? 1u : 0u,
-                           _geometry.softcap, _geometry.vocab_padded)
-               .dispatch(plan.value->first);
+    auto &shader = w2_storage == Inkling2WeightFormat::q8_0 ? _combine_q8_shader
+                                                           : _combine_bf16_shader;
+    cmd << shader(base, slot, w2, w2_scales, w2_bias, markov, col, _geometry.vocab,
+                  _geometry.markov_rank, static_cast<bool>(w2_bias) ? 1u : 0u,
+                  _geometry.softcap, _geometry.vocab_padded)
+               .dispatch(plan.value->first, plan.value->second);
     return Status::success();
 }
 

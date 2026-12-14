@@ -2,8 +2,10 @@
 #include "inference/inkling_2_mini/inkling2_tokenizer.h"
 
 #include <cmath>
+#include <cstdio>
 
 #include "inference/common/gguf_bpe_tokenizer.h"
+#include "inference/inkling_2_mini/inkling2_dspark_tokenizer.h"
 
 namespace luisa::inkling2
 {
@@ -17,16 +19,10 @@ namespace
 }
 
 // The Inkling-2 special-token surface this text-only build understands.
-constexpr luisa::string_view kSpecialPrefix = "<|";
-constexpr luisa::string_view kUserMarker = "<|message_user|>";
-constexpr luisa::string_view kAssistantMarker = "<|message_assistant|>";
-constexpr luisa::string_view kEndMessage = "<|end_message|>";
-constexpr luisa::string_view kModelEndSampling = "<|content_model_end_sampling|>";
-
 [[nodiscard]] bool contains_special_marker(luisa::string_view text) noexcept
 {
     static constexpr luisa::string_view markers[] = {
-        "<|message_", "<|content_", "<|end_message", "<|begin_", "<|end_"};
+        "<|message_", "<|content_", "<|end_message", "<|begin_", "<|end_", "<|unused"};
     for (const auto marker : markers)
     {
         if (text.find(marker) != luisa::string_view::npos)
@@ -125,9 +121,23 @@ Result<Inkling2Tokenizer::Ptr> Inkling2Tokenizer::load_from_gguf(Inkling2Model &
     tokenizer->_vocab_size = model.geometry().vocab_size_unpadded;
     tokenizer->_eos_id = model.geometry().eos_token_id;
     tokenizer->_pad_id = model.geometry().pad_token_id;
-    // The common GGUF BPE loader validates the vocabulary family; a checkpoint
-    // outside the families it understands fails closed here instead of tokenizing
-    // with a different pre-tokenizer.
+    // The real Inkling-2 GGUF tokenizer (tokenizer.ggml.model == "gpt2",
+    // pre == "inkling2") is synthesized by the DSpark tokenizer adapter and
+    // parsed by the shared HF tokenizer engine.
+    if (auto json = DsparkTokenizer::synthesize_tokenizer_json(model.gguf()); json.ok())
+    {
+        auto parsed = luisa::inference::Tokenizer::parse(*json.value);
+        if (!parsed.ok())
+        {
+            return R::failure(Status::error(
+                StatusCode::unsupported, "cannot parse the synthesized Inkling-2 tokenizer",
+                parsed.status.message));
+        }
+        tokenizer->_inkling_bpe = std::move(*parsed.value);
+        return R::success(std::move(tokenizer));
+    }
+    // Legacy fallback for non-inkling2 pre-tokenizers understood by the common
+    // Qwen GGUF loader; fails closed when neither family matches.
     auto bpe = luisa::inference::QwenTokenizer::load(model.gguf(), model.geometry().vocab_size_unpadded);
     if (!bpe.ok())
     {
@@ -135,6 +145,44 @@ Result<Inkling2Tokenizer::Ptr> Inkling2Tokenizer::load_from_gguf(Inkling2Model &
             StatusCode::unsupported,
             "the GGUF tokenizer of this checkpoint is not supported by the in-tree BPE loader "
             "(text-only build); rerun with --mock for the procedural path",
+            bpe.status.message));
+    }
+    tokenizer->_bpe = std::move(*bpe.value);
+    return R::success(std::move(tokenizer));
+}
+
+Result<Inkling2Tokenizer::Ptr> Inkling2Tokenizer::load_from_gguf(
+    const luisa::inference::GgufReader &gguf, uint32_t vocab_size_unpadded,
+    uint32_t eos_id, uint32_t pad_id) noexcept
+{
+    using R = Result<Ptr>;
+    Ptr tokenizer{new (luisa::allocate_with_allocator<Inkling2Tokenizer>()) Inkling2Tokenizer{}};
+    tokenizer->_mock = false;
+    tokenizer->_vocab_size = vocab_size_unpadded;
+    tokenizer->_eos_id = eos_id;
+    tokenizer->_pad_id = pad_id;
+    tokenizer->_geometry.vocab_size_unpadded = vocab_size_unpadded;
+    tokenizer->_geometry.vocab_size_padded = vocab_size_unpadded;
+    tokenizer->_geometry.eos_token_id = eos_id;
+    tokenizer->_geometry.pad_token_id = pad_id;
+    if (auto json = DsparkTokenizer::synthesize_tokenizer_json(gguf); json.ok())
+    {
+        auto parsed = luisa::inference::Tokenizer::parse(*json.value);
+        if (!parsed.ok())
+        {
+            return R::failure(Status::error(
+                StatusCode::unsupported, "cannot parse the synthesized Inkling-2 tokenizer",
+                parsed.status.message));
+        }
+        tokenizer->_inkling_bpe = std::move(*parsed.value);
+        return R::success(std::move(tokenizer));
+    }
+    auto bpe = luisa::inference::QwenTokenizer::load(gguf, vocab_size_unpadded);
+    if (!bpe.ok())
+    {
+        return R::failure(Status::error(
+            StatusCode::unsupported,
+            "the GGUF tokenizer of this checkpoint is not supported by the in-tree BPE loader",
             bpe.status.message));
     }
     tokenizer->_bpe = std::move(*bpe.value);
@@ -156,11 +204,23 @@ bool Inkling2Tokenizer::is_special(uint32_t id) const noexcept
     {
         return id >= 256u;
     }
+    if (_inkling_bpe != nullptr)
+    {
+        for (const auto &added : _inkling_bpe->added_tokens())
+        {
+            if (added.id == id) { return added.special; }
+        }
+        return false;
+    }
     return _bpe != nullptr && _bpe->is_special(id);
 }
 
 Result<luisa::vector<uint32_t>> Inkling2Tokenizer::encode(luisa::string_view text) const
 {
+    if (_inkling_bpe != nullptr)
+    {
+        return _inkling_bpe->encode(text, false);
+    }
     if (_bpe != nullptr)
     {
         return _bpe->encode(text, false);
@@ -177,6 +237,10 @@ Result<luisa::vector<uint32_t>> Inkling2Tokenizer::encode(luisa::string_view tex
 Result<luisa::string> Inkling2Tokenizer::decode(luisa::span<const uint32_t> ids,
                                                bool skip_special_tokens) const
 {
+    if (_inkling_bpe != nullptr)
+    {
+        return _inkling_bpe->decode(ids, skip_special_tokens, true);
+    }
     if (_bpe != nullptr)
     {
         return _bpe->decode(ids, skip_special_tokens);
@@ -208,16 +272,26 @@ Result<luisa::vector<uint32_t>> Inkling2Tokenizer::chat_prompt_ids(
             err_tok(StatusCode::invalid_argument,
                     "the prompt contains a raw special-token marker, which would spoof the chat wrapper"));
     }
+    // Exact single-turn Inkling-2 chat template (matching DsparkTokenizer):
+    // effort system message, user message, model header.
     luisa::string text;
-    text += kUserMarker;
+    text += "<|message_system|><|content_text|>Thinking effort level: ";
+    const float value = inkling2_reasoning_effort_value(effort);
+    if (value == 0.0f)
+    {
+        text += "0";
+    }
+    else
+    {
+        char buffer[16];
+        std::snprintf(buffer, sizeof(buffer), "%g", static_cast<double>(value));
+        text += buffer;
+    }
+    text += "<|end_message|>";
+    text += "<|message_user|><|content_text|>";
     text += user_prompt;
-    text += kEndMessage;
-    text += kAssistantMarker;
-    // Reasoning effort is emitted as a plain marker so the mock and the real
-    // tokenizer both consume it without a template engine.
-    text += "<|reasoning_effort_";
-    text += inkling2_reasoning_effort_name(effort);
-    text += "|>";
+    text += "<|end_message|>";
+    text += "<|message_model|>";
     return encode(text);
 }
 

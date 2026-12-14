@@ -163,10 +163,14 @@ bool dspark_tensor_shape(DsparkRole role, uint32_t layer, const DsparkGeometry &
         case DsparkRole::markov_ctx_norm:
         case DsparkRole::ctx_mix:
         case DsparkRole::ctx_norm:
+            if (!mainline) { return false; }
+            break;
         case DsparkRole::attn_k_ctx:
         case DsparkRole::attn_v_ctx:
         case DsparkRole::attn_k_ctx_norm:
-            if (!mainline) { return false; }
+            // Present in BOTH shipped variants (mainline AND Unsloth); optional
+            // only for synthetic/legacy fixtures that omit them.
+            if (!g.has_ctx_projections) { return false; }
             break;
         case DsparkRole::dspark_fuse:
         case DsparkRole::dspark_norm:
@@ -483,10 +487,39 @@ Result<DsparkModel::Ptr> DsparkModel::load(const luisa::filesystem::path &path) 
 
 Status DsparkModel::validate_manifest() noexcept
 {
-    const auto &g = _geometry;
+    auto &g = _geometry;
     const auto &gguf = *_gguf;
     _tensors.assign(static_cast<size_t>(kDsparkRoleCount) * (g.num_layers + 1u), nullptr);
     const bool mainline = g.has_markov_context;
+    // Detect the context K/V projection triple (attn_k_ctx, attn_v_ctx,
+    // attn_k_ctx_norm). Both real variants carry all 9 tensors; a partial set
+    // fails closed, an absent set keeps the legacy attn_k/attn_v fallback.
+    {
+        bool any = false;
+        bool all = true;
+        for (uint32_t il = 0u; il < g.num_layers; ++il)
+        {
+            for (const auto role : {DsparkRole::attn_k_ctx, DsparkRole::attn_v_ctx,
+                                    DsparkRole::attn_k_ctx_norm})
+            {
+                const auto name = role_gguf_name(role, il);
+                if (gguf.find(name) != nullptr)
+                {
+                    any = true;
+                }
+                else
+                {
+                    all = false;
+                }
+            }
+        }
+        if (any && !all)
+        {
+            return err(StatusCode::invalid_argument,
+                       "partial context-projection set (attn_k_ctx/attn_v_ctx/attn_k_ctx_norm)");
+        }
+        g.has_ctx_projections = any && all;
+    }
     // Variant cross-checks (fail closed on a mixture of both formats).
     if (!mainline && gguf.find("markov_ctx_norm.weight") != nullptr)
     {

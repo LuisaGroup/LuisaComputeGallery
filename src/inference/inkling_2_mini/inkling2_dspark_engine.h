@@ -44,7 +44,35 @@ struct DsparkEngineOptions
     // bit-exact; q8_0 keeps Q8_0 sources bit-exact; a mismatch requantizes.
     Inkling2WeightFormat format{Inkling2WeightFormat::bf16};
     uint32_t max_context{2048u};
+    // Real GGUF sources: preserve each tensor's native BF16 vs Q8_0 storage
+    // instead of forcing one uniform format through a lossy RTN requantization
+    // (dspark-Inkling-2-Mini-Q8_0.gguf mixes 27 Q8_0 projections with BF16
+    // joint_proj/markov_w1/markov_w2). Host-weight callers ignore this flag.
+    bool preserve_native_format{true};
     [[nodiscard]] Status validate() const noexcept;
+};
+
+// Packed borrowed token_embd / output tables (BF16/Q8_0/FP8/W4 packed ABI),
+// e.g. the Inkling2WeightStore persistent views. Borrowing avoids the duplicate
+// 2 * [vocab_padded, H] FP32 copy (~3.7 GB at the canonical vocabulary).
+struct DsparkPackedTable
+{
+    compute::BufferView<uint32_t> words{};
+    compute::BufferView<float> scales{};
+    Inkling2WeightFormat storage{Inkling2WeightFormat::bf16};
+    uint32_t group{0u};
+    uint32_t rows{0u};
+    uint32_t cols{0u};
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return static_cast<bool>(words) && rows != 0u && cols != 0u;
+    }
+};
+
+struct DsparkPackedBorrowedTables
+{
+    DsparkPackedTable token_embd{};// [vocab_padded, H]
+    DsparkPackedTable output{};    // [vocab_padded, H]
 };
 
 struct DsparkEngineInfo
@@ -56,6 +84,7 @@ struct DsparkEngineInfo
     uint64_t kv_bytes{0u};
     uint64_t activation_bytes{0u};
     bool requantized{false};
+    bool mixed_precision{false};
     luisa::string weight_source{};
 };
 
@@ -73,12 +102,21 @@ public:
                                             const DsparkModel &model,
                                             const DsparkBorrowedTables &tables,
                                             const DsparkEngineOptions &options) noexcept;
+    // Packed borrowed tables variant: the engine reads the embedding/LM-head
+    // views directly and allocates no FP32 table copy. `tables` must outlive
+    // the engine.
+    [[nodiscard]] static Result<Ptr> create_with_packed_tables(
+        compute::Device &device, compute::Stream &stream, const DsparkModel &model,
+        const DsparkPackedBorrowedTables &tables, const DsparkEngineOptions &options) noexcept;
     // Same pipeline over dense host weights (unit tests / mock checkpoints).
     [[nodiscard]] static Result<Ptr> create_from_host(compute::Device &device,
                                                       compute::Stream &stream,
                                                       const DsparkHostWeights &weights,
                                                       const DsparkBorrowedTables &tables,
                                                       const DsparkEngineOptions &options) noexcept;
+    [[nodiscard]] static Result<Ptr> create_from_host_with_packed_tables(
+        compute::Device &device, compute::Stream &stream, const DsparkHostWeights &weights,
+        const DsparkPackedBorrowedTables &tables, const DsparkEngineOptions &options) noexcept;
     ~DsparkEngine() noexcept = default;
 
     [[nodiscard]] Status reset() noexcept;
@@ -97,8 +135,14 @@ public:
     [[nodiscard]] const DsparkEngineInfo &info() const noexcept { return _info; }
 
 private:
-    // Exact stored GGUF payload bytes per packed tensor slot (BF16/Q8_0 only).
-    using ExactSources = luisa::unordered_map<size_t, luisa::vector<std::byte>>;
+    // Exact stored GGUF payload bytes per packed tensor slot (BF16/Q8_0 only),
+    // with the explicit GGUF tensor type (never inferred from the byte size).
+    struct ExactSource
+    {
+        luisa::vector<std::byte> bytes{};
+        uint32_t gguf_type{0u};
+    };
+    using ExactSources = luisa::unordered_map<size_t, ExactSource>;
 
     struct DeviceTensor
     {
@@ -115,7 +159,8 @@ private:
     DsparkEngine(compute::Device &device, compute::Stream &stream) noexcept;
     [[nodiscard]] static Result<Ptr> create_impl(compute::Device &device, compute::Stream &stream,
                                                  const DsparkHostWeights &weights,
-                                                 const DsparkBorrowedTables &tables,
+                                                 const DsparkBorrowedTables *tables,
+                                                 const DsparkPackedBorrowedTables *packed_tables,
                                                  const DsparkEngineOptions &options,
                                                  luisa::string source,
                                                  const ExactSources *exact) noexcept;
@@ -153,8 +198,11 @@ private:
     // persistent[role * (L + 1) + slot]
     luisa::vector<DeviceTensor> _weights;
     compute::Buffer<float> _mask_embd{};   // [mask_rows, H] dense
-    compute::Buffer<float> _token_embd{};  // [vocab_padded, H] borrowed
-    compute::Buffer<float> _output{};      // [vocab_padded, H] borrowed LM head
+    bool _packed_tables{false};
+    DsparkPackedTable _borrowed_token_embd{};// borrowed packed views (no copy)
+    DsparkPackedTable _borrowed_output{};
+    compute::Buffer<float> _token_embd{};  // [vocab_padded, H] borrowed F32
+    compute::Buffer<float> _output{};      // [vocab_padded, H] borrowed LM head F32
     compute::Buffer<float> _dummy{};
     compute::Buffer<uint32_t> _dummy_u32{};
     compute::Buffer<uint32_t> _ids{};      // [1] anchor id upload / argmax result
@@ -201,12 +249,20 @@ private:
     luisa::vector<float> _host_dnorm;
     mutable luisa::vector<float> _host_feats_scratch;
 
-    compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
+    // Host staging kept alive until the stream synchronize that completes the
+    // initial weight uploads (async copy_from references these buffers).
+    luisa::vector<luisa::vector<uint32_t>> _upload_words_staging;
+    luisa::vector<luisa::vector<float>> _upload_scales_staging;
+
+    compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>,
                       uint32_t, uint32_t, uint32_t>
         _dense_gemv_shader;
-    compute::Shader1D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>,
+    compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>,
                       compute::Buffer<float>, uint32_t, uint32_t>
-        _row_gather_shader;
+        _row_gather_bf16_shader;
+    compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>,
+                      compute::Buffer<float>, uint32_t, uint32_t>
+        _row_gather_q8_shader;
     compute::Shader1D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>,
                       compute::Buffer<uint32_t>, uint32_t>
         _argmax_partial_shader;

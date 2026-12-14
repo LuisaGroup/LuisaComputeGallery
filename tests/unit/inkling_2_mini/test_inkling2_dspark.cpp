@@ -10,9 +10,12 @@
 //  - the synthesized tokenizer.json parse + encode/decode round trip.
 #include "ut/ut.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <string_view>
 #include <system_error>
 
 #include <luisa/core/stl/filesystem.h>
@@ -103,6 +106,7 @@ struct TestTensor
     g.eos_id = 90u;
     g.pad_id = 91u;
     g.has_markov_context = mainline;
+    g.has_ctx_projections = true;
     g.sample_from_anchor = false;
     return g;
 }
@@ -183,13 +187,14 @@ struct TestTensor
         add(DsparkRole::ffn_gate, il, layer_name("ffn_gate.weight", il));
         add(DsparkRole::ffn_up, il, layer_name("ffn_up.weight", il));
         add(DsparkRole::ffn_down, il, layer_name("ffn_down.weight", il));
+        // Both shipped variants carry the context K/V projection triple.
+        add(DsparkRole::attn_k_ctx, il, layer_name("attn_k_ctx.weight", il));
+        add(DsparkRole::attn_v_ctx, il, layer_name("attn_v_ctx.weight", il));
+        add(DsparkRole::attn_k_ctx_norm, il, layer_name("attn_k_ctx_norm.weight", il));
         if (g.has_markov_context)
         {
             add(DsparkRole::ctx_mix, il, layer_name("ctx_mix.weight", il));
             add(DsparkRole::ctx_norm, il, layer_name("ctx_norm.weight", il));
-            add(DsparkRole::attn_k_ctx, il, layer_name("attn_k_ctx.weight", il));
-            add(DsparkRole::attn_v_ctx, il, layer_name("attn_v_ctx.weight", il));
-            add(DsparkRole::attn_k_ctx_norm, il, layer_name("attn_k_ctx_norm.weight", il));
         }
         else
         {
@@ -503,10 +508,210 @@ int main()
         expect(model.tensor(DsparkRole::dspark_fuse, 0u) != nullptr);
         expect(model.tensor(DsparkRole::markov_w2, 0u) == nullptr);
         expect(model.geometry().swa_window_effective == 33u);
+        // Unsloth carries the context projections too and must load/use them.
+        expect(model.geometry().has_ctx_projections);
+        expect(model.tensor(DsparkRole::attn_k_ctx, 0u) != nullptr);
+        expect(model.tensor(DsparkRole::attn_v_ctx, 0u) != nullptr);
+        expect(model.tensor(DsparkRole::attn_k_ctx_norm, 0u) != nullptr);
         const auto *w1 = model.tensor(DsparkRole::markov_w1, 0u);
         expect(w1->dims[1] == g.vocab_padded);
+        auto weights = model.read_host_weights();
+        expect(weights.ok());
+        if (weights.ok())
+        {
+            expect(weights.value->tensor(DsparkRole::attn_k_ctx, 0u) != nullptr);
+            expect(weights.value->tensor(DsparkRole::attn_k_ctx_norm, 0u) != nullptr);
+        }
         std::error_code ec;
         std::filesystem::remove(path, ec);
+    };
+
+    "dspark_unsloth_uses_ctx_projections"_test = [] {
+        // Mutating attn_k_ctx must change the FP64 reference output: proves the
+        // context projection (not the attn_k fallback) is actively used.
+        const auto g = tiny_geometry(false);
+        const auto weights = tiny_host_weights(g);
+        auto embd = dspark_synthetic_table(g.vocab_padded, g.hidden, 11u);
+        auto head = dspark_synthetic_table(g.vocab_padded, g.hidden, 22u);
+        expect(embd.ok() && head.ok());
+        DsparkBorrowedTables tables;
+        tables.token_embd = {embd.value->data(), embd.value->size()};
+        tables.output = {head.value->data(), head.value->size()};
+        luisa::vector<float> features;
+        const luisa::vector<uint32_t> prompt = {5u, 17u, 42u};
+        expect(dspark_synthetic_features(prompt, g.num_taps(), g.hidden, 33u, features).ok());
+        auto base = DsparkRefSession::create(weights, tables, 64u);
+        expect(base.ok());
+        if (!base.ok()) { return; }
+        expect((*base.value)->inject(features, 3u).ok());
+        luisa::vector<uint32_t> base_draft;
+        luisa::vector<float> base_logits;
+        expect((*base.value)->draft_block(42u, 4u, base_draft, &base_logits).ok());
+
+        auto mutated = tiny_host_weights(g);
+        for (uint32_t il = 0u; il < g.num_layers; ++il)
+        {
+            float *w = mutated.tensor(DsparkRole::attn_k_ctx, il);
+            expect(w != nullptr);
+            if (w != nullptr)
+            {
+                uint32_t rows = 0u, cols = 0u;
+                dspark_tensor_shape(DsparkRole::attn_k_ctx, il, g, rows, cols);
+                for (size_t i = 0u; i < static_cast<size_t>(rows) * cols; ++i)
+                {
+                    w[i] = 0.25f + 0.1f * static_cast<float>(i % 13u);
+                }
+            }
+        }
+        auto other = DsparkRefSession::create(mutated, tables, 64u);
+        expect(other.ok());
+        if (!other.ok()) { return; }
+        expect((*other.value)->inject(features, 3u).ok());
+        luisa::vector<uint32_t> other_draft;
+        luisa::vector<float> other_logits;
+        expect((*other.value)->draft_block(42u, 4u, other_draft, &other_logits).ok());
+        double max_diff = 0.0;
+        for (size_t i = 0u; i < base_logits.size() && i < other_logits.size(); ++i)
+        {
+            max_diff = std::max<double>(max_diff, std::fabs(base_logits[i] - other_logits[i]));
+        }
+        expect(max_diff > 1.0e-4);
+    };
+
+    "dspark_real_checkpoints_manifest_and_tokenizer"_test = [] {
+        const auto locate = [](const char *name) {
+            const std::filesystem::path candidates[] = {
+                std::filesystem::path{"data"} / "inkling-2-mini" / name,
+                std::filesystem::path{".."} / ".." / ".." / ".." / "data" / "inkling-2-mini" / name,
+                std::filesystem::path{".."} / ".." / ".." / "data" / "inkling-2-mini" / name,
+                std::filesystem::path{".."} / ".." / "data" / "inkling-2-mini" / name,
+            };
+            std::error_code ec;
+            for (const auto &candidate : candidates)
+            {
+                if (std::filesystem::is_regular_file(candidate, ec)) { return candidate; }
+            }
+            return std::filesystem::path{};
+        };
+        struct Case
+        {
+            const char *file;
+            bool mainline;
+            uint32_t vocab_padded;
+            bool mask_2d;
+        };
+        const Case cases[] = {
+            {"dspark-Inkling-2-Mini-BF16-mainline.gguf_file", true, 200058u, true},
+            {"dspark-Inkling-2-Mini-BF16.gguf", false, 201024u, false},
+            {"dspark-Inkling-2-Mini-Q8_0.gguf", true, 200058u, true},
+        };
+        for (const auto &c : cases)
+        {
+            const auto path = locate(c.file);
+            if (path.empty())
+            {
+                std::printf("skip: %s not present\n", c.file);
+                continue;
+            }
+            auto loaded = DsparkModel::load(path);
+            expect(loaded.ok());
+            if (!loaded.ok())
+            {
+                std::fprintf(stderr, "%s load failed: %s (%s)\n", c.file,
+                             loaded.status.message.c_str(), loaded.status.detail.c_str());
+                continue;
+            }
+            auto &model = **loaded.value;
+            const auto &g = model.geometry();
+            expect(g.hidden == 2304u);
+            expect(g.num_layers == 3u);
+            expect(g.ffn_hidden == 9216u);
+            expect(g.num_heads == 24u);
+            expect(g.num_kv_heads == 8u);
+            expect(g.head_dim == 128u);
+            expect(g.block_size == 8u);
+            expect(g.markov_rank == 256u);
+            expect(g.vocab == 200058u);
+            expect(g.vocab_padded == c.vocab_padded);
+            expect(g.eos_id == 200006u);
+            expect(g.has_markov_context == c.mainline);
+            expect(model.is_mainline() == c.mainline);
+            expect(g.has_ctx_projections);
+            expect(g.target_layers == luisa::vector<uint32_t>{5u, 23u, 41u, 48u});
+            expect(model.tensor(DsparkRole::attn_k_ctx, 1u) != nullptr);
+            expect(model.tensor(DsparkRole::attn_v_ctx, 2u) != nullptr);
+            expect(model.tensor(DsparkRole::attn_k_ctx_norm, 0u) != nullptr);
+            const auto *mask = model.tensor(DsparkRole::mask_embd, 0u);
+            expect(mask != nullptr);
+            if (mask != nullptr)
+            {
+                if (c.mask_2d)
+                {
+                    expect(mask->dims.size() == 2u && mask->dims[0] == 2304u && mask->dims[1] == 7u);
+                }
+                else
+                {
+                    expect(mask->dims.size() == 1u && mask->dims[0] == 2304u);
+                }
+            }
+            if (c.mainline)
+            {
+                expect(model.tensor(DsparkRole::markov_ctx_mix, 0u) != nullptr);
+                expect(model.tensor(DsparkRole::markov_w2, 0u) != nullptr);
+                // Mask type is BF16 on the BF16 mainline file and F32 on Q8_0.
+                expect(model.tensor(DsparkRole::markov_w1, 0u)->type == 30u);
+            }
+            else
+            {
+                expect(model.tensor(DsparkRole::dspark_fuse, 0u) != nullptr);
+                expect(model.tensor(DsparkRole::markov_w2, 0u) == nullptr);
+            }
+            if (std::string_view{c.file}.find("Q8_0") != std::string_view::npos)
+            {
+                expect(model.tensor(DsparkRole::attn_q, 0u)->type == 8u);
+                expect(model.tensor(DsparkRole::joint_proj, 0u)->type == 30u);
+                expect(model.tensor(DsparkRole::markov_w1, 0u)->type == 30u);
+            }
+            auto tokenizer = DsparkTokenizer::load(model);
+            expect(tokenizer.ok());
+            if (tokenizer.ok())
+            {
+                auto &tok = **tokenizer.value;
+                const luisa::string text = "Hello, Inkling-2 Mini!";
+                auto ids = tok.encode(text);
+                expect(ids.ok() && !ids.value->empty());
+                if (ids.ok())
+                {
+                    auto back = tok.decode(*ids.value, false);
+                    expect(back.ok() && *back.value == text);
+                }
+                auto chat = tok.chat_prompt_ids("Hi", Inkling2ReasoningEffort::medium);
+                expect(chat.ok() && !chat.value->empty());
+            }
+            // Inkling2Tokenizer consumes the same GGUF metadata through its
+            // shared Inkling-2 pre-tokenizer path.
+            auto inkling_tok = Inkling2Tokenizer::load_from_gguf(model.gguf(), g.vocab, g.eos_id,
+                                                                 g.pad_id);
+            expect(inkling_tok.ok());
+            if (inkling_tok.ok())
+            {
+                auto &tok = **inkling_tok.value;
+                auto ids_a = tok.encode("Hello, Inkling-2 Mini!");
+                auto ids_b = tok.chat_prompt_ids("Hi", Inkling2ReasoningEffort::high);
+                expect(ids_a.ok() && ids_b.ok());
+                if (ids_a.ok())
+                {
+                    auto back = tok.decode(*ids_a.value, false);
+                    expect(back.ok() && *back.value == "Hello, Inkling-2 Mini!");
+                }
+                if (ids_b.ok())
+                {
+                    auto plain = tok.decode(*ids_b.value, true);
+                    expect(plain.ok() && plain.value->find("Thinking effort level: 0.9") !=
+                                             luisa::string::npos);
+                }
+            }
+        }
     };
 
     "dspark_reference_determinism"_test = [] {
