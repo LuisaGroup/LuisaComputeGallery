@@ -768,6 +768,31 @@ void test_q8_0_block_quantizer()
     expect(!quantize_q8_0_block(values, block).ok());
 }
 
+// W3: the fast Q8_0 scale widening used by the raw repack loop must be
+// bit-identical to the reference fp16_to_f32 for ALL 65,536 uint16 inputs
+// (normal, subnormal, signed zero, inf and NaN payloads included).
+void test_fp16_to_f32_fast()
+{
+    uint32_t mismatches = 0u;
+    uint32_t first_bad  = 0u;
+    for (uint32_t i = 0u; i < 65536u; ++i)
+    {
+        const auto bits = static_cast<uint16_t>(i);
+        const float slow = luisa::qwen::fp16_to_f32(bits);
+        const float fast = luisa::inference::fp16_to_f32_fast(bits);
+        if (std::memcmp(&slow, &fast, sizeof(float)) != 0)
+        {
+            if (mismatches == 0u) { first_bad = i; }
+            ++mismatches;
+        }
+    }
+    expect(mismatches == 0u);
+    if (mismatches != 0u)
+    {
+        LUISA_WARNING("fp16_to_f32_fast mismatches: {} (first at 0x{:04x})", mismatches, first_bad);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GGUF Q5_1 / IQ4_NL reads
 // ---------------------------------------------------------------------------
@@ -1133,6 +1158,41 @@ void test_schedule_config()
     r                      = Qwen4WeightStore::compute_schedule_config(g, cfg, 2u * 1024u * 1024u, persistent, blob, false);
     expect(r.ok());
     if (r.ok()) { expect(r.value->page_bytes_hint % (2ull * 1024ull * 1024ull) == 0u); }
+    // W2/W5: host-cache and prefetch knobs default safely and pass through to
+    // the manager schedule config unchanged; the host-cache byte field is
+    // sanity-capped fail-closed.
+    {
+        Qwen4WeightConfig wcfg;
+        wcfg.max_reserved_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+        expect(wcfg.host_cache_bytes == 256ull * 1024ull * 1024ull);
+        expect(!wcfg.prefetch_on_create);
+        expect(wcfg.validate().ok());
+        wcfg.host_cache_bytes = 512ull * 1024ull * 1024ull;
+        wcfg.prefetch_on_create = true;
+        auto sc = Qwen4WeightStore::compute_schedule_config(
+            g, wcfg, static_cast<uint32_t>(tile), persistent, blob, false
+        );
+        expect(sc.ok());
+        if (sc.ok())
+        {
+            expect(sc.value->factory_host_cache_bytes == wcfg.host_cache_bytes);
+            expect(sc.value->prefetch_on_create == wcfg.prefetch_on_create);
+        }
+        wcfg.host_cache_bytes = 0u;
+        wcfg.prefetch_on_create = false;
+        sc = Qwen4WeightStore::compute_schedule_config(
+            g, wcfg, static_cast<uint32_t>(tile), persistent, blob, false
+        );
+        expect(sc.ok());
+        if (sc.ok())
+        {
+            expect(sc.value->factory_host_cache_bytes == 0u);
+            expect(!sc.value->prefetch_on_create);
+        }
+        wcfg.host_cache_bytes = UINT64_MAX;
+        auto bad = wcfg.validate();
+        expect(!bad.ok() && bad.code == StatusCode::invalid_argument && bad.detail == "host_cache_bytes");
+    }
     // disable_offload never plans sparse pages.
     cfg.disable_offload = true;
     r                   = Qwen4WeightStore::compute_schedule_config(g, cfg, static_cast<uint32_t>(tile), persistent, blob, false);
@@ -2706,6 +2766,187 @@ void test_q8_raw_source_packing()
     }
 }
 
+// W1: the fused/parallel expert repack must be bit-identical to the serial
+// path (expected layout + zeroed alignment gaps), deterministic across repeated
+// calls, and fail closed on invalid refs/sources/layouts.
+void test_q8_raw_expert_repack_parallel()
+{
+    const auto g = Qwen4Geometry::mock_small(false);
+    TempDir    tmp;
+    const auto gate = make_q8_payload(64u, 128u, 21u);
+    const auto up   = make_q8_payload(64u, 128u, 22u);
+    const auto down = make_q8_payload(128u, 64u, 23u);
+    MiniGguf   b;
+    b.meta_string("general.architecture", "qwen4");
+    b.tensors.push_back(MiniGguf::Tensor{ "gate.weight", 8u, { 128u, 64u }, gate });
+    b.tensors.push_back(MiniGguf::Tensor{ "up.weight", 8u, { 128u, 64u }, up });
+    b.tensors.push_back(MiniGguf::Tensor{ "down.weight", 8u, { 64u, 128u }, down });
+    b.tensors.push_back(MiniGguf::Tensor{ "bf16.weight", 30u, { 128u, 64u }, {} });
+    b.tensors.push_back(MiniGguf::Tensor{ luisa::string{ kQwen4PleTensorName }, 30u, { 32u, 32u }, {} });
+    const auto file = tmp.path / "raw_q8_expert_repack.gguf";
+    write_file(file, b.finish());
+    auto set = GgufSplitSet::open(file);
+    expect(set.ok());
+    if (!set.ok()) { return; }
+
+    const auto make_ref = [](luisa::string_view name, uint64_t rows, uint64_t cols) {
+        Qwen4TensorRef ref;
+        ref.name      = luisa::string{ name };
+        ref.dims      = { cols, rows };
+        ref.gguf_type = static_cast<uint32_t>(luisa::qwen::GgufTensorType::q8_0);
+        Qwen4TensorSource source;
+        source.name      = luisa::string{ name };
+        source.row_count = rows;
+        source.col_count = cols;
+        ref.sources.emplace_back(std::move(source));
+        return ref;
+    };
+    auto layout_r = Qwen4ExpertLayout::compute(g, Qwen4WeightFormat::q8_0, 32u);
+    expect(layout_r.ok());
+    if (!layout_r.ok()) { return; }
+    const auto&          layout   = *layout_r.value;
+    const auto           gate_ref = make_ref("gate.weight", 64u, 128u);
+    const auto           up_ref   = make_ref("up.weight", 64u, 128u);
+    const auto           down_ref = make_ref("down.weight", 128u, 64u);
+    const Qwen4TensorRef refs[3]  = { gate_ref, up_ref, down_ref };
+    const auto           span3    = luisa::span<const Qwen4TensorRef>{ refs, 3u };
+
+    auto serial   = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, span3, false);
+    auto parallel = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, span3, true);
+    auto again    = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, span3, true);
+    expect(serial.ok() && parallel.ok() && again.ok());
+    if (!serial.ok() || !parallel.ok() || !again.ok()) { return; }
+
+    const auto               gate_want = expected_q8(gate, 128u, 64u, 128u, 0u, 0u, false, false, g);
+    const auto               up_want   = expected_q8(up, 128u, 64u, 128u, 0u, 0u, false, false, g);
+    const auto               down_want = expected_q8(down, 64u, 128u, 64u, 0u, 0u, false, false, g);
+    const auto               put       = [](luisa::vector<std::byte>& v, uint64_t off, const void* src, size_t bytes) {
+        std::memcpy(v.data() + off, src, bytes);
+    };
+    const auto fill_want = [&](const Qwen4ExpertLayout& L, luisa::vector<std::byte>& want) {
+        luisa::vector_resize(want, static_cast<size_t>(L.total_bytes));
+        std::memset(want.data(), 0, want.size());
+        const uint64_t gate_up   = L.gate_up_word_offset * 4u;
+        const uint64_t down_off  = L.down_word_offset * 4u;
+        const uint64_t s_gate_up = L.scales_gate_up_word_offset * 4u;
+        const uint64_t s_down    = L.scales_down_word_offset * 4u;
+        put(want, gate_up, gate_want.words.data(), gate_want.words.size() * 4u);
+        put(want, gate_up + gate_want.words.size() * 4u, up_want.words.data(), up_want.words.size() * 4u);
+        put(want, down_off, down_want.words.data(), down_want.words.size() * 4u);
+        put(want, s_gate_up, gate_want.scales.data(), gate_want.scales.size() * 4u);
+        put(want, s_gate_up + gate_want.scales.size() * 4u, up_want.scales.data(), up_want.scales.size() * 4u);
+        put(want, s_down, down_want.scales.data(), down_want.scales.size() * 4u);
+    };
+
+    // Canonical layout: serial, parallel and a repeated parallel call are all
+    // bit-identical to the expected layout blob.
+    luisa::vector<std::byte> want;
+    fill_want(layout, want);
+    expect(serial.value->size() == want.size());
+    expect(parallel.value->size() == want.size());
+    expect(again.value->size() == want.size());
+    expect(std::memcmp(serial.value->data(), want.data(), want.size()) == 0);
+    expect(std::memcmp(parallel.value->data(), want.data(), want.size()) == 0);
+    expect(std::memcmp(parallel.value->data(), serial.value->data(), want.size()) == 0);
+    expect(std::memcmp(again.value->data(), parallel.value->data(), want.size()) == 0);
+
+    // Padded synthetic layout: non-empty alignment gaps between every region
+    // and after the tail; both arms must leave every gap byte zero.
+    const uint64_t    gate_up_end   = layout.gate_up_words * 4u;
+    const uint64_t    down_region_e = gate_up_end + 256u + layout.down_words * 4u;
+    const uint64_t    scales_gu_end = down_region_e + 384u + layout.scales_gate_up_words * 4u;
+    const uint64_t    scales_d_end  = scales_gu_end + 128u + layout.scales_down_words * 4u;
+    Qwen4ExpertLayout padded        = layout;
+    padded.down_word_offset           = (gate_up_end + 256u) / 4u;
+    padded.scales_gate_up_word_offset = (down_region_e + 384u) / 4u;
+    padded.scales_down_word_offset    = (scales_gu_end + 128u) / 4u;
+    padded.total_bytes                = scales_d_end + 200u;
+    expect(padded.down_word_offset * 4u == gate_up_end + 256u);
+    expect(padded.scales_gate_up_word_offset * 4u == down_region_e + 384u);
+    expect(padded.scales_down_word_offset * 4u == scales_gu_end + 128u);
+    expect(padded.total_bytes == scales_d_end + 200u);
+    auto padded_serial   = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, padded, span3, false);
+    auto padded_parallel = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, padded, span3, true);
+    expect(padded_serial.ok() && padded_parallel.ok());
+    if (padded_serial.ok() && padded_parallel.ok())
+    {
+        luisa::vector<std::byte> want_padded;
+        fill_want(padded, want_padded);
+        expect(padded_serial.value->size() == want_padded.size());
+        expect(padded_parallel.value->size() == want_padded.size());
+        expect(std::memcmp(padded_serial.value->data(), want_padded.data(), want_padded.size()) == 0);
+        expect(std::memcmp(padded_parallel.value->data(), want_padded.data(), want_padded.size()) == 0);
+        expect(std::memcmp(padded_parallel.value->data(), padded_serial.value->data(), want_padded.size()) == 0);
+        // The gap regions are indeed non-empty and zero in both outputs.
+        const auto check_zero_range = [&](const luisa::vector<std::byte>& v, uint64_t b, uint64_t e) {
+            expect(e > b);
+            for (uint64_t i = b; i < e; ++i)
+            {
+                expect(v[static_cast<size_t>(i)] == std::byte{ 0 });
+            }
+        };
+        check_zero_range(*padded_parallel.value, gate_up_end, padded.down_word_offset * 4u);
+        check_zero_range(*padded_parallel.value, down_region_e, padded.scales_gate_up_word_offset * 4u);
+        check_zero_range(*padded_parallel.value, scales_gu_end, padded.scales_down_word_offset * 4u);
+        check_zero_range(*padded_parallel.value, scales_d_end, padded.total_bytes);
+    }
+
+    // Fail closed: wrong ref count, non-Q8 source, truncated/out-of-range
+    // source window, missing tensor, invalid layout words and format mismatch.
+    {
+        auto r = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, luisa::span<const Qwen4TensorRef>{ refs, 2u }, true);
+        expect(!r.ok() && r.status.code == StatusCode::unsupported);
+    }
+    {
+        const auto           bf16_ref = make_ref("bf16.weight", 64u, 128u);
+        const Qwen4TensorRef mixed[3] = { gate_ref, up_ref, bf16_ref };
+        const auto           mixed_span = luisa::span<const Qwen4TensorRef>{ mixed, 3u };
+        auto                 r_par = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, mixed_span, true);
+        auto                 r_ser = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, mixed_span, false);
+        expect(!r_par.ok() && r_par.status.code == StatusCode::unsupported);
+        expect(!r_ser.ok() && r_ser.status.code == StatusCode::unsupported);
+    }
+    {
+        // Source window row_count 65 leaves the 64-row tensor.
+        auto truncated = make_ref("gate.weight", 64u, 128u);
+        truncated.sources[0].row_count = 65u;
+        const Qwen4TensorRef bad[3] = { truncated, up_ref, down_ref };
+        auto r_par = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, luisa::span<const Qwen4TensorRef>{ bad, 3u }, true);
+        expect(!r_par.ok() && r_par.status.code == StatusCode::invalid_argument);
+        // A shorter window leaves the canonical matrix unfilled.
+        auto short_ref = make_ref("gate.weight", 64u, 128u);
+        short_ref.sources[0].row_count = 32u;
+        const Qwen4TensorRef unfilled[3] = { short_ref, up_ref, down_ref };
+        auto r_short = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, luisa::span<const Qwen4TensorRef>{ unfilled, 3u }, true);
+        expect(!r_short.ok() && r_short.status.code == StatusCode::invalid_argument);
+    }
+    {
+        // Missing source tensor in the parallel path propagates the worker's
+        // error (no crash, no partial success).
+        const auto           missing   = make_ref("missing.weight", 128u, 64u);
+        const Qwen4TensorRef bad[3]    = { gate_ref, up_ref, missing };
+        auto                 r_par = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, layout, luisa::span<const Qwen4TensorRef>{ bad, 3u }, true);
+        expect(!r_par.ok() && r_par.status.code == StatusCode::not_found);
+    }
+    {
+        Qwen4ExpertLayout bad_layout = layout;
+        bad_layout.gate_up_words += 1u;
+        auto r = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, bad_layout, span3, true);
+        expect(!r.ok() && r.status.code == StatusCode::invalid_argument);
+        Qwen4ExpertLayout bf16_layout = layout;
+        bf16_layout.format            = Qwen4WeightFormat::bf16;
+        auto r2 = qwen4_pack_q8_0_raw_expert_blob(*set.value, g, bf16_layout, span3, true);
+        expect(!r2.ok() && r2.status.code == StatusCode::unsupported);
+    }
+    // Config default is the parallel path; validate() stays clean.
+    {
+        Qwen4WeightConfig wcfg;
+        wcfg.max_reserved_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+        expect(wcfg.parallel_expert_repack);
+        expect(wcfg.validate().ok());
+    }
+}
+
 // A lazy real-GGUF expert factory owns a REOPENED set; the original
 // GgufSplitSet paths must reproduce the same shard set.
 void test_gguf_reopen()
@@ -2770,6 +3011,7 @@ static auto test_qwen4_model_weights_registration = [] {
     "qwen4_q5_1_block"_test = [] { test_q5_1_block(); };
     "qwen4_iq4_nl_block"_test = [] { test_iq4_nl_block(); };
     "qwen4_q8_0_block"_test = [] { test_q8_0_block_quantizer(); };
+    "qwen4_fp16_to_f32_fast"_test = [] { test_fp16_to_f32_fast(); };
     "qwen4_gguf_quant_reads"_test = [] { test_gguf_q5_1_iq4_nl(); };
     "qwen4_geometry"_test = [] { test_geometry(); };
     "qwen4_ple_hash"_test = [] { test_ple_hash_params(); };
@@ -2786,7 +3028,8 @@ static auto test_qwen4_model_weights_registration = [] {
     "qwen4exp_mtp_and_unknowns"_test       = [] { test_qwen4exp_mtp_and_unknowns(); };
     "qwen4exp_metadata_fail_closed"_test   = [] { test_qwen4exp_metadata_fail_closed(); };
     "qwen4exp_metadata_rejections"_test    = [] { test_qwen4exp_metadata_rejections(); };
-    "qwen4_q8_raw_source_packing"_test     = [] { test_q8_raw_source_packing(); };
+    "qwen4_q8_raw_source_packing"_test = [] { test_q8_raw_source_packing(); };
+    "qwen4_q8_raw_expert_repack_parallel"_test = [] { test_q8_raw_expert_repack_parallel(); };
     "qwen4_gguf_f16"_test                  = [] { test_gguf_f16(); };
     "qwen4_f16_dense_tensors"_test         = [] { test_f16_dense_tensors(); };
     "qwen4_real_checkpoint_structure"_test = [] { test_real_checkpoint_structure(); };

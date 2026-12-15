@@ -238,7 +238,7 @@ void append_zero(luisa::vector<std::byte> &out, size_t bytes)
                     std::memcpy(&scale_bits, block, sizeof(uint16_t));
                     if (dst_scales != nullptr)
                     {
-                        dst_scales[b] = luisa::inference::fp16_to_f32(scale_bits);
+                        dst_scales[b] = luisa::inference::fp16_to_f32_fast(scale_bits);
                     }
                     const uint8_t *codes = block + 2u;
                     for (uint32_t w = 0u; w < 8u; ++w)

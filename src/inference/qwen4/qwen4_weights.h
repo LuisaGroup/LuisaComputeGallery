@@ -93,10 +93,13 @@ struct Qwen4RawQ8Matrix {
 ) noexcept;
 
 // Raw Q8_0 gate/up/down refs -> one Qwen4ExpertLayout blob (same offsets and
-// padding as the FP32 packing path).
+// padding as the FP32 packing path). With `parallel` the three independent
+// matrices are packed concurrently into disjoint sub-regions (each worker uses
+// its own reusable read scratch and the non-mmap GGUF fallback read is
+// serialized); the result is bit-identical either way.
 [[nodiscard]] Result<luisa::vector<std::byte>> qwen4_pack_q8_0_raw_expert_blob(
     GgufSplitSet& gguf, const Qwen4Geometry& geometry, const Qwen4ExpertLayout& layout,
-    luisa::span<const Qwen4TensorRef> refs
+    luisa::span<const Qwen4TensorRef> refs, bool parallel = true
 ) noexcept;
 
 // Resolved device views of one resident expert's sub-regions.
@@ -254,6 +257,12 @@ private:
     // Last importance pushed to the manager per expert (1.0f == the request
     // default), so unchanged scores skip the manager call entirely.
     luisa::vector<float> _expert_importance_last;
+    // W7: expert index (is_mtp ? trunk + e : layer * experts + e) -> manager
+    // buffer_index, resolved once at schedule time. Reuse-only scratch buffers
+    // carry one bulk importance update per record_router_hits call.
+    luisa::vector<uint32_t> _expert_buffer_indices;
+    luisa::vector<uint32_t> _importance_update_indices;
+    luisa::vector<float> _importance_update_values;
     uint64_t _total_experts{0};
     uint64_t _persistent_bytes{0};
     uint64_t _offload_logical_bytes{0};

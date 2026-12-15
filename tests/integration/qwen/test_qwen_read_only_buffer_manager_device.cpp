@@ -957,5 +957,257 @@ int main(int argc, char** argv)
         check(probe.calls == 1u, "stage10 teardown did not invoke the factory again");
     }
 
+    // ------------------------------------------------------------------
+    // Stage 11: W2 in-place lazy factories + bounded factory host-block
+    // pool, W5 prefetch_on_create=false, W7 index-based importance.
+    // ------------------------------------------------------------------
+    constexpr uint64_t kSmallBytes = 4096u;
+    struct IntoProbe {
+        uint32_t calls{ 0u };
+        bool fail{ false };
+        bool wrong_size{ false };
+        luisa::vector<std::byte> payload;
+    };
+    const auto make_into_request = [](luisa::string name, IntoProbe* probe, float importance = 1.0f) {
+        ReadOnlyBufferRequest r;
+        r.name = std::move(name);
+        r.byte_size = probe->payload.size();
+        r.host_data_factory_into = [probe](luisa::vector<std::byte>& out) noexcept -> Status {
+            ++probe->calls;
+            if (probe->fail)
+            {
+                return Status::error(StatusCode::out_of_memory, "synthetic in-place factory failure", "into");
+            }
+            if (probe->wrong_size && !out.empty()) { out.pop_back(); }
+            else { std::memcpy(out.data(), probe->payload.data(), probe->payload.size()); }
+            return Status::success();
+        };
+        r.type = ReadOnlyBufferType::Offload;
+        r.importance = importance;
+        r.alignment = 256u;
+        return r;
+    };
+    const auto make_pool_config = [&](uint64_t reserved_pages, float ratio, uint64_t cache_bytes) {
+        ReadOnlyBufferScheduleConfig c;
+        c.max_reserved_bytes = reserved_pages * page_bytes;
+        c.preallocate_budget_ratio = ratio;
+        c.pack_small_buffers = false;
+        c.prefetch_on_create = false;
+        c.factory_host_cache_bytes = cache_bytes;
+        return c;
+    };
+    // In-place factory contract: wrong size and failure leave the entry
+    // nonresident; a corrected factory materializes once; evicted pooled bytes
+    // are not visible through host_data()/lazy_host_bytes; reload invokes the
+    // factory again with bit-exact data.
+    {
+        IntoProbe bad;
+        bad.payload = byte_payload(kSmallBytes, 91001u);
+        bad.wrong_size = true;
+        ReadOnlyBufferManager mgr;
+        luisa::vector<ReadOnlyBufferRequest> reqs;
+        reqs.push_back(make_into_request("into_bad", &bad, 1.0f));
+        auto st = mgr.schedule(device, stream, std::move(reqs), make_pool_config(2u, 0.0f, 2u * kSmallBytes));
+        check(st.ok(), "stage11 in-place schedule", st.message);
+        check(!mgr.is_resident("into_bad") && bad.calls == 0u && mgr.stats().lazy_host_bytes == 0u, "stage11 nonresident in-place entry is uncalled and uncounted");
+        check(mgr.host_data("into_bad").status.code == StatusCode::not_found, "stage11 nonresident in-place host_data is not_found");
+        auto view = mgr.get_buffer_view<uint32_t>("into_bad");
+        check(!view.ok() && view.status.code == StatusCode::invalid_argument && view.status.detail == "host_data_factory_into", "stage11 in-place wrong size fails closed");
+        check(bad.calls == 1u && !mgr.is_resident("into_bad") && mgr.stats().lazy_host_bytes == 0u, "stage11 in-place wrong-size leaves entry nonresident");
+        check(mgr.stats().factory_pool_bytes <= 2u * kSmallBytes, "stage11 failed in-place block stays within the pool cap");
+        bad.wrong_size = false;
+        check(mgr.get_buffer_view<uint32_t>("into_bad").ok(), "stage11 corrected in-place factory succeeds");
+        check(bad.calls == 2u && mgr.is_resident("into_bad") && mgr.stats().lazy_host_bytes == kSmallBytes, "stage11 corrected in-place factory materializes exactly once");
+        verify_u32(mgr, "into_bad", bad.payload);
+        auto hd = mgr.host_data("into_bad");
+        check(hd.ok() && hd.value->size() == bad.payload.size() && std::memcmp(hd.value->data(), bad.payload.data(), bad.payload.size()) == 0, "stage11 resident in-place host_data is materialized and exact");
+        check(mgr.evict("into_bad").ok(), "stage11 evict in-place buffer");
+        check(!mgr.is_resident("into_bad") && mgr.stats().lazy_host_bytes == 0u, "stage11 eviction releases in-place lazy bytes");
+        check(mgr.host_data("into_bad").status.code == StatusCode::not_found, "stage11 evicted pooled in-place host_data is not_found");
+        check(mgr.stats().factory_pool_bytes <= 2u * kSmallBytes && mgr.stats().factory_pool_block_count <= 2u, "stage11 evicted in-place block stays within the pool cap");
+        check(mgr.get_buffer_view<uint32_t>("into_bad").ok(), "stage11 in-place reload succeeds");
+        check(bad.calls == 3u && mgr.is_resident("into_bad") && mgr.stats().lazy_host_bytes == kSmallBytes, "stage11 reload invokes the in-place factory again");
+        verify_u32(mgr, "into_bad", bad.payload);
+        stream.synchronize();
+    }
+    // In-place factory failure propagation and retry.
+    {
+        IntoProbe fail;
+        fail.payload = byte_payload(kSmallBytes, 91002u);
+        fail.fail = true;
+        ReadOnlyBufferManager mgr;
+        luisa::vector<ReadOnlyBufferRequest> reqs;
+        reqs.push_back(make_into_request("into_fail", &fail, 1.0f));
+        auto st = mgr.schedule(device, stream, std::move(reqs), make_pool_config(2u, 0.0f, kSmallBytes));
+        check(st.ok(), "stage11 failing in-place schedule", st.message);
+        auto view = mgr.get_buffer_view<uint32_t>("into_fail");
+        check(!view.ok() && view.status.code == StatusCode::out_of_memory && view.status.message == "synthetic in-place factory failure", "stage11 in-place failure propagates its Status unchanged");
+        check(fail.calls == 1u && !mgr.is_resident("into_fail") && mgr.stats().lazy_host_bytes == 0u, "stage11 in-place failure leaves the entry nonresident");
+        check(mgr.stats().factory_pool_bytes <= kSmallBytes, "stage11 failed in-place block stays within the pool cap");
+        fail.fail = false;
+        check(mgr.get_buffer_view<uint32_t>("into_fail").ok() && fail.calls == 2u, "stage11 a later in-place reload retries the factory");
+        verify_u32(mgr, "into_fail", fail.payload);
+        stream.synchronize();
+    }
+    // Pool byte cap across eviction/reload churn: never exceeded, stale bytes
+    // from a prior tenant fully overwritten, every reload bit-exact.
+    {
+        IntoProbe probes[3];
+        luisa::string names[3] = { "pool0", "pool1", "pool2" };
+        for (uint32_t i = 0u; i < 3u; ++i)
+        {
+            probes[i].payload = byte_payload(kSmallBytes, 91010u + i);
+        }
+        const uint64_t cache_cap = 2u * kSmallBytes;
+        ReadOnlyBufferManager mgr;
+        luisa::vector<ReadOnlyBufferRequest> reqs;
+        for (uint32_t i = 0u; i < 3u; ++i)
+        {
+            reqs.push_back(make_into_request(names[i], &probes[i], 1.0f));
+        }
+        auto st = mgr.schedule(device, stream, std::move(reqs), make_pool_config(4u, 0.0f, cache_cap));
+        check(st.ok(), "stage11 pool churn schedule", st.message);
+        for (uint32_t i = 0u; i < 3u; ++i)
+        {
+            verify_u32(mgr, names[i].c_str(), probes[i].payload);
+            check(probes[i].calls == 1u, "stage11 pool initial load calls the factory once");
+        }
+        check(mgr.stats().lazy_host_bytes == 3u * kSmallBytes, "stage11 lazy_host_bytes counts resident materialized entries only");
+        check(mgr.stats().factory_pool_bytes == 0u, "stage11 resident entries hold their blocks outside the idle pool");
+        for (uint32_t i = 0u; i < 3u; ++i)
+        {
+            check(mgr.evict(names[i]).ok(), "stage11 pool evict");
+            check(mgr.stats().factory_pool_bytes <= cache_cap, "stage11 pool bytes never exceed the cap on eviction");
+            check(mgr.stats().factory_pool_block_count <= 2u, "stage11 pool block count never exceeds the cap on eviction");
+            check(mgr.host_data(names[i]).status.code == StatusCode::not_found, "stage11 evicted pooled host_data is not_found");
+        }
+        check(mgr.stats().lazy_host_bytes == 0u, "stage11 all evicted pooled entries count zero lazy_host_bytes");
+        check(mgr.stats().factory_pool_bytes > 0u && mgr.stats().factory_pool_block_count > 0u, "stage11 pool retains bounded reusable blocks");
+        for (uint32_t round = 0u; round < 4u; ++round)
+        {
+            for (uint32_t i = 0u; i < 3u; ++i)
+            {
+                verify_u32(mgr, names[i].c_str(), probes[i].payload);
+                check(probes[i].calls == 2u + round, "stage11 churn reload invokes the factory once with fresh bytes");
+                check(mgr.stats().factory_pool_bytes <= cache_cap, "stage11 pool bytes stay capped while loading");
+            }
+            check(mgr.stats().lazy_host_bytes == 3u * kSmallBytes, "stage11 resident lazy_host_bytes restored after reload");
+            for (uint32_t i = 0u; i < 3u; ++i)
+            {
+                check(mgr.evict(names[i]).ok(), "stage11 churn evict");
+                check(mgr.stats().factory_pool_bytes <= cache_cap, "stage11 pool bytes stay capped across churn");
+                check(mgr.stats().factory_pool_block_count <= 2u, "stage11 pool blocks stay capped across churn");
+                check(mgr.host_data(names[i]).status.code == StatusCode::not_found, "stage11 churn evicted host_data is not_found");
+            }
+            check(mgr.stats().lazy_host_bytes == 0u, "stage11 churn eviction clears lazy_host_bytes");
+        }
+        stream.synchronize();
+    }
+    // W5: prefetch_on_create=false keeps the plan/capacity identical, loads
+    // persistent and pinned buffers at create, and loads unpinned units on
+    // first touch.
+    {
+        const auto pref_payload = byte_payload(kSmallBytes, 91020u);
+        const auto pin_payload = byte_payload(kSmallBytes, 91021u);
+        const auto un_payload = byte_payload(kSmallBytes, 91022u);
+        IntoProbe lazy_no, lazy_yes;
+        lazy_no.payload = byte_payload(kSmallBytes, 91023u);
+        lazy_yes.payload = byte_payload(kSmallBytes, 91024u);
+        const auto make_pref_reqs = [&](IntoProbe* lazy_probe, const luisa::string& lazy_name) {
+            luisa::vector<ReadOnlyBufferRequest> reqs;
+            reqs.push_back(make_persistent_request("pref_p", pref_payload));
+            reqs.push_back(make_request("pref_pin", pin_payload, 1.0f, 1u, true));
+            reqs.push_back(make_into_request(lazy_name, lazy_probe, 1.0f));
+            reqs.push_back(make_request("pref_un", un_payload, 1.0f));
+            return reqs;
+        };
+        uint32_t max_pages_no = 0u;
+        uint32_t max_pages_yes = 0u;
+        {
+            ReadOnlyBufferManager mgr;
+            auto cfg = make_pool_config(6u, 1.0f, 0u);
+            auto st = mgr.schedule(device, stream, make_pref_reqs(&lazy_no, "pref_lazy_no"), cfg);
+            check(st.ok(), "stage11 prefetch=false schedule", st.message);
+            max_pages_no = mgr.stats().max_physical_pages;
+            check(mgr.is_resident("pref_p") && mgr.is_resident("pref_pin"), "stage11 prefetch=false uploads persistent and pinned buffers at create");
+            check(!mgr.is_resident("pref_lazy_no") && !mgr.is_resident("pref_un"), "stage11 prefetch=false leaves unpinned preallocated units nonresident");
+            check(lazy_no.calls == 0u && mgr.stats().lazy_host_bytes == 0u, "stage11 prefetch=false does not invoke lazy factories at create");
+            check(mgr.host_data("pref_lazy_no").status.code == StatusCode::not_found, "stage11 prefetch=false lazy host_data is not_found");
+            check(mgr.stats().resident_unit_count == 1u, "stage11 prefetch=false maps only the pinned offload unit");
+            verify_u32(mgr, "pref_p", pref_payload);
+            verify_u32(mgr, "pref_pin", pin_payload);
+            verify_u32(mgr, "pref_un", un_payload);
+            verify_u32(mgr, "pref_lazy_no", lazy_no.payload);
+            check(lazy_no.calls == 1u && mgr.is_resident("pref_lazy_no") && mgr.is_resident("pref_un") && mgr.stats().resident_unit_count == 3u, "stage11 prefetch=false loads unpinned units on demand");
+            check(mgr.stats().lazy_host_bytes == kSmallBytes, "stage11 on-demand lazy bytes are accounted while resident");
+        }
+        {
+            ReadOnlyBufferManager mgr;
+            auto cfg = make_pool_config(6u, 1.0f, 0u);
+            cfg.prefetch_on_create = true;
+            auto st = mgr.schedule(device, stream, make_pref_reqs(&lazy_yes, "pref_lazy_yes"), cfg);
+            check(st.ok(), "stage11 prefetch=true schedule", st.message);
+            max_pages_yes = mgr.stats().max_physical_pages;
+            check(mgr.is_resident("pref_p") && mgr.is_resident("pref_pin") && mgr.is_resident("pref_lazy_yes") && mgr.is_resident("pref_un"), "stage11 prefetch=true preloads every preallocated unit");
+            check(lazy_yes.calls == 1u && mgr.stats().lazy_host_bytes == kSmallBytes, "stage11 prefetch=true materializes the preallocated lazy entry once");
+            verify_u32(mgr, "pref_p", pref_payload);
+            verify_u32(mgr, "pref_pin", pin_payload);
+            verify_u32(mgr, "pref_un", un_payload);
+            verify_u32(mgr, "pref_lazy_yes", lazy_yes.payload);
+        }
+        check(max_pages_no == max_pages_yes && max_pages_no > 0u, "stage11 prefetch_on_create does not change the planned capacity");
+        stream.synchronize();
+    }
+    // W7: index-based importance updates match the name-based API and fail
+    // closed atomically on malformed batches.
+    {
+        ReadOnlyBufferManager mgr;
+        luisa::vector<ReadOnlyBufferRequest> reqs;
+        reqs.push_back(make_request("imp_a", byte_payload(kSmallBytes, 91101u), 1.0f));
+        reqs.push_back(make_request("imp_b", byte_payload(kSmallBytes, 91102u), 1.0f));
+        reqs.push_back(make_request("imp_c", byte_payload(kSmallBytes, 91103u), 1.0f));
+        auto st = mgr.schedule(device, stream, std::move(reqs), make_pool_config(4u, 0.0f, 0u));
+        check(st.ok(), "stage11 importance schedule", st.message);
+        const auto ia = mgr.buffer_info("imp_a");
+        const auto ib = mgr.buffer_info("imp_b");
+        const auto ic = mgr.buffer_info("imp_c");
+        check(ia.ok() && ib.ok() && ic.ok(), "stage11 importance buffer_info");
+        const uint32_t idx_a = ia.value->buffer_index;
+        const uint32_t idx_b = ib.value->buffer_index;
+        const uint32_t idx_c = ic.value->buffer_index;
+        check(mgr.set_importance_by_index(idx_b, 4.5f).ok(), "stage11 set_importance_by_index single");
+        check(mgr.buffer_info("imp_b").value->importance == 4.5f && mgr.buffer_info("imp_a").value->importance == 1.0f, "stage11 single index update touches only its buffer");
+        check(mgr.set_importance("imp_a", 2.25f).ok(), "stage11 name-based importance");
+        const float name_a = mgr.buffer_info("imp_a").value->importance;
+        check(mgr.set_importance_by_index(idx_a, 2.25f).ok() && mgr.buffer_info("imp_a").value->importance == name_a, "stage11 set_importance_by_index matches set_importance(name)");
+        const uint32_t order[3] = { idx_c, idx_a, idx_b };
+        const float values[3] = { 3.75f, 1.25f, 5.5f };
+        check(mgr.set_importance_by_index(luisa::span<const uint32_t>{ order, 3u }, luisa::span<const float>{ values, 3u }).ok(), "stage11 bulk set_importance_by_index");
+        check(mgr.buffer_info("imp_c").value->importance == 3.75f && mgr.buffer_info("imp_a").value->importance == 1.25f && mgr.buffer_info("imp_b").value->importance == 5.5f, "stage11 bulk index update matches the requested values");
+        const char* names[3] = { "imp_a", "imp_b", "imp_c" };
+        const float expected[3] = { 1.25f, 5.5f, 3.75f };
+        for (uint32_t i = 0u; i < 3u; ++i)
+        {
+            check(mgr.set_importance(names[i], expected[i]).ok() && mgr.buffer_info(names[i]).value->importance == expected[i], "stage11 index and name importance agree");
+        }
+        check(mgr.set_importance_by_index(3u, 1.0f).code == StatusCode::invalid_argument && mgr.set_importance_by_index(3u, 1.0f).detail == "buffer_index", "stage11 out-of-range single index fails closed");
+        check(mgr.set_importance_by_index(idx_b, std::numeric_limits<float>::quiet_NaN()).code == StatusCode::invalid_argument, "stage11 NaN importance fails closed");
+        check(mgr.set_importance_by_index(idx_b, -1.0f).code == StatusCode::invalid_argument, "stage11 negative importance fails closed");
+        check(mgr.buffer_info("imp_b").value->importance == 5.5f, "stage11 rejected single updates mutate nothing");
+        const uint32_t bad_order[2] = { idx_a, 999u };
+        const float bad_values[2] = { 8.0f, 9.0f };
+        check(mgr.set_importance_by_index(luisa::span<const uint32_t>{ bad_order, 2u }, luisa::span<const float>{ bad_values, 2u }).code == StatusCode::invalid_argument && mgr.buffer_info("imp_a").value->importance == 1.25f, "stage11 bulk out-of-range index fails closed atomically");
+        const uint32_t good_order[2] = { idx_a, idx_b };
+        const float nan_values[2] = { 8.0f, std::numeric_limits<float>::quiet_NaN() };
+        check(mgr.set_importance_by_index(luisa::span<const uint32_t>{ good_order, 2u }, luisa::span<const float>{ nan_values, 2u }).code == StatusCode::invalid_argument && mgr.buffer_info("imp_a").value->importance == 1.25f, "stage11 bulk NaN importance fails closed atomically");
+        const uint32_t one_idx[1] = { idx_a };
+        const float two_values[2] = { 1.0f, 2.0f };
+        check(mgr.set_importance_by_index(luisa::span<const uint32_t>{ one_idx, 1u }, luisa::span<const float>{ two_values, 2u }).code == StatusCode::invalid_argument && mgr.buffer_info("imp_a").value->importance == 1.25f, "stage11 bulk span size mismatch fails closed atomically");
+        check(mgr.set_importance_by_index(luisa::span<const uint32_t>{}, luisa::span<const float>{}).ok(), "stage11 empty bulk update succeeds");
+        ReadOnlyBufferManager unscheduled;
+        check(unscheduled.set_importance_by_index(0u, 1.0f).code == StatusCode::invalid_argument && unscheduled.set_importance_by_index(luisa::span<const uint32_t>{}, luisa::span<const float>{}).code == StatusCode::invalid_argument, "stage11 unscheduled manager rejects index importance");
+        stream.synchronize();
+    }
+
     return summarize("qwen read-only buffer manager", argv[1]);
 }

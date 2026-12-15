@@ -131,6 +131,16 @@ inline constexpr uint32_t kInvalidUnitIndex = ~0u;
 using ReadOnlyBufferHostDataFactory =
     luisa::function<Result<luisa::vector<std::byte>>()>;
 
+// In-place variant of the lazy host payload producer: the manager resizes the
+// caller-provided vector to exactly the request's `byte_size` (reusing a pooled
+// block's capacity when one is available) and invokes the factory to fill it.
+// The factory MUST overwrite every byte of the vector; stale bytes from a
+// previous tenant are not zeroed by the manager. A failure is propagated
+// unchanged and the buffer is left nonresident. Offload only, like the legacy
+// factory.
+using ReadOnlyBufferHostDataFactoryInto =
+    luisa::function<Status(luisa::vector<std::byte>& out)>;
+
 // File-backed payload source for direct-from-file weight uploads (via
 // DStorageTransferContext when provided, with automatic stream-copy fallback).
 // Works for both Persistent and Offload buffers without retaining a host copy.
@@ -146,11 +156,14 @@ struct ReadOnlyBufferFileSlice {
 // - EAGER: `host_data` is moved into the manager at schedule(). For `Offload`
 //   it is retained for the whole schedule lifetime (eviction never frees it);
 //   for `Persistent` it is uploaded once and released on stream completion.
-// - LAZY: `host_data_factory` (Offload only) with an explicit `byte_size`. The
-//   manager retains the factory, calls it on every upload, validates the exact
-//   byte size, and releases the produced bytes when the entry is evicted. A
-//   later reload invokes the factory again. Host RAM is therefore bounded by
-//   the resident Offload set, not by every requested buffer.
+// - LAZY: `host_data_factory` or `host_data_factory_into` (Offload only) with
+//   an explicit `byte_size`. The manager retains the factory, calls it on every
+//   upload, validates the exact byte size, and releases the produced bytes when
+//   the entry is evicted. A later reload invokes the factory again. Host RAM is
+//   therefore bounded by the resident Offload set, not by every requested
+//   buffer. The in-place variant receives a reusable buffer resized to exactly
+//   `byte_size` (possibly backed by the bounded factory host-block pool when
+//   `factory_host_cache_bytes > 0`).
 // - FILE_SLICE: `file_slice` (Persistent or Offload) paired with a non-null
 //   `config.transfer_context`. Bytes stream straight from disk into device
 //   memory (via DStorage when supported) with zero retained host RAM.
@@ -158,6 +171,7 @@ struct ReadOnlyBufferRequest {
     luisa::string name;
     luisa::vector<std::byte> host_data;
     ReadOnlyBufferHostDataFactory host_data_factory;
+    ReadOnlyBufferHostDataFactoryInto host_data_factory_into;
     ReadOnlyBufferFileSlice file_slice;
     // Logical payload size: required (> 0) with a factory; for eager/file_slice
     // 0 means source size and any other value must match it exactly.
@@ -198,6 +212,26 @@ struct ReadOnlyBufferScheduleConfig {
     // Default false preserves the retained-until-eviction contract and the
     // host_data() inspection API used by the existing manager tests.
     bool release_factory_host_data_after_upload{false};
+    // Opt-in bounded pool of reusable factory host blocks (0 = disabled =
+    // historical behavior). When > 0, factory-produced host vectors are moved
+    // into a manager-owned pool on release (instead of being returned to the
+    // OS/CRT) as long as the pool's total retained capacity stays within this
+    // budget; in-place factories acquire the smallest sufficient pooled block.
+    // Blocks beyond the cap are freed, so the pool never grows unboundedly and
+    // a single large wave never deadlocks. The pool is only touched on the
+    // manager's calling thread: entries detached through
+    // `release_factory_host_data_after_upload` bypass the pool (their callback
+    // owns and clears the vector on a stream thread); entries that keep their
+    // host copy while resident return it to the pool when evicted, and reset()
+    // clears the pool.
+    uint64_t factory_host_cache_bytes{0u};
+    // When false, schedule() still plans and reserves the preallocated Offload
+    // units (budget, eviction and max_wave_experts() are unchanged) but skips
+    // their eager materialize + map + upload; they load on first touch through
+    // ensure_units_resident(). Persistent buffers and pinned Offload units are
+    // always uploaded at create. Default true preserves the historical
+    // eager-preload contract for existing library callers and tests.
+    bool prefetch_on_create{true};
     // Optional non-owning DirectStorage transfer context (must outlive the
     // active schedule). Required when any request uses `file_slice`; when set,
     // file-slice uploads stream through DStorage (with automatic fallback).
@@ -399,6 +433,8 @@ struct ReadOnlyBufferStats {
     uint64_t upload_bytes{0u};     // cumulative uploaded bytes (word padding included)
     uint64_t dstorage_upload_bytes{0u}; // subset served via DStorageTransferContext
     uint64_t lazy_host_bytes{ 0u };  // materialized factory bytes while resident
+    uint32_t factory_pool_block_count{0u}; // idle blocks in the reusable factory host pool
+    uint64_t factory_pool_bytes{0u};       // retained capacity of that pool
     uint64_t heap_alloc_count{0u}; // cumulative device heap allocations
 };
 
@@ -415,17 +451,22 @@ public:
     ReadOnlyBufferManager(ReadOnlyBufferManager &&) = delete;
     ReadOnlyBufferManager &operator=(ReadOnlyBufferManager &&) = delete;
 
-    // Stage 1: validate the requests (non-empty, unique non-empty names,
-    // non-empty host_data), probe sparse support and the tile granularity
+    // Stage 1: validate the requests (non-empty, unique non-empty names, one
+    // payload source each), probe sparse support and the tile granularity
     // (StatusCode::unsupported when absent), run plan_read_only_buffers()
     // (a planning failure is returned WITHOUT touching the current state),
     // reset() any prior schedule, then create the arenas, allocate every
     // pre-allocated unit's heaps BEFORE mapping (a device OOM tears the new
     // state back down and returns out_of_memory), populate the name index,
-    // and finally map all pre-allocated units in ONE pure-map
-    // SparseCommandList and upload their host copies on `stream`. Mapped
-    // buffers start resident with last_access_tick = 1, access_count = 0.
-    // All later operations must use this same stream.
+    // and pre-load the pre-allocated Offload units in bounded batches
+    // (materialize -> one pure-map SparseCommandList -> upload; multiple
+    // pure-map lists are legal, mixing map and unmap in one list is not).
+    // With `prefetch_on_create == false`, unpinned pre-allocated units are
+    // skipped (their reserved heaps stay idle) and load on first use through
+    // ensure_units_resident(); Persistent buffers and pinned units always
+    // upload at create. Preloaded buffers start resident with
+    // last_access_tick = 1, access_count = 0. All later operations must use
+    // this same stream.
     [[nodiscard]] Status schedule(compute::Device& device, compute::Stream& stream, luisa::vector<ReadOnlyBufferRequest>&& requests, const ReadOnlyBufferScheduleConfig& config) noexcept;
 
     // Stage 2: typed view of one buffer, making it resident first (evicting
@@ -513,6 +554,16 @@ public:
     // Update a buffer's importance (finite, >= 0); affects future eviction
     // scoring only, it never re-plans or moves data.
     [[nodiscard]] Status set_importance(luisa::string_view name, float importance) noexcept;
+    // Index-based equivalents (buffer_index is the planner/request index from
+    // buffer_info()); no string formatting or hashing. The bulk overload
+    // validates sizes, every index and every importance BEFORE applying any
+    // update, so a malformed call mutates nothing. Out-of-range indices fail
+    // closed with invalid_argument.
+    [[nodiscard]] Status set_importance_by_index(uint32_t buffer_index, float importance) noexcept;
+    [[nodiscard]] Status set_importance_by_index(
+        luisa::span<const uint32_t> buffer_indices,
+        luisa::span<const float> importances
+    ) noexcept;
 
     // Evict one Offload buffer's whole unit (a packed unit evicts every tenant).
     // Refuses Persistent, pinned, or actively pinned buffers (invalid_argument);
@@ -566,6 +617,7 @@ private:
         uint32_t tail_word{0u};    // zero-padded final word when byte_size % 4 != 0
         luisa::vector<std::byte> host_data{};
         ReadOnlyBufferHostDataFactory host_data_factory{};
+        ReadOnlyBufferHostDataFactoryInto host_data_factory_into{};
         ReadOnlyBufferFileSlice file_slice{};
         bool                          factory_backed{ false };
         bool                          file_backed{ false };
@@ -613,6 +665,11 @@ private:
     // Invoke a lazy entry's factory if needed, validate the exact byte size,
     // and prepare its tail_word. Eager entries are a no-op.
     [[nodiscard]] Status materialize_host_data(BufferEntry& entry) noexcept;
+    // Acquire/recycle a reusable factory host block from the bounded pool (or
+    // allocate/free when pooling is disabled or the block would exceed the cap).
+    [[nodiscard]] luisa::vector<std::byte> acquire_factory_host_block(uint64_t byte_size) noexcept;
+    void recycle_factory_host_block(luisa::vector<std::byte>& block) noexcept;
+    void clear_factory_host_block_pool() noexcept;
     // Materialize every buffer in one unit (packed units included).
     [[nodiscard]] Status materialize_unit_host_data(const AllocationUnit& unit) noexcept;
     // Free factory-produced bytes after the pre-unmap synchronize.
@@ -632,6 +689,10 @@ private:
     // Recycled, currently unmapped heaps (idle: only pushed after the
     // pre-unmap synchronize). Reused by later pure-map lists on any arena.
     luisa::vector<compute::SparseBufferHeap> _free_heaps{};
+    // Bounded pool of idle factory host blocks (retained capacities only; sizes
+    // are kept so a same-size tenant avoids re-zeroing on resize).
+    luisa::vector<luisa::vector<std::byte>> _factory_block_pool{};
+    uint64_t _factory_block_pool_bytes{0u};
     // Name index. Entry POINTERS into the map's pool nodes stay valid across
     // resizes (Pool<LinkNode, true>) until clear(), so _entries_by_id is a
     // stable dense index parallel to the plan's buffer indices.

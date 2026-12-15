@@ -784,19 +784,22 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
             {
                 return Status::error(StatusCode::invalid_argument, "buffer names must be non-empty", "name");
             }
-            const bool has_eager      = !req.host_data.empty();
-            const bool has_factory    = static_cast<bool>(req.host_data_factory);
-            const bool has_file_slice = req.file_slice.valid();
-            const int  source_count   = (has_eager ? 1 : 0) + (has_factory ? 1 : 0) + (has_file_slice ? 1 : 0);
+            const bool has_eager       = !req.host_data.empty();
+            const bool has_factory     = static_cast<bool>(req.host_data_factory);
+            const bool has_factory_into = static_cast<bool>(req.host_data_factory_into);
+            const bool has_factory_any = has_factory || has_factory_into;
+            const bool has_file_slice  = req.file_slice.valid();
+            const int  source_count    = (has_eager ? 1 : 0) + (has_factory ? 1 : 0) +
+                                         (has_factory_into ? 1 : 0) + (has_file_slice ? 1 : 0);
             if (source_count == 0) [[unlikely]]
             {
-                return Status::error(StatusCode::invalid_argument, "buffer host data, host data factory, or file slice is required", "host_data");
+                return Status::error(StatusCode::invalid_argument, "buffer host data, host data factory, in-place host data factory, or file slice is required", "host_data");
             }
             if (source_count > 1) [[unlikely]]
             {
-                return Status::error(StatusCode::invalid_argument, "buffer must specify exactly one payload source (host_data, host_data_factory, or file_slice)", "host_data_factory");
+                return Status::error(StatusCode::invalid_argument, "buffer must specify exactly one payload source (host_data, host_data_factory, host_data_factory_into, or file_slice)", "host_data_factory");
             }
-            if (has_factory && req.byte_size == 0u) [[unlikely]]
+            if (has_factory_any && req.byte_size == 0u) [[unlikely]]
             {
                 return Status::error(StatusCode::invalid_argument, "lazy host data requires an explicit non-zero byte size", "byte_size");
             }
@@ -818,7 +821,7 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
             {
                 return Status::error(StatusCode::invalid_argument, "unknown read-only buffer type", "type");
             }
-            if (has_factory && req.type != ReadOnlyBufferType::Offload) [[unlikely]]
+            if (has_factory_any && req.type != ReadOnlyBufferType::Offload) [[unlikely]]
             {
                 return Status::error(StatusCode::invalid_argument, "host data factories are only valid for Offload buffers", "host_data_factory");
             }
@@ -992,11 +995,13 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
             entry.file_slice  = std::move(req.file_slice);
             entry.tail_word   = 0u;
         }
-        else if (req.type == ReadOnlyBufferType::Offload && req.host_data_factory)
+        else if (req.type == ReadOnlyBufferType::Offload &&
+                 (req.host_data_factory || req.host_data_factory_into))
         {
-            entry.factory_backed    = true;
-            entry.host_data_factory = std::move(req.host_data_factory);
-            entry.tail_word         = 0u; // computed when the factory materializes the bytes
+            entry.factory_backed        = true;
+            entry.host_data_factory     = std::move(req.host_data_factory);
+            entry.host_data_factory_into = std::move(req.host_data_factory_into);
+            entry.tail_word             = 0u; // computed when the factory materializes the bytes
         }
         else
         {
@@ -1094,83 +1099,118 @@ Status ReadOnlyBufferManager::schedule(compute::Device& device, compute::Stream&
         _stream << release_staging.commit();
     }
 
-    // Map every pre-allocated Offload unit in ONE pure-map SparseCommandList,
-    // then upload their host copies on the same stream (ordered behind maps).
-    // Materialize every lazy host payload before mapping/uploading. A factory
-    // failure tears the fresh schedule down and fails closed.
-    for (auto& u : _units)
+    // Pre-load the pre-allocated Offload units in bounded batches: materialize
+    // -> pure-map SparseCommandList -> upload -> release. Multiple pure-map
+    // lists are legal (only mixing maps and unmaps in one list is forbidden).
+    // With `prefetch_on_create == false`, unpinned pre-allocated units are
+    // skipped entirely (their reserved heaps stay idle and `ensure_units_
+    // resident` maps/uploads them on first touch); pinned units always load.
+    //
+    // Batching bounds the work per pure-map list and lets each batch's host
+    // blocks be detached/released on the
+    // `release_factory_host_data_after_upload` path (which intentionally
+    // bypasses the pool: its callback runs on a stream thread, while the pool
+    // is manager-thread state). Without that flag, resident factory entries
+    // keep their host copy and eviction recycles it into the bounded pool.
+    luisa::vector<uint32_t> prefetch_units;
+    prefetch_units.reserve(_units.size());
+    for (const auto& u : _units)
     {
         if (!u.preallocated) { continue; }
-        if (auto s = materialize_unit_host_data(u); !s.ok())
-        {
-            reset();
-            return s;
-        }
+        if (!_config.prefetch_on_create && !u.pinned) { continue; }
+        prefetch_units.push_back(u.unit_index);
     }
-    SparseCommandList maps;
-    for (auto& u : _units)
+    constexpr uint32_t kPrefetchBatchUnits = 32u;
+    for (size_t batch_begin = 0u; batch_begin < prefetch_units.size();
+         batch_begin += kPrefetchBatchUnits)
     {
-        if (!u.preallocated) { continue; }
-        for (uint32_t p = 0u; p < u.page_count; ++p)
+        const size_t batch_end =
+            std::min(prefetch_units.size(), batch_begin + kPrefetchBatchUnits);
+        const auto batch = luisa::span<const uint32_t>{
+            prefetch_units.data() + batch_begin, batch_end - batch_begin
+        };
+        // 1. Materialize every lazy host payload of the batch. A factory
+        // failure tears the fresh schedule down and fails closed.
+        for (const uint32_t id : batch)
         {
-            const uint64_t start_tile =
-                static_cast<uint64_t>(u.first_page + p) * _tiles_per_page;
-            maps << _arenas[u.arena_index].map_tile(static_cast<uint32_t>(start_tile), _tiles_per_page, u.heaps[p]);
-            ++_stats.map_count;
-        }
-    }
-    if (!maps.empty()) { _stream << maps.commit(); }
-    bool prealloc_has_file_backed = false;
-    for (auto& u : _units)
-    {
-        if (!u.preallocated) { continue; }
-        for (const auto bi : u.buffer_indices)
-        {
-            if (_entries_by_id[bi]->file_backed) { prealloc_has_file_backed = true; break; }
-        }
-        if (prealloc_has_file_backed) { break; }
-    }
-    if (prealloc_has_file_backed && !maps.empty())
-    {
-        // Ensure sparse tile mappings are committed before the DStorage upload
-        // stream writes into those virtual pages.
-        _stream.synchronize();
-    }
-    luisa::vector<luisa::vector<std::byte>> prealloc_release;
-    for (auto& u : _units)
-    {
-        if (!u.preallocated) { continue; }
-        u.resident = true;
-        u.ever_loaded = true;
-        for (const auto bi : u.buffer_indices)
-        {
-            auto &entry = *_entries_by_id[bi];
-            if (auto s = upload_entry(entry); !s.ok())
+            if (auto s = materialize_unit_host_data(_units[id]); !s.ok())
             {
-                if (!prealloc_release.empty()) { _stream.synchronize(); }
                 reset();
                 return s;
             }
-            entry.resident = true;
-            entry.last_access_tick = 1u;
-            entry.access_count = 0u;
-            if (_config.release_factory_host_data_after_upload && entry.factory_backed &&
-                !entry.host_data.empty())
+        }
+        // 2. ONE pure-map SparseCommandList for the batch.
+        SparseCommandList maps;
+        bool batch_has_file_backed = false;
+        for (const uint32_t id : batch)
+        {
+            auto& u = _units[id];
+            for (uint32_t p = 0u; p < u.page_count; ++p)
             {
-                // Detach on the calling thread and move ownership into the
-                // stream callback so the heap buffer outlives the queued H2D
-                // copy without mutating BufferEntry from a callback thread.
-                prealloc_release.emplace_back(std::move(entry.host_data));
+                const uint64_t start_tile =
+                    static_cast<uint64_t>(u.first_page + p) * _tiles_per_page;
+                maps << _arenas[u.arena_index].map_tile(
+                    static_cast<uint32_t>(start_tile), _tiles_per_page, u.heaps[p]
+                );
+                ++_stats.map_count;
+            }
+            for (const auto bi : u.buffer_indices)
+            {
+                if (_entries_by_id[bi]->file_backed) { batch_has_file_backed = true; }
             }
         }
-    }
-    if (!prealloc_release.empty())
-    {
-        CommandList release = CommandList::create(0u, 1u);
-        release.add_callback([staging = std::move(prealloc_release)]() mutable noexcept {
-            staging.clear();
-        });
-        _stream << release.commit();
+        if (!maps.empty()) { _stream << maps.commit(); }
+        if (batch_has_file_backed && !maps.empty())
+        {
+            // Ensure sparse tile mappings are committed before the DStorage
+            // upload stream writes into those virtual pages.
+            _stream.synchronize();
+        }
+        // 3. Upload the batch on the same stream (ordered behind its maps).
+        luisa::vector<luisa::vector<std::byte>> batch_release;
+        for (const uint32_t id : batch)
+        {
+            auto& u = _units[id];
+            u.resident = true;
+            u.ever_loaded = true;
+            for (const auto bi : u.buffer_indices)
+            {
+                auto& entry = *_entries_by_id[bi];
+                if (auto s = upload_entry(entry); !s.ok())
+                {
+                    if (!batch_release.empty()) { _stream.synchronize(); }
+                    reset();
+                    return s;
+                }
+                entry.resident = true;
+                entry.last_access_tick = 1u;
+                entry.access_count = 0u;
+                if (_config.release_factory_host_data_after_upload &&
+                    entry.factory_backed && !entry.host_data.empty())
+                {
+                    // Detach on the calling thread and move ownership into the
+                    // stream callback so the heap buffer outlives the queued
+                    // H2D copy without mutating BufferEntry from a callback
+                    // thread. Pooling is bypassed for these entries.
+                    batch_release.emplace_back(std::move(entry.host_data));
+                }
+            }
+        }
+        if (!batch_release.empty())
+        {
+            CommandList release = CommandList::create(0u, 1u);
+            release.add_callback([staging = std::move(batch_release)]() mutable noexcept {
+                staging.clear();
+            });
+            _stream << release.commit();
+        }
+        // 4. Release batch. Entries detached by
+        // `release_factory_host_data_after_upload` were already moved into the
+        // stream callback above. Otherwise preloaded factory entries keep their
+        // materialized host copy while resident (the documented host_data()
+        // contract), and eviction returns those blocks to the bounded pool.
+        // Releasing them here instead would empty the victims' blocks before
+        // the run's evictions, defeating pool reuse.
     }
     _access_tick = 1u;
     return Status::success();
@@ -1202,17 +1242,121 @@ void ReadOnlyBufferManager::upload_to_buffer(compute::BufferView<uint32_t> dst_v
     _stats.upload_bytes += word_count * sizeof(uint32_t);
 }
 
+luisa::vector<std::byte> ReadOnlyBufferManager::acquire_factory_host_block(
+    uint64_t byte_size
+) noexcept
+{
+    luisa::vector<std::byte> block;
+    if (_config.factory_host_cache_bytes == 0u || _factory_block_pool.empty() || byte_size == 0u)
+    {
+        return block;
+    }
+    // Best fit: the smallest idle block whose capacity already covers the
+    // request, so a same-size tenant reuses it without growing or re-zeroing.
+    size_t best = _factory_block_pool.size();
+    uint64_t best_capacity = 0u;
+    for (size_t i = 0u; i < _factory_block_pool.size(); ++i)
+    {
+        const uint64_t capacity = static_cast<uint64_t>(_factory_block_pool[i].capacity());
+        if (capacity < byte_size) { continue; }
+        if (best == _factory_block_pool.size() || capacity < best_capacity)
+        {
+            best = i;
+            best_capacity = capacity;
+        }
+    }
+    if (best == _factory_block_pool.size()) { return block; }
+    _factory_block_pool_bytes -= best_capacity;
+    block.swap(_factory_block_pool[best]);
+    if (best + 1u != _factory_block_pool.size())
+    {
+        _factory_block_pool[best].swap(_factory_block_pool.back());
+    }
+    _factory_block_pool.pop_back();
+    return block;
+}
+
+void ReadOnlyBufferManager::recycle_factory_host_block(
+    luisa::vector<std::byte>& block
+) noexcept
+{
+    const uint64_t block_capacity = static_cast<uint64_t>(block.capacity());
+    if (block_capacity == 0u)
+    {
+        block.clear();
+        return;
+    }
+    if (_config.factory_host_cache_bytes > 0u &&
+        block_capacity <= _config.factory_host_cache_bytes)
+    {
+        // Make room by dropping idle pooled blocks (LIFO); a block that would
+        // push the pool past its byte cap is freed instead of retained. This
+        // keeps the pool bounded across arbitrarily large waves and never
+        // blocks acquisition.
+        while (!_factory_block_pool.empty() &&
+               _factory_block_pool_bytes + block_capacity >
+                   _config.factory_host_cache_bytes)
+        {
+            _factory_block_pool_bytes -=
+                static_cast<uint64_t>(_factory_block_pool.back().capacity());
+            _factory_block_pool.pop_back();
+        }
+        if (_factory_block_pool_bytes + block_capacity <=
+            _config.factory_host_cache_bytes)
+        {
+            _factory_block_pool_bytes += block_capacity;
+            _factory_block_pool.emplace_back();
+            _factory_block_pool.back().swap(block);
+            return;
+        }
+    }
+    // Releasing the vector (not clear()) returns the bytes to the allocator.
+    luisa::vector<std::byte> empty;
+    block.swap(empty);
+}
+
+void ReadOnlyBufferManager::clear_factory_host_block_pool() noexcept
+{
+    _factory_block_pool.clear();
+    _factory_block_pool_bytes = 0u;
+}
+
 Status ReadOnlyBufferManager::materialize_host_data(BufferEntry& entry) noexcept
 {
     if (!entry.factory_backed || !entry.host_data.empty()) { return Status::success(); }
-    auto produced = entry.host_data_factory();
-    if (!produced.ok()) [[unlikely]] { return std::move(produced.status); }
-    auto bytes = std::move(*produced.value);
-    if (bytes.size() != entry.byte_size) [[unlikely]]
+    if (entry.host_data_factory_into)
     {
-        return Status::error(StatusCode::invalid_argument, "lazy buffer host data size does not match the declared byte size", "host_data_factory");
+        auto block = acquire_factory_host_block(entry.byte_size);
+        // Resize to exactly the declared byte size: reusing a same-size pooled
+        // block keeps its size and skips value-initialization entirely.
+        luisa::vector_resize(block, static_cast<size_t>(entry.byte_size));
+        if (auto s = entry.host_data_factory_into(block); !s.ok()) [[unlikely]]
+        {
+            recycle_factory_host_block(block);
+            return s;
+        }
+        if (block.size() != entry.byte_size) [[unlikely]]
+        {
+            recycle_factory_host_block(block);
+            return Status::error(
+                StatusCode::invalid_argument,
+                "lazy buffer host data size does not match the declared byte size",
+                "host_data_factory_into"
+            );
+        }
+        entry.host_data.swap(block);
     }
-    entry.host_data = std::move(bytes);
+    else
+    {
+        auto produced = entry.host_data_factory();
+        if (!produced.ok()) [[unlikely]] { return std::move(produced.status); }
+        auto bytes = std::move(*produced.value);
+        if (bytes.size() != entry.byte_size) [[unlikely]]
+        {
+            return Status::error(StatusCode::invalid_argument, "lazy buffer host data size does not match the declared byte size", "host_data_factory");
+        }
+        entry.host_data = std::move(bytes);
+    }
     entry.tail_word = 0u;
     if (entry.byte_size % sizeof(uint32_t) != 0u)
     {
@@ -1246,10 +1390,13 @@ Status ReadOnlyBufferManager::materialize_unit_host_data(
 void ReadOnlyBufferManager::release_factory_host_data(BufferEntry& entry) noexcept
 {
     if (!entry.factory_backed) { return; }
-    // Releasing the vector (not clear()) returns the bytes to the allocator.
-    luisa::vector<std::byte> empty;
-    entry.host_data.swap(empty);
     entry.tail_word = 0u;
+    // Keep entry.host_data empty in EVERY case (size 0, capacity 0) so
+    // host_data() returns not_found and lazy_host_bytes only reflects
+    // resident materialized bytes. With pooling enabled the capacity is moved
+    // into the bounded manager pool instead of being returned to the OS/CRT.
+    if (entry.host_data.empty() && entry.host_data.capacity() == 0u) { return; }
+    recycle_factory_host_block(entry.host_data);
 }
 
 Status ReadOnlyBufferManager::upload_entry(BufferEntry& entry) noexcept
@@ -1505,46 +1652,52 @@ Status ReadOnlyBufferManager::ensure_units_resident(
     for (const auto id : incoming)
     {
         auto &u = _units[id];
-        u.heaps.clear();
-        u.heaps.reserve(u.page_count);
-        bool oom = false;
-        for (uint32_t p = 0u; p < u.page_count; ++p)
+        // A pre-allocated unit skipped by prefetch_on_create=false already owns
+        // its reserved (unmapped) heaps from schedule(): reuse them instead of
+        // discarding and reallocating device memory.
+        if (u.heaps.size() != static_cast<size_t>(u.page_count))
         {
-            compute::SparseBufferHeap heap;
-            if (!_free_heaps.empty())
+            u.heaps.clear();
+            u.heaps.reserve(u.page_count);
+            bool oom = false;
+            for (uint32_t p = 0u; p < u.page_count; ++p)
             {
-                heap = std::move(_free_heaps.back());
-                _free_heaps.pop_back();
-            }
-            else
-            {
-                heap = _device.allocate_sparse_buffer_heap(_page_size_bytes);
-                if (heap) { ++_stats.heap_alloc_count; }
-            }
-            if (!heap)
-            {
-                oom = true;
-                break;
-            }
-            u.heaps.push_back(std::move(heap));
-        }
-        if (oom) [[unlikely]]
-        {
-            // Roll back: every heap taken for the incoming units is unmapped
-            // (the victims were unmapped after a synchronize), so it can go
-            // straight back to the free list. Already-evicted victims stay
-            // evicted -- a safe, more-free state.
-            for (const auto id2 : incoming)
-            {
-                auto &u2 = _units[id2];
-                for (auto& h : u2.heaps)
+                compute::SparseBufferHeap heap;
+                if (!_free_heaps.empty())
                 {
-                    _free_heaps.push_back(std::move(h));
+                    heap = std::move(_free_heaps.back());
+                    _free_heaps.pop_back();
                 }
-                u2.heaps.clear();
+                else
+                {
+                    heap = _device.allocate_sparse_buffer_heap(_page_size_bytes);
+                    if (heap) { ++_stats.heap_alloc_count; }
+                }
+                if (!heap)
+                {
+                    oom = true;
+                    break;
+                }
+                u.heaps.push_back(std::move(heap));
             }
-            release_incoming_factories();
-            return Status::error(StatusCode::out_of_memory, "sparse heap allocation failed while loading weights", "allocate_sparse_buffer_heap");
+            if (oom) [[unlikely]]
+            {
+                // Roll back: every heap taken for the incoming units is unmapped
+                // (the victims were unmapped after a synchronize), so it can go
+                // straight back to the free list. Already-evicted victims stay
+                // evicted -- a safe, more-free state.
+                for (const auto id2 : incoming)
+                {
+                    auto &u2 = _units[id2];
+                    for (auto& h : u2.heaps)
+                    {
+                        _free_heaps.push_back(std::move(h));
+                    }
+                    u2.heaps.clear();
+                }
+                release_incoming_factories();
+                return Status::error(StatusCode::out_of_memory, "sparse heap allocation failed while loading weights", "allocate_sparse_buffer_heap");
+            }
         }
     }
 
@@ -1766,6 +1919,55 @@ Status ReadOnlyBufferManager::set_importance(luisa::string_view name, float impo
     return Status::success();
 }
 
+Status ReadOnlyBufferManager::set_importance_by_index(uint32_t buffer_index, float importance) noexcept
+{
+    if (!valid()) [[unlikely]]
+    {
+        return Status::error(StatusCode::invalid_argument, "no schedule is active on this manager", "set_importance_by_index");
+    }
+    if (buffer_index >= _entries_by_id.size()) [[unlikely]]
+    {
+        return Status::error(StatusCode::invalid_argument, "buffer index is out of range", "buffer_index");
+    }
+    if (!finite_non_negative(importance)) [[unlikely]]
+    {
+        return Status::error(StatusCode::invalid_argument, "importance must be finite and non-negative", "importance");
+    }
+    _entries_by_id[buffer_index]->importance = importance;
+    return Status::success();
+}
+
+Status ReadOnlyBufferManager::set_importance_by_index(
+    luisa::span<const uint32_t> buffer_indices, luisa::span<const float> importances
+) noexcept
+{
+    if (!valid()) [[unlikely]]
+    {
+        return Status::error(StatusCode::invalid_argument, "no schedule is active on this manager", "set_importance_by_index");
+    }
+    if (buffer_indices.size() != importances.size()) [[unlikely]]
+    {
+        return Status::error(StatusCode::invalid_argument, "buffer index and importance spans must have the same size", "buffer_indices");
+    }
+    // Validate everything up front so a malformed batch mutates nothing.
+    for (size_t i = 0u; i < buffer_indices.size(); ++i)
+    {
+        if (buffer_indices[i] >= _entries_by_id.size()) [[unlikely]]
+        {
+            return Status::error(StatusCode::invalid_argument, "buffer index is out of range", "buffer_index");
+        }
+        if (!finite_non_negative(importances[i])) [[unlikely]]
+        {
+            return Status::error(StatusCode::invalid_argument, "importance must be finite and non-negative", "importance");
+        }
+    }
+    for (size_t i = 0u; i < buffer_indices.size(); ++i)
+    {
+        _entries_by_id[buffer_indices[i]]->importance = importances[i];
+    }
+    return Status::success();
+}
+
 Status ReadOnlyBufferManager::evict(luisa::string_view name) noexcept
 {
     if (!valid()) [[unlikely]]
@@ -1839,7 +2041,7 @@ void ReadOnlyBufferManager::reset() noexcept
 {
     const bool has_state = !_persistent_arenas.empty() || !_arenas.empty() || !_units.empty() ||
                            !_buffers.empty() || !_free_heaps.empty() ||
-                           _entries_by_id.size() != 0u;
+                           !_factory_block_pool.empty() || _entries_by_id.size() != 0u;
     if (!has_state)
     {
         clear_bookkeeping();
@@ -1912,6 +2114,7 @@ void ReadOnlyBufferManager::clear_bookkeeping() noexcept
     _persistent_arenas.clear();
     _arenas.clear();
     _free_heaps.clear();
+    clear_factory_host_block_pool();
     _config = ReadOnlyBufferScheduleConfig{};
     _stats = ReadOnlyBufferStats{};
     _tile_size_bytes = 0u;
@@ -2005,13 +2208,18 @@ ReadOnlyBufferStats ReadOnlyBufferManager::stats() const noexcept
     s.persistent_buffer_count = _persistent_buffer_count;
     s.unit_count = static_cast<uint32_t>(_units.size());
     s.free_heap_count = static_cast<uint32_t>(_free_heaps.size());
+    s.factory_pool_block_count = static_cast<uint32_t>(_factory_block_pool.size());
+    s.factory_pool_bytes = _factory_block_pool_bytes;
     s.persistent_bytes = _persistent_bytes;
     s.access_tick = _access_tick;
     for (const auto* entry : _entries_by_id)
     {
         s.logical_bytes += entry->byte_size;
         if (entry->resident) { ++s.resident_buffer_count; }
-        if (entry->factory_backed) { s.lazy_host_bytes += entry->host_data.size(); }
+        if (entry->factory_backed && entry->resident)
+        {
+            s.lazy_host_bytes += entry->host_data.size();
+        }
     }
     for (const auto& u : _units)
     {

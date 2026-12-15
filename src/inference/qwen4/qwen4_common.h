@@ -256,6 +256,22 @@ struct Qwen4WeightConfig {
     // mtp.* weights. Direct store users keep the historical default (include
     // MTP whenever the checkpoint carries it).
     bool enable_mtp{true};
+    // W1: pack the three routed-expert matrices (gate / up / down) concurrently
+    // on a miss, writing directly into disjoint sub-regions of the final blob
+    // with reused per-worker read scratch. false keeps the same fused,
+    // reused-scratch packing on a single thread for A/B measurement. The
+    // resulting blob is bit-identical either way.
+    bool parallel_expert_repack{true};
+    // W2: bounded pool of reusable factory host blocks (bytes; 0 disables
+    // pooling and returns to the per-miss fresh allocation behavior). Prefer
+    // this to retaining every decoded expert blob. Sanity-capped at 1 TiB in
+    // validate() (rejects corrupt configs, never a runtime limit).
+    uint64_t host_cache_bytes{256ull * 1024ull * 1024ull};
+    // W5: when false (default for CLI/engine runs), schedule() reserves the
+    // preallocated offload budget but skips the eager materialize+map+upload
+    // of unpinned preallocated Offload units; they load on first touch.
+    // Persistent and pinned buffers always upload at create.
+    bool prefetch_on_create{false};
     [[nodiscard]] Status validate() const noexcept;
 };
 

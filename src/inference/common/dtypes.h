@@ -29,6 +29,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+#include <immintrin.h>
+#endif
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
@@ -68,6 +71,36 @@ inline constexpr uint8_t kFp8E4M3Nan = 0x7fu;
 // ---------------------------------------------------------------------------
 [[nodiscard]] float fp16_to_f32(uint16_t bits) noexcept;
 [[nodiscard]] uint16_t f32_to_fp16(float f) noexcept;
+
+// Fast widening for hot packing loops (e.g. the Q8_0 scale of every 32-code
+// block). Bit-identical to fp16_to_f32() for ALL 65,536 uint16 inputs:
+//  - on x86/x64 F16C targets (MSVC /arch:AVX2, GCC/Clang -mf16c) one hardware
+//    conversion handles every finite NORMAL value. Zero/subnormal and inf/NaN
+//    keep the software path (the latter because F16C quiets signaling NaNs and
+//    drops the payload bits, and the former to stay independent of MXCSR
+//    FTZ/DAZ state);
+//  - other targets use an inline software fast path for finite normal values
+//    and fall back to fp16_to_f32() for the rare special encodings.
+[[nodiscard]] inline float fp16_to_f32_fast(uint16_t bits) noexcept {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    const uint32_t exp = static_cast<uint32_t>(bits) & 0x7c00u;
+    if (exp != 0u && exp != 0x7c00u) {
+        const __m128i half = _mm_cvtsi32_si128(static_cast<int>(bits));
+        return _mm_cvtss_f32(_mm_cvtph_ps(half));
+    }
+#else
+    const uint32_t exp = (static_cast<uint32_t>(bits) >> 10u) & 0x1fu;
+    if (exp != 0u && exp != 0x1fu) {
+        const uint32_t out = (static_cast<uint32_t>(bits & 0x8000u) << 16u) |
+                             ((exp + 112u) << 23u) |
+                             ((static_cast<uint32_t>(bits) & 0x3ffu) << 13u);
+        float f;
+        std::memcpy(&f, &out, sizeof(f));
+        return f;
+    }
+#endif
+    return fp16_to_f32(bits);
+}
 
 // ---------------------------------------------------------------------------
 // Q8_0 block geometry (GGUF Q8_0: 34 bytes per 32 weights).

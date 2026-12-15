@@ -4,13 +4,49 @@
 #include "inference/qwen4/qwen4_weights.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
+#include <marl/scheduler.h>
+#include <luisa/core/fiber.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/optional.h>
 
 namespace luisa::qwen4
 {
+
+// Host-side resources of the raw Q8_0 expert repack (W1):
+// - raw[3]: one reusable GGUF read scratch per matrix worker (grow-only, so a
+//   miss reuses capacity across chunks, sources and experts instead of
+//   allocating a fresh multi-MiB vector per matrix);
+// - read_mutex: serializes the non-mmap GGUF stdio fallback, whose FILE* is
+//   shared; mapped readers are lock-free and concurrent;
+// - owned_scheduler: bound lazily only when parallel repacking is requested
+//   and the calling thread has no fiber scheduler yet (the engine's PLE
+//   provider normally binds one on the same thread first). It is bound on the
+//   calling thread and unbound on destruction, like the ngram provider.
+struct Qwen4RawPackResources {
+    luisa::vector<std::byte>                raw[3];
+    std::mutex                              read_mutex;
+    luisa::optional<luisa::fiber::scheduler> owned_scheduler{luisa::nullopt};
+    std::thread::id                         scheduler_thread{};
+
+    // True when the caller may dispatch fibers for the three matrix jobs.
+    // Binds the owned 3-worker scheduler on first use when no scheduler is
+    // already bound to this thread.
+    [[nodiscard]] bool parallel_ready() noexcept
+    {
+        if (marl::Scheduler::get() != nullptr) { return true; }
+        const auto self = std::this_thread::get_id();
+        if (owned_scheduler.has_value()) { return scheduler_thread == self; }
+        owned_scheduler.emplace(3u);
+        scheduler_thread = self;
+        return true;
+    }
+};
 
 // Lifetime-safe context for lazy real-GGUF expert factories: it owns a REOPENED
 // shard set (never borrows the caller's GgufSplitSet) plus copies of the
@@ -21,6 +57,8 @@ struct Qwen4LazyExpertContext {
     Qwen4Geometry                 geometry{};
     Qwen4ExpertLayout             layout{};
     luisa::vector<Qwen4TensorRef> refs; // parallel to model.expert_tensors()
+    bool                          parallel_expert_repack{true};
+    Qwen4RawPackResources         raw_pack;
 };
 
 Qwen4WeightStore::~Qwen4WeightStore() noexcept = default;
@@ -90,6 +128,81 @@ constexpr uint64_t kVulkanMaxPageHeaps = 3072ull;
 // ---------------------------------------------------------------------------
 // Host-side accumulation of one packed matrix (chunked packing).
 // ---------------------------------------------------------------------------
+// Validate one packed matrix geometry (k cols, n rows) and return its element
+// count. Shared by the vector-backed target, the span-backed target and the
+// expert blob layout so they all reject the same malformed shapes.
+[[nodiscard]] Status validate_matrix_pack_geometry(
+    Qwen4WeightFormat format, uint32_t group, uint64_t k, uint64_t n, uint64_t& elements
+) noexcept
+{
+    elements = 0u;
+    if (k == 0u || n == 0u || !luisa::qwen::checked_mul(k, n, elements))
+    {
+        return Status::error(StatusCode::invalid_argument, "invalid matrix geometry", "k/n");
+    }
+    if (format == Qwen4WeightFormat::q8_0 && k % 32u != 0u)
+    {
+        return Status::error(StatusCode::invalid_argument, "q8_0 requires K % 32 == 0", "k");
+    }
+    if (format == Qwen4WeightFormat::w4_a16)
+    {
+        if (auto s = luisa::qwen::validate_w4_geometry(k, group); !s.ok()) { return s; }
+    }
+    // Chunked packing places chunks at word offsets derived from row
+    // boundaries; whole-word chunks need K to be word-aligned.
+    if ((format == Qwen4WeightFormat::bf16 && k % 2u != 0u) ||
+        (format == Qwen4WeightFormat::fp8_e4m3 && k % 4u != 0u))
+    {
+        return Status::error(StatusCode::invalid_argument, "chunked packing requires a word-aligned K", "k");
+    }
+    return Status::success();
+}
+
+// Pack `values` (whole rows starting at canonical row `row0`) into whole-matrix
+// words/scales destinations. Shared by MatrixPackTarget (vector-backed) and
+// MatrixSpanTarget (packs straight into an expert blob sub-region).
+[[nodiscard]] Status pack_matrix_f32_rows(
+    luisa::span<uint32_t> words, luisa::span<float> scales,
+    uint64_t row0, luisa::span<const float> values,
+    uint64_t k, uint64_t n, Qwen4WeightFormat format, uint32_t group
+) noexcept
+{
+    if (k == 0u || values.size() % k != 0u)
+    {
+        return Status::error(StatusCode::invalid_argument, "chunk is not whole rows", "values");
+    }
+    const uint64_t rows = values.size() / k;
+    if (row0 > n || rows > n - row0)
+    {
+        return Status::error(StatusCode::invalid_argument, "chunk out of range", "row0");
+    }
+    const uint64_t elements = values.size();
+    const uint64_t groups_per_row = scale_floats(k, 1u, format, group);
+    luisa::span<uint32_t> word_dst;
+    luisa::span<float> scale_dst;
+    switch (format)
+    {
+    case Qwen4WeightFormat::bf16:
+        word_dst = words.subspan(static_cast<size_t>(row0 * k / 2u), static_cast<size_t>(elements / 2u));
+        break;
+    case Qwen4WeightFormat::fp8_e4m3:
+    case Qwen4WeightFormat::q8_0:
+        word_dst = words.subspan(static_cast<size_t>(row0 * k / 4u), static_cast<size_t>(elements / 4u));
+        break;
+    case Qwen4WeightFormat::w4_a16:
+        word_dst = words.subspan(static_cast<size_t>(row0 * k / 8u), static_cast<size_t>(elements / 8u));
+        break;
+    }
+    if (groups_per_row != 0u)
+    {
+        scale_dst = scales.subspan(
+            static_cast<size_t>(row0 * groups_per_row),
+            static_cast<size_t>(rows * groups_per_row)
+        );
+    }
+    return qwen4_pack_matrix_f32(values, k, rows, format, group, word_dst, scale_dst);
+}
+
 struct MatrixPackTarget {
     Qwen4WeightFormat format{Qwen4WeightFormat::bf16};
     uint32_t group{0};
@@ -100,30 +213,12 @@ struct MatrixPackTarget {
 
     [[nodiscard]] Status init(Qwen4WeightFormat fmt, uint32_t grp, uint64_t k_, uint64_t n_) noexcept
     {
+        uint64_t elements = 0u;
+        if (auto s = validate_matrix_pack_geometry(fmt, grp, k_, n_, elements); !s.ok()) { return s; }
         format = fmt;
         group = grp;
         k = k_;
         n = n_;
-        uint64_t elements = 0;
-        if (k == 0u || n == 0u || !luisa::qwen::checked_mul(k, n, elements))
-        {
-            return Status::error(StatusCode::invalid_argument, "invalid matrix geometry", "k/n");
-        }
-        if (format == Qwen4WeightFormat::q8_0 && k % 32u != 0u)
-        {
-            return Status::error(StatusCode::invalid_argument, "q8_0 requires K % 32 == 0", "k");
-        }
-        if (format == Qwen4WeightFormat::w4_a16)
-        {
-            if (auto s = luisa::qwen::validate_w4_geometry(k, group); !s.ok()) { return s; }
-        }
-        // Chunked packing places chunks at word offsets derived from row
-        // boundaries; whole-word chunks need K to be word-aligned.
-        if ((format == Qwen4WeightFormat::bf16 && k % 2u != 0u) ||
-            (format == Qwen4WeightFormat::fp8_e4m3 && k % 4u != 0u))
-        {
-            return Status::error(StatusCode::invalid_argument, "chunked packing requires a word-aligned K", "k");
-        }
         // Every word/scale of the target is rewritten by add_chunk() before it
         // is read (the chunk offsets tile the whole matrix), so the zero fill of
         // assign() is pure overhead.
@@ -134,40 +229,185 @@ struct MatrixPackTarget {
 
     [[nodiscard]] Status add_chunk(uint64_t row0, luisa::span<const float> values) noexcept
     {
-        if (k == 0u || values.size() % k != 0u)
+        return pack_matrix_f32_rows(
+            luisa::span<uint32_t>{words}, luisa::span<float>{scales},
+            row0, values, k, n, format, group
+        );
+    }
+};
+
+// Span-backed matrix pack target: packs chunks straight into an expert blob
+// sub-region (no intermediate words/scales vectors, no post-pack memcpy).
+struct MatrixSpanTarget {
+    Qwen4WeightFormat format{Qwen4WeightFormat::bf16};
+    uint32_t group{0};
+    uint64_t k{0};
+    uint64_t n{0};
+    luisa::span<uint32_t> words;
+    luisa::span<float> scales;
+
+    [[nodiscard]] Status init(
+        Qwen4WeightFormat fmt, uint32_t grp, uint64_t k_, uint64_t n_,
+        luisa::span<uint32_t> words_, luisa::span<float> scales_
+    ) noexcept
+    {
+        uint64_t elements = 0u;
+        if (auto s = validate_matrix_pack_geometry(fmt, grp, k_, n_, elements); !s.ok()) { return s; }
+        if (static_cast<uint64_t>(words_.size()) != packed_words(elements, fmt) ||
+            static_cast<uint64_t>(scales_.size()) != scale_floats(k_, n_, fmt, grp))
         {
-            return Status::error(StatusCode::invalid_argument, "chunk is not whole rows", "values");
+            return Status::error(StatusCode::internal_error, "matrix destination has the wrong words/scales size", "target");
         }
-        const uint64_t rows = values.size() / k;
-        if (row0 + rows > n)
+        format = fmt;
+        group = grp;
+        k = k_;
+        n = n_;
+        words = words_;
+        scales = scales_;
+        return Status::success();
+    }
+
+    [[nodiscard]] Status add_chunk(uint64_t row0, luisa::span<const float> values) noexcept
+    {
+        return pack_matrix_f32_rows(words, scales, row0, values, k, n, format, group);
+    }
+};
+
+template<typename T>
+[[nodiscard]] luisa::span<T> blob_span(
+    luisa::vector<std::byte>& blob, uint64_t byte_off, uint64_t count
+) noexcept
+{
+    if (count == 0u) { return {}; }
+    return luisa::span<T>{
+        reinterpret_cast<T*>(blob.data() + byte_off), static_cast<size_t>(count)
+    };
+}
+
+// One validated expert blob layout: gate/up/down word and scale sub-regions
+// (byte offsets + element counts) derived from a Qwen4ExpertLayout. Every
+// sub-region is 4-byte aligned, ordered, disjoint and inside total_bytes; all
+// remaining bytes are alignment gaps that must be explicitly zeroed so the
+// output blob is bit-identical regardless of previous vector contents.
+struct ExpertBlobPacking {
+    Qwen4WeightFormat format{Qwen4WeightFormat::bf16};
+    uint32_t scale_group{0};
+    uint64_t gate_cols{0};// K of gate/up (hidden_size)
+    uint64_t gate_rows{0};// N of gate/up (moe_intermediate_size)
+    uint64_t down_cols{0};// K of down (moe_intermediate_size)
+    uint64_t down_rows{0};// N of down (hidden_size)
+    uint64_t gate_words{0};
+    uint64_t up_words{0};
+    uint64_t down_words{0};
+    uint64_t gate_scales{0};// float counts
+    uint64_t up_scales{0};
+    uint64_t down_scales{0};
+    uint64_t gate_off{0};
+    uint64_t up_off{0};
+    uint64_t down_off{0};
+    uint64_t gate_scale_off{0};
+    uint64_t up_scale_off{0};
+    uint64_t down_scale_off{0};
+    uint64_t gate_bytes{0};
+    uint64_t up_bytes{0};
+    uint64_t down_bytes{0};
+    uint64_t gate_scale_bytes{0};
+    uint64_t up_scale_bytes{0};
+    uint64_t down_scale_bytes{0};
+    uint64_t total_bytes{0};
+
+    [[nodiscard]] static Status compute(const Qwen4ExpertLayout& layout, ExpertBlobPacking& out) noexcept
+    {
+        out = ExpertBlobPacking{};
+        const auto bad = [](const char* what) {
+            return Status::error(StatusCode::invalid_argument, "invalid expert blob layout", what);
+        };
+        const uint64_t H = layout.gate_up_cols;
+        const uint64_t I = layout.down_cols;
+        if (H == 0u || I == 0u || I > UINT64_MAX / 2u ||
+            layout.down_rows != H || layout.gate_up_rows != 2u * I)
         {
-            return Status::error(StatusCode::invalid_argument, "chunk out of range", "row0");
+            return bad("geometry");
         }
-        const uint64_t elements = values.size();
-        const uint64_t groups_per_row = scale_floats(k, 1u, format, group);
-        luisa::span<uint32_t> word_dst;
-        luisa::span<float> scale_dst;
-        switch (format)
+        uint64_t gate_elements = 0u, down_elements = 0u;
+        if (auto s = validate_matrix_pack_geometry(layout.format, layout.scale_group, H, I, gate_elements);
+            !s.ok())
         {
-            case Qwen4WeightFormat::bf16:
-            word_dst = luisa::span<uint32_t>{ words }.subspan(static_cast<size_t>(row0 * k / 2u), static_cast<size_t>(elements / 2u));
-                break;
-            case Qwen4WeightFormat::fp8_e4m3:
-            case Qwen4WeightFormat::q8_0:
-            word_dst = luisa::span<uint32_t>{ words }.subspan(static_cast<size_t>(row0 * k / 4u), static_cast<size_t>(elements / 4u));
-                break;
-            case Qwen4WeightFormat::w4_a16:
-            word_dst = luisa::span<uint32_t>{ words }.subspan(static_cast<size_t>(row0 * k / 8u), static_cast<size_t>(elements / 8u));
-                break;
+            return s;
         }
-        if (groups_per_row != 0u)
+        if (auto s = validate_matrix_pack_geometry(layout.format, layout.scale_group, I, H, down_elements);
+            !s.ok())
         {
-            scale_dst = luisa::span<float>{scales}.subspan(
-                static_cast<size_t>(row0 * groups_per_row),
-                static_cast<size_t>(rows * groups_per_row)
-            );
+            return s;
         }
-        return qwen4_pack_matrix_f32(values, k, rows, format, group, word_dst, scale_dst);
+        out.format = layout.format;
+        out.scale_group = layout.scale_group;
+        out.gate_cols = H;
+        out.gate_rows = I;
+        out.down_cols = I;
+        out.down_rows = H;
+        out.gate_words = packed_words(gate_elements, layout.format);
+        out.up_words = out.gate_words;
+        out.down_words = packed_words(down_elements, layout.format);
+        out.gate_scales = scale_floats(H, I, layout.format, layout.scale_group);
+        out.up_scales = out.gate_scales;
+        out.down_scales = scale_floats(I, H, layout.format, layout.scale_group);
+        uint64_t gate_up_words = 0u, gate_up_scales = 0u;
+        if (!luisa::qwen::checked_add(out.gate_words, out.up_words, gate_up_words) ||
+            !luisa::qwen::checked_add(out.gate_scales, out.up_scales, gate_up_scales) ||
+            gate_up_words != layout.gate_up_words ||
+            out.down_words != layout.down_words ||
+            gate_up_scales != layout.scales_gate_up_words ||
+            out.down_scales != layout.scales_down_words)
+        {
+            return bad("words/scales");
+        }
+        if (!luisa::qwen::checked_mul(out.gate_words, 4u, out.gate_bytes) ||
+            !luisa::qwen::checked_mul(out.up_words, 4u, out.up_bytes) ||
+            !luisa::qwen::checked_mul(out.down_words, 4u, out.down_bytes) ||
+            !luisa::qwen::checked_mul(out.gate_scales, 4u, out.gate_scale_bytes) ||
+            !luisa::qwen::checked_mul(out.up_scales, 4u, out.up_scale_bytes) ||
+            !luisa::qwen::checked_mul(out.down_scales, 4u, out.down_scale_bytes) ||
+            !luisa::qwen::checked_mul(layout.gate_up_word_offset, 4u, out.gate_off) ||
+            !luisa::qwen::checked_mul(layout.down_word_offset, 4u, out.down_off) ||
+            !luisa::qwen::checked_mul(layout.scales_gate_up_word_offset, 4u, out.gate_scale_off) ||
+            !luisa::qwen::checked_mul(layout.scales_down_word_offset, 4u, out.down_scale_off))
+        {
+            return bad("byte offsets");
+        }
+        uint64_t gate_up_end = 0u, down_end = 0u, gate_up_scale_end = 0u, down_scale_end = 0u;
+        if (!luisa::qwen::checked_add(out.gate_off, out.gate_bytes, out.up_off) ||
+            !luisa::qwen::checked_add(out.up_off, out.up_bytes, gate_up_end) ||
+            !luisa::qwen::checked_add(out.down_off, out.down_bytes, down_end) ||
+            !luisa::qwen::checked_add(out.gate_scale_off, out.gate_scale_bytes, out.up_scale_off) ||
+            !luisa::qwen::checked_add(out.up_scale_off, out.up_scale_bytes, gate_up_scale_end) ||
+            !luisa::qwen::checked_add(out.down_scale_off, out.down_scale_bytes, down_scale_end) ||
+            out.down_off < gate_up_end ||
+            out.gate_scale_off < down_end ||
+            out.down_scale_off < gate_up_scale_end ||
+            down_scale_end > layout.total_bytes ||
+            layout.total_bytes > SIZE_MAX)
+        {
+            return bad("sub-region bounds");
+        }
+        out.total_bytes = layout.total_bytes;
+        return Status::success();
+    }
+
+    // Zero every byte outside the packed sub-regions (including any prefix
+    // before gate_up_word_offset). Called after resizing the blob to
+    // total_bytes and before the regions are written.
+    void zero_gaps(luisa::vector<std::byte>& blob) const noexcept
+    {
+        std::byte* const dst = blob.data();
+        const auto zero = [dst](uint64_t begin, uint64_t end) noexcept {
+            if (end > begin) { std::memset(dst + begin, 0, static_cast<size_t>(end - begin)); }
+        };
+        zero(0u, gate_off);
+        zero(up_off + up_bytes, down_off);
+        zero(down_off + down_bytes, gate_scale_off);
+        zero(up_scale_off + up_scale_bytes, down_scale_off);
+        zero(down_scale_off + down_scale_bytes, total_bytes);
     }
 };
 
@@ -219,7 +459,8 @@ struct MatrixPackTarget {
 [[nodiscard]] Status pack_q8_matrix_raw_impl(
     GgufSplitSet& gguf, const Qwen4Geometry& geometry, const Qwen4TensorRef& ref,
     uint64_t rows, uint64_t cols, luisa::span<uint32_t> words,
-    luisa::span<float> scales
+    luisa::span<float> scales, luisa::vector<std::byte>& raw_scratch,
+    std::mutex* read_mutex
 ) noexcept
 {
     if (rows == 0u || cols == 0u || cols % luisa::qwen::kQ8_0BlockSize != 0u)
@@ -321,42 +562,70 @@ struct MatrixPackTarget {
         const auto     copy_row       = [&](uint64_t dst_row, const std::byte* src_row) {
             const uint64_t dst_scale_base = dst_row * dst_blocks_per_row;
             const uint64_t dst_word_base  = dst_scale_base * (luisa::qwen::kQ8_0BlockSize / 4u);
-            for (uint64_t b = 0u; b < dst_blocks_per_row; ++b)
+            // One 32-byte little-endian code copy per block (4 codes per word,
+            // low element first), and the fast bit-identical scale widening.
+            const auto store_block = [&](uint64_t dst_block, const std::byte* block) noexcept {
+                uint16_t bits = 0u;
+                std::memcpy(&bits, block, 2u);
+                scales[dst_scale_base + dst_block] = luisa::qwen::fp16_to_f32_fast(bits);
+                uint32_t* const dst =
+                    words.data() + dst_word_base + dst_block * (luisa::qwen::kQ8_0BlockSize / 4u);
+                if constexpr (std::endian::native == std::endian::little)
+                {
+                    std::memcpy(dst, block + 2u, luisa::qwen::kQ8_0BlockSize);
+                }
+                else
+                {
+                    for (uint32_t w = 0u; w < luisa::qwen::kQ8_0BlockSize / 4u; ++w)
+                    {
+                        const std::byte* codes = block + 2u + w * 4u;
+                        uint32_t         word  = 0u;
+                        for (uint32_t j = 0u; j < 4u; ++j)
+                        {
+                            word |= static_cast<uint32_t>(static_cast<uint8_t>(codes[j]))
+                                    << (8u * j);
+                        }
+                        dst[w] = word;
+                    }
+                }
+            };
+            if (!permute_cols)
             {
-                uint64_t src_block = src_block_base + b;
-                if (permute_cols)
+                const std::byte* block = src_row + src_block_base * luisa::qwen::kQ8_0BlockBytes;
+                for (uint64_t b = 0u; b < dst_blocks_per_row; ++b,
+                              block += luisa::qwen::kQ8_0BlockBytes)
+                {
+                    store_block(b, block);
+                }
+            }
+            else
+            {
+                for (uint64_t b = 0u; b < dst_blocks_per_row; ++b)
                 {
                     const uint64_t head   = b / col_head_blocks;
                     const uint64_t within = b % col_head_blocks;
                     const uint64_t t      = raw_v_head_source_index(head, n_k, per_k);
-                    src_block             = src_block_base + t * col_head_blocks + within;
-                }
-                const std::byte* block =
-                    src_row + src_block * luisa::qwen::kQ8_0BlockBytes;
-                uint16_t bits = 0u;
-                std::memcpy(&bits, block, 2u);
-                scales[dst_scale_base + b] = luisa::qwen::fp16_to_f32(bits);
-                for (uint32_t w = 0u; w < luisa::qwen::kQ8_0BlockSize / 4u; ++w)
-                {
-                    const std::byte* codes = block + 2u + w * 4u;
-                    uint32_t         word  = 0u;
-                    for (uint32_t j = 0u; j < 4u; ++j)
-                    {
-                        word |= static_cast<uint32_t>(static_cast<uint8_t>(codes[j]))
-                                << (8u * j);
-                    }
-                    words[dst_word_base + b * (luisa::qwen::kQ8_0BlockSize / 4u) + w] = word;
+                    const std::byte* block =
+                        src_row + (src_block_base + t * col_head_blocks + within) *
+                                      luisa::qwen::kQ8_0BlockBytes;
+                    store_block(b, block);
                 }
             }
         };
+        // Mapped readers are lock-free concurrent memcpys; the stdio fallback
+        // shares one FILE*, so only that path takes the read mutex.
+        const auto read_at = [&](uint64_t offset, luisa::span<std::byte> out) noexcept -> Status {
+            if (reader->is_mapped() || read_mutex == nullptr)
+            {
+                return reader->read_tensor_bytes_at(*info, offset, out);
+            }
+            std::lock_guard<std::mutex> lock{*read_mutex};
+            return reader->read_tensor_bytes_at(*info, offset, out);
+        };
         if (permute_rows)
         {
-            luisa::vector<std::byte> raw;
-            luisa::vector_resize(raw, static_cast<size_t>(window_bytes));
-            if (auto s = reader->read_tensor_bytes_at(
-                    *info, source.row_offset * src_row_bytes, raw
-                );
-                !s.ok())
+            luisa::vector_resize(raw_scratch, static_cast<size_t>(window_bytes));
+            if (auto s = read_at(source.row_offset * src_row_bytes, raw_scratch); !s.ok())
             {
                 return s;
             }
@@ -366,28 +635,24 @@ struct MatrixPackTarget {
                 const uint64_t within  = d % row_head_dim;
                 const uint64_t t       = raw_v_head_source_index(head, n_k, per_k);
                 const uint64_t src_rel = t * row_head_dim + within;
-                copy_row(dst_row0 + d, raw.data() + src_rel * src_row_bytes);
+                copy_row(dst_row0 + d, raw_scratch.data() + src_rel * src_row_bytes);
             }
         }
         else
         {
             const uint64_t chunk_rows =
                 std::max<uint64_t>(1u, (8ull * 1024ull * 1024ull) / std::max<uint64_t>(1u, src_row_bytes));
-            luisa::vector<std::byte> raw;
             for (uint64_t done = 0u; done < source.row_count; done += chunk_rows)
             {
                 const uint64_t n = std::min(chunk_rows, source.row_count - done);
-                luisa::vector_resize(raw, static_cast<size_t>(n * src_row_bytes));
-                if (auto s = reader->read_tensor_bytes_at(
-                        *info, (source.row_offset + done) * src_row_bytes, raw
-                    );
-                    !s.ok())
+                luisa::vector_resize(raw_scratch, static_cast<size_t>(n * src_row_bytes));
+                if (auto s = read_at((source.row_offset + done) * src_row_bytes, raw_scratch); !s.ok())
                 {
                     return s;
                 }
                 for (uint64_t r = 0u; r < n; ++r)
                 {
-                    copy_row(dst_row0 + done + r, raw.data() + r * src_row_bytes);
+                    copy_row(dst_row0 + done + r, raw_scratch.data() + r * src_row_bytes);
                 }
             }
         }
@@ -400,81 +665,60 @@ struct MatrixPackTarget {
     return Status::success();
 }
 
+// Pack the three routed-expert matrices straight into their disjoint
+// Qwen4ExpertLayout sub-regions of `blob` (no intermediate matrix vectors and
+// no post-pack memcpy). With `parallel` the gate/up/down packs run concurrently
+// (one fiber per matrix, each with its own read scratch and disjoint
+// destination span); the blob is bit-identical either way.
 [[nodiscard]] Status build_q8_expert_blob_raw(
     GgufSplitSet& gguf, const Qwen4Geometry& geometry, const Qwen4ExpertLayout& layout,
-    luisa::span<const Qwen4TensorRef> refs, luisa::vector<std::byte>& blob
+    luisa::span<const Qwen4TensorRef> refs, luisa::vector<std::byte>& blob,
+    bool parallel, Qwen4RawPackResources& resources
 ) noexcept
 {
     if (layout.format != Qwen4WeightFormat::q8_0 || refs.size() != 3u)
     {
         return Status::error(StatusCode::unsupported, "raw Q8_0 expert packing requires three Q8_0 refs", "expert");
     }
-    const uint64_t          I           = layout.down_cols;
-    const uint64_t          H           = layout.gate_up_cols;
-    const uint64_t          gate_rows   = layout.gate_up_rows / 2u;
-    const uint64_t          gate_words  = gate_rows * H / 4u;
-    const uint64_t          down_words  = layout.down_rows * I / 4u;
-    const uint64_t          gate_scales = gate_rows * H / luisa::qwen::kQ8_0BlockSize;
-    const uint64_t          down_scales = layout.down_rows * I / luisa::qwen::kQ8_0BlockSize;
-    luisa::vector<uint32_t> gate_w, up_w, down_w;
-    luisa::vector<float>    gate_s, up_s, down_s;
-    luisa::vector_resize(gate_w, static_cast<size_t>(gate_words));
-    luisa::vector_resize(up_w, static_cast<size_t>(gate_words));
-    luisa::vector_resize(down_w, static_cast<size_t>(down_words));
-    luisa::vector_resize(gate_s, static_cast<size_t>(gate_scales));
-    luisa::vector_resize(up_s, static_cast<size_t>(gate_scales));
-    luisa::vector_resize(down_s, static_cast<size_t>(down_scales));
-    if (auto s = pack_q8_matrix_raw_impl(gguf, geometry, refs[0], gate_rows, H, gate_w, gate_s);
-        !s.ok())
-    {
-        return s;
-    }
-    if (auto s = pack_q8_matrix_raw_impl(gguf, geometry, refs[1], gate_rows, H, up_w, up_s);
-        !s.ok())
-    {
-        return s;
-    }
-    if (auto s = pack_q8_matrix_raw_impl(gguf, geometry, refs[2], layout.down_rows, I, down_w, down_s);
-        !s.ok())
-    {
-        return s;
-    }
-    luisa::vector_resize(blob, static_cast<size_t>(layout.total_bytes));
-    std::byte* const dst = blob.data();
-    const auto       put = [dst](uint64_t off, const void* src, size_t bytes) {
-        std::memcpy(dst + off, src, bytes);
-    };
-    const auto zero_gap = [dst](uint64_t begin, uint64_t end) {
-        if (end > begin)
+    ExpertBlobPacking p;
+    if (auto s = ExpertBlobPacking::compute(layout, p); !s.ok()) { return s; }
+    luisa::vector_resize(blob, static_cast<size_t>(p.total_bytes));
+    p.zero_gaps(blob);
+    auto gate_words  = blob_span<uint32_t>(blob, p.gate_off, p.gate_words);
+    auto up_words    = blob_span<uint32_t>(blob, p.up_off, p.up_words);
+    auto down_words  = blob_span<uint32_t>(blob, p.down_off, p.down_words);
+    auto gate_scales = blob_span<float>(blob, p.gate_scale_off, p.gate_scales);
+    auto up_scales   = blob_span<float>(blob, p.up_scale_off, p.up_scales);
+    auto down_scales = blob_span<float>(blob, p.down_scale_off, p.down_scales);
+    const auto pack_one = [&](uint32_t job) noexcept -> Status {
+        switch (job)
         {
-            std::memset(dst + begin, 0, static_cast<size_t>(end - begin));
+        case 0u:
+            return pack_q8_matrix_raw_impl(gguf, geometry, refs[0], p.gate_rows, p.gate_cols,
+                                           gate_words, gate_scales, resources.raw[0], &resources.read_mutex);
+        case 1u:
+            return pack_q8_matrix_raw_impl(gguf, geometry, refs[1], p.gate_rows, p.gate_cols,
+                                           up_words, up_scales, resources.raw[1], &resources.read_mutex);
+        default:
+            return pack_q8_matrix_raw_impl(gguf, geometry, refs[2], p.down_rows, p.down_cols,
+                                           down_words, down_scales, resources.raw[2], &resources.read_mutex);
         }
     };
-    const uint64_t gate_up_off        = layout.gate_up_word_offset * 4u;
-    const uint64_t down_off           = layout.down_word_offset * 4u;
-    const uint64_t scales_gate_up_off = layout.scales_gate_up_word_offset * 4u;
-    const uint64_t scales_down_off    = layout.scales_down_word_offset * 4u;
-    const uint64_t gate_bytes         = gate_w.size() * 4u;
-    const uint64_t up_bytes           = up_w.size() * 4u;
-    const uint64_t down_bytes         = down_w.size() * 4u;
-    const uint64_t gate_scale_bytes   = gate_s.size() * 4u;
-    const uint64_t up_scale_bytes     = up_s.size() * 4u;
-    const uint64_t down_scale_bytes   = down_s.size() * 4u;
-    put(gate_up_off, gate_w.data(), static_cast<size_t>(gate_bytes));
-    put(gate_up_off + gate_bytes, up_w.data(), static_cast<size_t>(up_bytes));
-    uint64_t filled = gate_up_off + gate_bytes + up_bytes;
-    zero_gap(filled, down_off);
-    put(down_off, down_w.data(), static_cast<size_t>(down_bytes));
-    filled = down_off + down_bytes;
-    zero_gap(filled, scales_gate_up_off);
-    put(scales_gate_up_off, gate_s.data(), static_cast<size_t>(gate_scale_bytes));
-    put(scales_gate_up_off + gate_scale_bytes, up_s.data(),
-        static_cast<size_t>(up_scale_bytes));
-    filled = scales_gate_up_off + gate_scale_bytes + up_scale_bytes;
-    zero_gap(filled, scales_down_off);
-    put(scales_down_off, down_s.data(), static_cast<size_t>(down_scale_bytes));
-    filled = scales_down_off + down_scale_bytes;
-    zero_gap(filled, layout.total_bytes);
+    Status results[3];
+    if (parallel && resources.parallel_ready())
+    {
+        luisa::fiber::parallel(3u, [&](uint32_t job) noexcept { results[job] = pack_one(job); });
+    }
+    else
+    {
+        results[0] = pack_one(0u);
+        results[1] = pack_one(1u);
+        results[2] = pack_one(2u);
+    }
+    for (uint32_t job = 0u; job < 3u; ++job)
+    {
+        if (!results[job].ok()) { return results[job]; }
+    }
     return Status::success();
 }
 
@@ -618,70 +862,77 @@ struct PersistentBuild {
 }
 
 // Assemble one expert blob [gate_up | down | scales_gate_up | scales_down]
-// from the three FP32 matrices (Plan 01 section 3.1).
+// from the three FP32 matrices (Plan 01 section 3.1). Packs straight into the
+// validated blob sub-regions (no intermediate words/scales vectors and no
+// post-pack memcpy); alignment gaps are explicitly zeroed so the blob is
+// bit-identical to the former whole-blob zero fill.
 [[nodiscard]] Status build_expert_blob(const Qwen4ExpertLayout& layout, luisa::span<const float> gate, luisa::span<const float> up, luisa::span<const float> down, luisa::vector<std::byte>& blob) noexcept
 {
-    const uint64_t H = layout.gate_up_cols;
-    const uint64_t I = layout.down_cols;
-    MatrixPackTarget gate_t, up_t, down_t;
-    if (auto s = gate_t.init(layout.format, layout.scale_group, H, I); !s.ok()) { return s; }
-    if (auto s = up_t.init(layout.format, layout.scale_group, H, I); !s.ok()) { return s; }
-    if (auto s = down_t.init(layout.format, layout.scale_group, I, H); !s.ok()) { return s; }
+    ExpertBlobPacking p;
+    if (auto s = ExpertBlobPacking::compute(layout, p); !s.ok()) { return s; }
+    uint64_t gate_elements = 0u, down_elements = 0u;
+    if (!luisa::qwen::checked_mul(p.gate_rows, p.gate_cols, gate_elements) ||
+        !luisa::qwen::checked_mul(p.down_rows, p.down_cols, down_elements) ||
+        static_cast<uint64_t>(gate.size()) != gate_elements ||
+        static_cast<uint64_t>(up.size()) != gate_elements ||
+        static_cast<uint64_t>(down.size()) != down_elements)
+    {
+        return Status::error(StatusCode::invalid_argument, "expert matrix size does not match the layout", "values");
+    }
+    luisa::vector_resize(blob, static_cast<size_t>(p.total_bytes));
+    p.zero_gaps(blob);
+    MatrixSpanTarget gate_t, up_t, down_t;
+    if (auto s = gate_t.init(p.format, p.scale_group, p.gate_cols, p.gate_rows,
+                             blob_span<uint32_t>(blob, p.gate_off, p.gate_words),
+                             blob_span<float>(blob, p.gate_scale_off, p.gate_scales));
+        !s.ok())
+    {
+        return s;
+    }
+    if (auto s = up_t.init(p.format, p.scale_group, p.gate_cols, p.gate_rows,
+                           blob_span<uint32_t>(blob, p.up_off, p.up_words),
+                           blob_span<float>(blob, p.up_scale_off, p.up_scales));
+        !s.ok())
+    {
+        return s;
+    }
+    if (auto s = down_t.init(p.format, p.scale_group, p.down_cols, p.down_rows,
+                             blob_span<uint32_t>(blob, p.down_off, p.down_words),
+                             blob_span<float>(blob, p.down_scale_off, p.down_scales));
+        !s.ok())
+    {
+        return s;
+    }
     if (auto s = gate_t.add_chunk(0u, gate); !s.ok()) { return s; }
     if (auto s = up_t.add_chunk(0u, up); !s.ok()) { return s; }
-    if (auto s = down_t.add_chunk(0u, down); !s.ok()) { return s; }
-    luisa::vector_resize(blob, static_cast<size_t>(layout.total_bytes));
-    std::byte *const dst = blob.data();
-    // Zero ONLY the alignment gaps: every other byte is memcpy'd below, so the
-    // result is bit-identical to the former whole-blob zero fill.
-    const auto put = [dst](uint64_t dst_byte_off, const void *src, size_t src_bytes) {
-        std::memcpy(dst + dst_byte_off, src, src_bytes);
-    };
-    const auto zero_gap = [dst](uint64_t begin, uint64_t end) {
-        if (end > begin) { std::memset(dst + begin, 0, static_cast<size_t>(end - begin)); }
-    };
-    const uint64_t gate_up_off = layout.gate_up_word_offset * 4u;
-    const uint64_t down_off = layout.down_word_offset * 4u;
-    const uint64_t scales_gate_up_off = layout.scales_gate_up_word_offset * 4u;
-    const uint64_t scales_down_off = layout.scales_down_word_offset * 4u;
-    const uint64_t gate_bytes = gate_t.words.size() * 4u;
-    const uint64_t up_bytes = up_t.words.size() * 4u;
-    const uint64_t down_bytes = down_t.words.size() * 4u;
-    const uint64_t gate_scale_bytes = gate_t.scales.size() * 4u;
-    const uint64_t up_scale_bytes = up_t.scales.size() * 4u;
-    const uint64_t down_scale_bytes = down_t.scales.size() * 4u;
-    // gate_up = [gate rows | up rows] concatenated.
-    put(gate_up_off, gate_t.words.data(), static_cast<size_t>(gate_bytes));
-    put(gate_up_off + gate_bytes, up_t.words.data(), static_cast<size_t>(up_bytes));
-    uint64_t filled = gate_up_off + gate_bytes + up_bytes;
-    zero_gap(filled, down_off);
-    put(down_off, down_t.words.data(), static_cast<size_t>(down_bytes));
-    filled = down_off + down_bytes;
-    zero_gap(filled, scales_gate_up_off);
-    if (gate_scale_bytes != 0u)
-    {
-        put(scales_gate_up_off, gate_t.scales.data(), static_cast<size_t>(gate_scale_bytes));
-        put(scales_gate_up_off + gate_scale_bytes, up_t.scales.data(),
-            static_cast<size_t>(up_scale_bytes));
-        filled = scales_gate_up_off + gate_scale_bytes + up_scale_bytes;
-        zero_gap(filled, scales_down_off);
-        put(scales_down_off, down_t.scales.data(), static_cast<size_t>(down_scale_bytes));
-        filled = scales_down_off + down_scale_bytes;
-    }
-    zero_gap(filled, layout.total_bytes);
-    return Status::success();
+    return down_t.add_chunk(0u, down);
 }
 
-// Decode + pack ONE expert on demand from the context's own GGUF mapping.
-[[nodiscard]] Result<luisa::vector<std::byte>> build_lazy_expert_blob(
-    Qwen4LazyExpertContext& ctx, uint64_t expert_index
+// True when every opened reader maps its file, so payload reads from worker
+// fibers are lock-free concurrent memcpys (the stdio fallback shares a FILE*).
+[[nodiscard]] bool gguf_all_mapped(const GgufSplitSet& gguf) noexcept
+{
+    for (uint32_t i = 0u; i < gguf.shard_count(); ++i)
+    {
+        if (!gguf.shard(i).is_mapped()) { return false; }
+    }
+    if (gguf.ple_is_override() && !gguf.ple_reader().is_mapped()) { return false; }
+    if (gguf.has_external_mtp() && !gguf.mtp_reader().is_mapped()) { return false; }
+    return true;
+}
+
+// Decode + pack ONE expert on demand from the context's own GGUF mapping
+// straight into the caller-provided blob (W2: in-place factory reusing the
+// manager's pooled block capacity across misses). Every payload byte and every
+// alignment gap is overwritten, so stale bytes from a previous tenant are
+// fully replaced.
+[[nodiscard]] Status build_lazy_expert_blob_into(
+    Qwen4LazyExpertContext& ctx, uint64_t expert_index, luisa::vector<std::byte>& blob
 ) noexcept
 {
     if (expert_index >= ctx.refs.size() / 3u) [[unlikely]]
     {
-        return Result<luisa::vector<std::byte>>::failure(
-            StatusCode::internal_error, "lazy expert index is out of range", "expert_index"
-        );
+        return Status::error(StatusCode::internal_error, "lazy expert index is out of range", "expert_index");
     }
     if (ctx.layout.format == Qwen4WeightFormat::q8_0)
     {
@@ -696,57 +947,77 @@ struct PersistentBuild {
             r0[2].gguf_type == static_cast<uint32_t>(luisa::qwen::GgufTensorType::q8_0);
         if (all_q8)
         {
-            luisa::vector<std::byte> blob;
-            if (auto s = build_q8_expert_blob_raw(
-                    ctx.gguf, ctx.geometry, ctx.layout,
-                    luisa::span<const Qwen4TensorRef>{ r0, 3u }, blob
-                );
-                !s.ok())
-            {
-                return Result<luisa::vector<std::byte>>::failure(std::move(s));
-            }
-            return Result<luisa::vector<std::byte>>::success(std::move(blob));
+            return build_q8_expert_blob_raw(
+                ctx.gguf, ctx.geometry, ctx.layout,
+                luisa::span<const Qwen4TensorRef>{ r0, 3u }, blob,
+                ctx.parallel_expert_repack, ctx.raw_pack
+            );
         }
         if (any_q8) [[unlikely]]
         {
-            return Result<luisa::vector<std::byte>>::failure(
+            return Status::error(
                 StatusCode::unsupported,
                 "expert mixes Q8_0 and non-Q8_0 sources; refusing to re-quantize Q8_0",
                 "expert"
             );
         }
     }
-    const auto decode = [&](size_t part, luisa::vector<float>& dst) -> Status {
+    ExpertBlobPacking p;
+    if (auto s = ExpertBlobPacking::compute(ctx.layout, p); !s.ok())
+    {
+        return s;
+    }
+    luisa::vector_resize(blob, static_cast<size_t>(p.total_bytes));
+    p.zero_gaps(blob);
+    const auto pack_part = [&](uint32_t part) noexcept -> Status {
+        const uint64_t rows = part == 2u ? p.down_rows : p.gate_rows;
+        const uint64_t cols = part == 2u ? p.down_cols : p.gate_cols;
+        uint64_t       expect = 0u;
+        if (!luisa::qwen::checked_mul(rows, cols, expect))
+        {
+            return Status::error(StatusCode::internal_error, "expert matrix geometry overflows", "expert");
+        }
         auto decoded = qwen4_decode_expert_f32(ctx.gguf, ctx.geometry, ctx.refs[expert_index * 3u + part]);
         if (!decoded.ok()) { return std::move(decoded.status); }
-        dst = std::move(*decoded.value);
-        return Status::success();
+        if (decoded.value->size() != static_cast<size_t>(expect)) [[unlikely]]
+        {
+            return Status::error(StatusCode::internal_error, "decoded expert matrix has the wrong size", "expert");
+        }
+        const uint64_t word_off  = part == 0u ? p.gate_off : (part == 1u ? p.up_off : p.down_off);
+        const uint64_t word_cnt  = part == 0u ? p.gate_words : (part == 1u ? p.up_words : p.down_words);
+        const uint64_t scale_off = part == 0u ? p.gate_scale_off : (part == 1u ? p.up_scale_off : p.down_scale_off);
+        const uint64_t scale_cnt = part == 0u ? p.gate_scales : (part == 1u ? p.up_scales : p.down_scales);
+        MatrixSpanTarget target;
+        if (auto s = target.init(p.format, p.scale_group, cols, rows,
+                                 blob_span<uint32_t>(blob, word_off, word_cnt),
+                                 blob_span<float>(blob, scale_off, scale_cnt));
+            !s.ok())
+        {
+            return s;
+        }
+        return target.add_chunk(0u, *decoded.value);
     };
-    luisa::vector<float> gate, up, down;
-    if (auto s = decode(0u, gate); !s.ok())
+    Status     results[3];
+    const bool parallel =
+        ctx.parallel_expert_repack && gguf_all_mapped(ctx.gguf) && ctx.raw_pack.parallel_ready();
+    if (parallel)
     {
-        return Result<luisa::vector<std::byte>>::failure(std::move(s));
+        luisa::fiber::parallel(3u, [&](uint32_t part) noexcept { results[part] = pack_part(part); });
     }
-    if (auto s = decode(1u, up); !s.ok())
+    else
     {
-        return Result<luisa::vector<std::byte>>::failure(std::move(s));
+        results[0] = pack_part(0u);
+        results[1] = pack_part(1u);
+        results[2] = pack_part(2u);
     }
-    if (auto s = decode(2u, down); !s.ok())
+    for (uint32_t part = 0u; part < 3u; ++part)
     {
-        return Result<luisa::vector<std::byte>>::failure(std::move(s));
+        if (!results[part].ok())
+        {
+            return results[part];
+        }
     }
-    luisa::vector<std::byte> blob;
-    if (auto s = build_expert_blob(ctx.layout, gate, up, down, blob); !s.ok())
-    {
-        return Result<luisa::vector<std::byte>>::failure(std::move(s));
-    }
-    if (blob.size() != ctx.layout.total_bytes) [[unlikely]]
-    {
-        return Result<luisa::vector<std::byte>>::failure(
-            StatusCode::internal_error, "lazy expert blob has the wrong size", "expert_blob"
-        );
-    }
-    return Result<luisa::vector<std::byte>>::success(std::move(blob));
+    return Status::success();
 }
 
 [[nodiscard]] luisa::vector<std::byte> f32_blob(luisa::span<const float> values)
@@ -828,7 +1099,8 @@ void add_expert_request(StoreBuild& build, luisa::string name, luisa::vector<std
     }
     luisa::vector_resize(out.words, static_cast<size_t>(elements / 4u));
     luisa::vector_resize(out.scales, static_cast<size_t>(elements / luisa::qwen::kQ8_0BlockSize));
-    if (auto s = pack_q8_matrix_raw_impl(gguf, geometry, ref, rows, cols, out.words, out.scales);
+    luisa::vector<std::byte> raw_scratch;
+    if (auto s = pack_q8_matrix_raw_impl(gguf, geometry, ref, rows, cols, out.words, out.scales, raw_scratch, nullptr);
         !s.ok())
     {
         return Result<Qwen4RawQ8Matrix>::failure(std::move(s));
@@ -838,11 +1110,15 @@ void add_expert_request(StoreBuild& build, luisa::string name, luisa::vector<std
 
 [[nodiscard]] Result<luisa::vector<std::byte>> qwen4_pack_q8_0_raw_expert_blob(
     GgufSplitSet& gguf, const Qwen4Geometry& geometry, const Qwen4ExpertLayout& layout,
-    luisa::span<const Qwen4TensorRef> refs
+    luisa::span<const Qwen4TensorRef> refs, bool parallel
 ) noexcept
 {
+    // Standalone entry point: local reusable resources. When `parallel` is set
+    // and no fiber scheduler is bound to this thread, the resources bind a
+    // temporary 3-worker scheduler for the duration of the call.
+    Qwen4RawPackResources    resources;
     luisa::vector<std::byte> blob;
-    if (auto s = build_q8_expert_blob_raw(gguf, geometry, layout, refs, blob); !s.ok())
+    if (auto s = build_q8_expert_blob_raw(gguf, geometry, layout, refs, blob, parallel, resources); !s.ok())
     {
         return Result<luisa::vector<std::byte>>::failure(std::move(s));
     }
@@ -930,6 +1206,8 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry& geom, const Qwen4
     out.importance_weight = cfg.importance_weight;
     out.preallocate_budget_ratio = cfg.preallocate_budget_ratio;
     out.pack_small_buffers = true;
+    out.factory_host_cache_bytes = cfg.host_cache_bytes;
+    out.prefetch_on_create = cfg.prefetch_on_create;
     if (cfg.disable_offload)
     {
         // Persistent-only mode: no sparse pages are planned at all.
@@ -1018,10 +1296,10 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry& geom, const Qwen4
 void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blob_bytes, Qwen4LazyExpertContext* context, uint64_t expert_index, uint32_t group_id)
 {
     ReadOnlyBufferRequest req;
-    req.name              = std::move(name);
-    req.byte_size         = blob_bytes;
-    req.host_data_factory = [context, expert_index]() noexcept {
-        return build_lazy_expert_blob(*context, expert_index);
+    req.name                   = std::move(name);
+    req.byte_size              = blob_bytes;
+    req.host_data_factory_into = [context, expert_index](luisa::vector<std::byte>& out) noexcept {
+        return build_lazy_expert_blob_into(*context, expert_index, out);
     };
     req.type       = ReadOnlyBufferType::Offload;
     req.alignment  = static_cast<uint32_t>(kBlobAlignment);
@@ -1051,14 +1329,17 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     if (!layout_res.ok()) { return Result<Ptr>::failure(std::move(layout_res.status)); }
     const auto &layout = *layout_res.value;
 
-      // Rule 3: the engine forces config.enable_mtp to its resolved flag, so
-      // the disabled path schedules ZERO mtp.* persistent/offloaded buffers.
-      const bool include_mtp = model.has_mtp() && config.enable_mtp;
-      StoreBuild build;
-      // Persistent tensors: decode from the checkpoint and pack.
+    // Rule 3: the engine forces config.enable_mtp to its resolved flag, so
+    // the disabled path schedules ZERO mtp.* persistent/offloaded buffers.
+    const bool include_mtp = model.has_mtp() && config.enable_mtp;
+    StoreBuild build;
+    // One reusable read scratch across every persistent tensor instead of a
+    // fresh raw vector per matrix/source/chunk.
+    luisa::vector<std::byte> persistent_raw_scratch;
+    // Persistent tensors: decode from the checkpoint and pack.
     for (const auto& ref : model.persistent_tensors())
     {
-          if (!include_mtp && ref.scope == Qwen4TensorScope::mtp) { continue; }
+        if (!include_mtp && ref.scope == Qwen4TensorScope::mtp) { continue; }
         PersistentBuild pb;
         pb.role = ref.role;
         pb.layer = ref.layer;
@@ -1093,11 +1374,11 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
                                 ref.gguf_type == static_cast<uint32_t>(luisa::qwen::GgufTensorType::q8_0);
             if (raw_q8)
             {
-                if (auto s = pack_q8_matrix_raw_impl(gguf_mut, g, ref, rows, cols, target.words, target.scales);
+                if (auto s = pack_q8_matrix_raw_impl(gguf_mut, g, ref, rows, cols, target.words, target.scales, persistent_raw_scratch, nullptr);
                     !s.ok())
                 {
-                return Result<Ptr>::failure(std::move(s));
-            }
+                    return Result<Ptr>::failure(std::move(s));
+                }
             }
             else
             {
@@ -1111,7 +1392,7 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
                 }
                 if (auto s = target.add_chunk(0u, *decoded.value); !s.ok())
                 {
-                return Result<Ptr>::failure(std::move(s));
+                    return Result<Ptr>::failure(std::move(s));
                 }
             }
             const uint64_t data_bytes = target.words.size() * 4u;
@@ -1133,9 +1414,9 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         }
         add_persistent_request(build, std::move(pb));
     }
-      // Routed experts.
-      const uint64_t trunk_experts = static_cast<uint64_t>(g.num_layers) * g.moe_num_experts;
-      const uint64_t total_experts = trunk_experts + (include_mtp ? g.moe_num_experts : 0u);
+    // Routed experts.
+    const uint64_t trunk_experts = static_cast<uint64_t>(g.num_layers) * g.moe_num_experts;
+    const uint64_t total_experts = trunk_experts + (include_mtp ? g.moe_num_experts : 0u);
     luisa::vector<luisa::string> expert_names(static_cast<size_t>(total_experts));
     // Reused across all (layers x experts) packings: one allocation instead of
     // three per expert (10,240+ experts on the canonical checkpoint).
@@ -1163,12 +1444,16 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         lazy_context->gguf     = std::move(*reopened.value);
         lazy_context->geometry = g;
         lazy_context->layout   = layout;
+        lazy_context->parallel_expert_repack = config.parallel_expert_repack;
         lazy_context->refs.reserve(expert_refs.size());
         for (const auto& ref : expert_refs)
         {
             lazy_context->refs.emplace_back(ref);
         }
     }
+    // Reused by the eager (--no-offload / mock-free) Q8_0 expert repack below:
+    // per-worker read scratch and the 3-job fiber fan-out.
+    Qwen4RawPackResources raw_pack_resources;
     luisa::vector<float> gate, up, down;
     const auto pack_expert = [&](uint32_t layer, bool is_mtp, uint32_t e) -> Status {
         const uint64_t idx                     = is_mtp ? trunk_experts + e : static_cast<uint64_t>(layer) * g.moe_num_experts + e;
@@ -1194,7 +1479,8 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
             {
                 luisa::vector<std::byte> blob;
                 if (auto s = build_q8_expert_blob_raw(
-                        gguf_mut, g, layout, luisa::span<const Qwen4TensorRef>{ r0, 3u }, blob
+                        gguf_mut, g, layout, luisa::span<const Qwen4TensorRef>{ r0, 3u }, blob,
+                        config.parallel_expert_repack, raw_pack_resources
                     );
                     !s.ok())
                 {
@@ -1243,16 +1529,16 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         {
             if (auto s = pack_expert(0u, true, e); !s.ok())
             {
-                  return Result<Ptr>::failure(std::move(s));
-              }
-          }
-      }
+                return Result<Ptr>::failure(std::move(s));
+            }
+        }
+    }
 
     Ptr store{new (luisa::allocate_with_allocator<Qwen4WeightStore>()) Qwen4WeightStore{}};
     store->_geometry = g;
     store->_format = config.format;
     store->_expert_layout = layout;
-          store->_has_mtp = include_mtp;
+    store->_has_mtp = include_mtp;
     store->_total_experts = total_experts;
     store->_experts_per_layer = g.moe_num_experts;
     store->_expert_names = std::move(expert_names);
@@ -1319,21 +1605,21 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     // Rule 3: the engine forces config.enable_mtp to its resolved flag, so
     // the disabled path schedules ZERO mtp.* persistent/offloaded buffers.
     const bool include_mtp = mock.has_mtp && config.enable_mtp;
-      StoreBuild build;
+    StoreBuild build;
     for (const auto& t : mock.persistent)
     {
-          if (!include_mtp && t.role >= Qwen4TensorRole::mtp_fc_hidden_norm &&
+        if (!include_mtp && t.role >= Qwen4TensorRole::mtp_fc_hidden_norm &&
             t.role <= Qwen4TensorRole::mtp_final_hc_up)
         {
-              continue;
-          }
-          PersistentBuild pb;
-          pb.role = t.role;
-          pb.layer = t.layer;
-          pb.name = qwen4_persistent_tensor_name(t.role, t.layer);
-          pb.rows = t.rows;
-          pb.cols = t.cols;
-          pb.is_f32 = role_is_f32_kind(t.role, t.cols);
+            continue;
+        }
+        PersistentBuild pb;
+        pb.role = t.role;
+        pb.layer = t.layer;
+        pb.name = qwen4_persistent_tensor_name(t.role, t.layer);
+        pb.rows = t.rows;
+        pb.cols = t.cols;
+        pb.is_f32 = role_is_f32_kind(t.role, t.cols);
         if (pb.is_f32)
         {
             pb.blob = f32_blob(t.values);
@@ -1344,17 +1630,17 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         }
         add_persistent_request(build, std::move(pb));
     }
-      const uint64_t trunk_experts = static_cast<uint64_t>(g.num_layers) * g.moe_num_experts;
-      const uint64_t total_experts = trunk_experts + (include_mtp ? g.moe_num_experts : 0u);
-      luisa::vector<luisa::string> expert_names(static_cast<size_t>(total_experts));
+    const uint64_t trunk_experts = static_cast<uint64_t>(g.num_layers) * g.moe_num_experts;
+    const uint64_t total_experts = trunk_experts + (include_mtp ? g.moe_num_experts : 0u);
+    luisa::vector<luisa::string> expert_names(static_cast<size_t>(total_experts));
     for (const auto& x : mock.experts)
     {
-          if (!include_mtp && x.is_mtp) { continue; }
-          luisa::vector<std::byte> blob;
+        if (!include_mtp && x.is_mtp) { continue; }
+        luisa::vector<std::byte> blob;
         if (auto s = build_expert_blob(layout, x.gate, x.up, x.down, blob); !s.ok())
         {
-              return Result<Ptr>::failure(std::move(s));
-          }
+            return Result<Ptr>::failure(std::move(s));
+        }
         const uint64_t idx =
             x.is_mtp ? trunk_experts + x.expert_id : static_cast<uint64_t>(x.layer) * g.moe_num_experts + x.expert_id;
         expert_names[static_cast<size_t>(idx)] = expert_buffer_name(x.layer, x.is_mtp, x.expert_id);
@@ -1365,7 +1651,7 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     store->_geometry = g;
     store->_format = config.format;
     store->_expert_layout = layout;
-          store->_has_mtp = include_mtp;
+    store->_has_mtp = include_mtp;
     store->_total_experts = total_experts;
     store->_experts_per_layer = g.moe_num_experts;
     store->_expert_names = std::move(expert_names);
@@ -1457,6 +1743,25 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     {
         return s;
     }
+    // W7: resolve expert_index -> manager buffer_index once for the whole
+    // schedule so record_router_hits can batch index-based importance updates
+    // without per-expert name formatting or hashing.
+    _expert_buffer_indices.assign(static_cast<size_t>(_total_experts), UINT32_MAX);
+    for (uint64_t idx = 0u; idx < _total_experts; ++idx)
+    {
+        const auto& name = _expert_names[static_cast<size_t>(idx)];
+        if (name.empty()) { continue; }
+        auto info = _manager.buffer_info(name);
+        if (!info.ok())
+        {
+            return Status::error(
+                StatusCode::internal_error,
+                "scheduled expert buffer is missing from the manager",
+                name
+            );
+        }
+        _expert_buffer_indices[static_cast<size_t>(idx)] = info.value->buffer_index;
+    }
     // Wave size: the number of experts that can be simultaneously resident.
     // Sub-page-packed formats conservatively assume one page per expert (a
     // scattered wave may touch one bin per expert).
@@ -1531,6 +1836,10 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
     // has to be pushed to the manager.
     luisa::vector_resize(_expert_importance_last, static_cast<size_t>(_total_experts));
     std::fill(_expert_importance_last.begin(), _expert_importance_last.end(), 1.0f);
+    _importance_update_indices.clear();
+    _importance_update_indices.reserve(static_cast<size_t>(_experts_per_layer));
+    _importance_update_values.clear();
+    _importance_update_values.reserve(static_cast<size_t>(_experts_per_layer));
 }
 
 [[nodiscard]] const luisa::string& Qwen4WeightStore::expert_name(uint32_t layer, bool is_mtp, uint32_t expert_id) const noexcept
@@ -1685,6 +1994,19 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
     {
         if (id < _experts_per_layer) { _hit_stamp[id] = epoch; }
     }
+    const bool have_index_map = _expert_buffer_indices.size() == static_cast<size_t>(_total_experts);
+    if (!have_index_map) [[unlikely]]
+    {
+        return Status::error(
+            StatusCode::internal_error,
+            "expert importance index map was not built at schedule time",
+            "expert_buffer_indices"
+        );
+    }
+    auto& update_indices = _importance_update_indices;
+    auto& update_values  = _importance_update_values;
+    update_indices.clear();
+    update_values.clear();
     for (uint32_t e = 0u; e < _experts_per_layer; ++e)
     {
         const bool hit = _hit_stamp[e] == epoch;
@@ -1694,7 +2016,25 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
         auto &last = _expert_importance_last[static_cast<size_t>(base + e)];
         if (importance == last) { continue; }// the manager already holds this score
         last = importance;
-        if (auto s = _manager.set_importance(expert_name(layer, is_mtp, e), importance); !s.ok())
+        const uint32_t buffer_index = _expert_buffer_indices[static_cast<size_t>(base + e)];
+        if (buffer_index == UINT32_MAX) [[unlikely]]
+        {
+            return Status::error(
+                StatusCode::internal_error,
+                "expert buffer index is missing for the router hit layer",
+                "expert_buffer_indices"
+            );
+        }
+        update_indices.emplace_back(buffer_index);
+        update_values.emplace_back(importance);
+    }
+    if (!update_indices.empty())
+    {
+        if (auto s = _manager.set_importance_by_index(
+                luisa::span<const uint32_t>{ update_indices },
+                luisa::span<const float>{ update_values }
+            );
+            !s.ok())
         {
             return s;
         }

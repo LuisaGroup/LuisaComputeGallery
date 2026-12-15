@@ -80,6 +80,9 @@ void print_usage(const char* argv0)
         "  --ple-format <f>           bf16 (default) | q8_0 | q5_1 | iq4_nl\n"
         "  --vram-budget <MiB>        0 = auto (2 GiB mock / 8 GiB real)\n"
         "  --no-offload               every routed expert persistent (fail-closed OOM)\n"
+        "  --no-parallel-repack       pack expert matrices serially (A/B; default parallel)\n"
+        "  --host-cache-mib <MiB>     reusable factory host-block pool cap (default 256, 0 off)\n"
+        "  --prefetch-on-create       eager pre-upload of pre-allocated experts (default off)\n"
         "  --max-context <N>          default 128 (mock) / 2048 (real)\n"
         "\n"
         "MTP speculative decoding (Plan 04B; default off, Rule 3):\n"
@@ -134,6 +137,9 @@ struct Cli {
     uint32_t draft_depth{3u};
     uint64_t vram_budget_mib{0u};
     bool no_offload{false};
+    bool parallel_repack{true};
+    uint64_t host_cache_mib{256u};
+    bool prefetch_on_create{false};
     uint32_t max_context{0u}; // 0 = default (128 mock / 2048 real)
     Qwen4ReasoningEffort effort{Qwen4ReasoningEffort::high};
     luisa::string prompt{"Hello Qwen4!"};
@@ -217,6 +223,23 @@ struct Cli {
         else if (arg == "--no-offload")
         {
             cli.no_offload = true;
+        }
+        else if (arg == "--no-parallel-repack")
+        {
+            cli.parallel_repack = false;
+        }
+        else if (arg == "--host-cache-mib")
+        {
+            const char *v = next("--host-cache-mib");
+            if (v == nullptr || !parse_u64(v, cli.host_cache_mib))
+            {
+                std::fprintf(stderr, "invalid --host-cache-mib (MiB)\n");
+                return false;
+            }
+        }
+        else if (arg == "--prefetch-on-create")
+        {
+            cli.prefetch_on_create = true;
         }
         else if (arg == "--model")
         {
@@ -585,6 +608,9 @@ struct Cli {
     info.options.weights.max_reserved_bytes =
         cli.vram_budget_mib != 0u ? cli.vram_budget_mib * 1024ull * 1024ull : (is_mock ? 2ull : 8ull) * 1024ull * 1024ull * 1024ull;
     info.options.weights.disable_offload = cli.no_offload;
+    info.options.weights.parallel_expert_repack = cli.parallel_repack;
+    info.options.weights.host_cache_bytes = cli.host_cache_mib * 1024ull * 1024ull;
+    info.options.weights.prefetch_on_create = cli.prefetch_on_create;
     info.options.ngram.mode = cli.ngram_mode;
     info.options.ngram.ple_format = cli.ple_format;
     info.options.enable_mtp = cli.mtp;

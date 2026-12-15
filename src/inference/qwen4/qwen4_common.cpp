@@ -498,6 +498,10 @@ namespace
     {
         return bad("w4_group");
     }
+    if (host_cache_bytes > (1ull << 40))
+    {
+        return bad("host_cache_bytes");
+    }
     return Status::success();
 }
 
