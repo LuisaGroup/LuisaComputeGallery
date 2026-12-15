@@ -76,6 +76,7 @@ struct Cli
     luisa::string prompt{"Hello Inkling!"};
     uint32_t prompt_tokens{128u};
     uint32_t max_tokens{16u};
+    uint32_t runs{1u};
     Inkling2ReasoningEffort effort{Inkling2ReasoningEffort::high};
     luisa::inference::QwenSampleOptions sample{};
     Inkling2BenchTimingMode bench_mode{Inkling2BenchTimingMode::async_phase};
@@ -123,6 +124,8 @@ void print_usage(const char *argv0)
         "  --prompt <text>            default \"Hello Inkling!\"\n"
         "  --prompt-tokens <N>        synthetic prompt length for --mock-perf (default 128)\n"
         "  --max-tokens <N>           default 16\n"
+        "  --runs <N>                 consecutive prefill+decode runs on one engine\n"
+        "                             instance, resetting KV/conv between runs (>=1, default 1)\n"
         "  --reasoning-effort <e>     none|minimal|low|medium|high(default)|xhigh|max\n"
         "  --temperature <f>          default 0.0 (greedy)\n"
         "  --top-k <N>                default 20\n"
@@ -318,6 +321,14 @@ void print_modes()
         {
             if (!parse_u32(next(i), cli.max_tokens)) { return false; }
         }
+        else if (arg == "--runs")
+        {
+            if (!parse_u32(next(i), cli.runs) || cli.runs < 1u)
+            {
+                std::fprintf(stderr, "--runs must be a whole number >= 1\n");
+                return false;
+            }
+        }
         else if (arg == "--reasoning-effort")
         {
             const char *value = next(i);
@@ -505,53 +516,81 @@ int report(const Status &status, const char *what);
     }
     std::printf("prompt: \"%s\" (%zu tokens)\n", escape_text(cli.prompt).c_str(),
                 prompt_ids.value->size());
-    if (auto s = engine.reset(); !s.ok()) { return report(s, "engine reset"); }
-    // Inject the prompt context (synthetic taps per token).
-    luisa::vector<float> features;
+    // Inject the prompt context (synthetic taps per token). Computed once
+    // before the run loop so host feature generation is not timed in inject.
+    luisa::vector<float> prompt_features;
     if (auto s = dspark_synthetic_features(*prompt_ids.value, g.num_taps(), g.hidden,
-                                           0x99AABBCCDDEEFF00ull, features);
+                                           0x99AABBCCDDEEFF00ull, prompt_features);
         !s.ok())
     {
         return report(s, "synthetic features");
     }
-    const double prefill_begin = clock_now_ms();
-    if (auto s = engine.inject(features, static_cast<uint32_t>(prompt_ids.value->size())); !s.ok())
-    {
-        return report(s, "inject");
-    }
-    const double prefill_ms = clock_now_ms() - prefill_begin;
-    // Generation: each step drafts a block from the current anchor and commits
-    // the anchor-slot base-logit greedy pick (the drafter's bonus token).
-    luisa::vector<uint32_t> output;
+    luisa::vector<float> features;
     luisa::vector<float> logits;
     luisa::vector<uint32_t> drafted;
-    uint32_t anchor = prompt_ids.value->back();
-    const double decode_begin = clock_now_ms();
-    uint64_t step = 0u;
-    while (output.size() < cli.max_tokens)
+    luisa::vector<uint32_t> output;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    for (uint32_t run = 0u; run < cli.runs; ++run)
     {
-        if (auto s = engine.draft_block(anchor, cli.draft_n, drafted, nullptr); !s.ok())
-        {
-            return report(s, "draft_block");
-        }
-        if (auto s = engine.anchor_logits(logits); !s.ok()) { return report(s, "anchor_logits"); }
-        auto next = luisa::inference::qwen_sample(logits, cli.sample, step++);
-        if (!next.ok()) { return report(next.status, "sample"); }
-        output.push_back(*next.value);
-        if (tokenizer.is_stop_token(*next.value)) { break; }
-        // Commit the new token: inject its (synthetic) tap block.
-        const uint32_t token = *next.value;
-        if (auto s = dspark_synthetic_features(luisa::span<const uint32_t>{&token, 1u},
-                                               g.num_taps(), g.hidden,
-                                               0x99AABBCCDDEEFF00ull, features);
+        if (auto s = engine.reset(); !s.ok()) { return report(s, "engine reset"); }
+        const double prefill_begin = clock_now_ms();
+        if (auto s = engine.inject(prompt_features,
+                                   static_cast<uint32_t>(prompt_ids.value->size()));
             !s.ok())
         {
-            return report(s, "synthetic features");
+            return report(s, "inject");
         }
-        if (auto s = engine.inject(features, 1u); !s.ok()) { return report(s, "inject"); }
-        anchor = token;
+        prefill_ms = clock_now_ms() - prefill_begin;
+        // Generation: each step drafts a block from the current anchor and commits
+        // the anchor-slot base-logit greedy pick (the drafter's bonus token).
+        output.clear();
+        drafted.clear();
+        uint32_t anchor = prompt_ids.value->back();
+        const double decode_begin = clock_now_ms();
+        uint64_t step = 0u;
+        while (output.size() < cli.max_tokens)
+        {
+            if (auto s = engine.draft_block(anchor, cli.draft_n, drafted, nullptr); !s.ok())
+            {
+                return report(s, "draft_block");
+            }
+            if (auto s = engine.anchor_logits(logits); !s.ok()) { return report(s, "anchor_logits"); }
+            auto next = luisa::inference::qwen_sample(logits, cli.sample, step++);
+            if (!next.ok()) { return report(next.status, "sample"); }
+            output.push_back(*next.value);
+            if (tokenizer.is_stop_token(*next.value)) { break; }
+            // Commit the new token: inject its (synthetic) tap block.
+            const uint32_t token = *next.value;
+            if (auto s = dspark_synthetic_features(luisa::span<const uint32_t>{&token, 1u},
+                                                   g.num_taps(), g.hidden,
+                                                   0x99AABBCCDDEEFF00ull, features);
+                !s.ok())
+            {
+                return report(s, "synthetic features");
+            }
+            if (auto s = engine.inject(features, 1u); !s.ok()) { return report(s, "inject"); }
+            anchor = token;
+        }
+        decode_ms = clock_now_ms() - decode_begin;
+        if (cli.runs > 1u)
+        {
+            const bool warmup = run + 1u < cli.runs;
+            const size_t prompt_count = prompt_ids.value->size();
+            std::printf("run %u/%u [%s]: inject=%zu tok in %.2f ms (%.1f tok/s) | "
+                        "decode=%zu tok in %.2f ms (%.1f tok/s, %u-pos blocks)\n",
+                        run + 1u, cli.runs, warmup ? "warmup" : "measured",
+                        prompt_count, prefill_ms,
+                        prefill_ms > 0.0
+                            ? 1000.0 * static_cast<double>(prompt_count) / prefill_ms
+                            : 0.0,
+                        output.size(), decode_ms,
+                        decode_ms > 0.0
+                            ? 1000.0 * static_cast<double>(output.size()) / decode_ms
+                            : 0.0,
+                        cli.draft_n);
+        }
     }
-    const double decode_ms = clock_now_ms() - decode_begin;
     luisa::string ids;
     for (size_t i = 0u; i < output.size(); ++i)
     {
@@ -814,39 +853,9 @@ int report(const Status &status, const char *what)
     }
     std::printf("prompt: \"%s\" (%zu tokens)\n", escape_text(cli.prompt).c_str(),
                 prompt_ids.size());
-    if (auto s = engine.reset(); !s.ok()) { return report(s, "engine reset"); }
-    if (auto s = drafter.reset(); !s.ok()) { return report(s, "drafter reset"); }
-    // ---- target prefill + drafter context inject ----------------------------
-    luisa::vector<float> logits;
-    const double prefill_begin = clock_now_ms();
-    if (auto s = engine.prefill(prompt_ids, &logits); !s.ok()) { return report(s, "prefill"); }
-    const double prefill_ms = clock_now_ms() - prefill_begin;
-    luisa::vector<float> features;
-    if (auto s = engine.read_taps(0u, static_cast<uint32_t>(prompt_ids.size()), features); !s.ok())
-    {
-        return report(s, "read_taps");
-    }
-    const double inject_begin = clock_now_ms();
-    if (auto s = drafter.inject(features, static_cast<uint32_t>(prompt_ids.size())); !s.ok())
-    {
-        return report(s, "drafter inject");
-    }
-    const double inject_ms = clock_now_ms() - inject_begin;
-    // ---- greedy speculative decode / verify ---------------------------------
-    // DSpark anchor contract: after prefill + inject(prompt), `drafter` holds
-    // context positions [0, P), and `logits` predicts position P. Sample the
-    // first target token `t_0` as `anchor` (belonging at position P, not yet
-    // fed to engine/drafter). Each speculative round drafts positions
-    // [pos+1 .. pos+B-1] from `anchor` at `pos`, then feeds `anchor` into the
-    // target and verifies the drafted tokens in order (plus a bonus token when
-    // all B-1 drafts match).
     luisa::vector<uint32_t> output;
     luisa::vector<uint32_t> drafted;
     luisa::vector<float> tap_one;
-    uint32_t anchor = 0u;
-    uint64_t step = 0u;
-    uint64_t total_drafted = 0u;
-    uint64_t total_accepted = 0u;
     const bool greedy = cli.sample.temperature <= 0.0f;
     const auto feed_last_taps = [&]() -> Status {
         const uint32_t pos = engine.position();
@@ -854,79 +863,158 @@ int report(const Status &status, const char *what)
         if (auto s = engine.read_taps(pos - 1u, 1u, tap_one); !s.ok()) { return s; }
         return drafter.inject(tap_one, 1u);
     };
-    const double decode_begin = clock_now_ms();
-    if (cli.max_tokens > 0u)
+    luisa::vector<float> logits;
+    uint64_t total_drafted = 0u;
+    uint64_t total_accepted = 0u;
+    double prefill_ms = 0.0;
+    double inject_ms = 0.0;
+    double decode_ms = 0.0;
+    for (uint32_t run = 0u; run < cli.runs; ++run)
     {
-        auto first = engine.sample_next_token(logits, cli.sample, step++);
-        if (!first.ok()) { return report(first.status, "sample"); }
-        output.push_back(*first.value);
-        anchor = *first.value;
-    }
-    while (output.size() < cli.max_tokens)
-    {
-        if (!output.empty() && tokenizer.is_stop_token(output.back())) { break; }
-        if (!greedy || cli.draft_n < 2u)
+        if (auto s = engine.reset(); !s.ok()) { return report(s, "engine reset"); }
+        if (auto s = drafter.reset(); !s.ok()) { return report(s, "drafter reset"); }
+        (void)engine.memory_snapshot();
+        const auto before = engine.info();
+        // ---- target prefill + drafter context inject ------------------------
+        const double prefill_begin = clock_now_ms();
+        if (auto s = engine.prefill(prompt_ids, &logits); !s.ok()) { return report(s, "prefill"); }
+        prefill_ms = clock_now_ms() - prefill_begin;
+        luisa::vector<float> features;
+        if (auto s = engine.read_taps(0u, static_cast<uint32_t>(prompt_ids.size()), features);
+            !s.ok())
         {
+            return report(s, "read_taps");
+        }
+        const double inject_begin = clock_now_ms();
+        if (auto s = drafter.inject(features, static_cast<uint32_t>(prompt_ids.size())); !s.ok())
+        {
+            return report(s, "drafter inject");
+        }
+        inject_ms = clock_now_ms() - inject_begin;
+        // ---- greedy speculative decode / verify -----------------------------
+        // DSpark anchor contract: after prefill + inject(prompt), `drafter` holds
+        // context positions [0, P), and `logits` predicts position P. Sample the
+        // first target token `t_0` as `anchor` (belonging at position P, not yet
+        // fed to engine/drafter). Each speculative round drafts positions
+        // [pos+1 .. pos+B-1] from `anchor` at `pos`, then feeds `anchor` into the
+        // target and verifies the drafted tokens in order (plus a bonus token when
+        // all B-1 drafts match).
+        output.clear();
+        drafted.clear();
+        uint32_t anchor = 0u;
+        uint64_t step = 0u;
+        total_drafted = 0u;
+        total_accepted = 0u;
+        const double decode_begin = clock_now_ms();
+        if (cli.max_tokens > 0u)
+        {
+            auto first = engine.sample_next_token(logits, cli.sample, step++);
+            if (!first.ok()) { return report(first.status, "sample"); }
+            output.push_back(*first.value);
+            anchor = *first.value;
+        }
+        while (output.size() < cli.max_tokens)
+        {
+            if (!output.empty() && tokenizer.is_stop_token(output.back())) { break; }
+            if (!greedy || cli.draft_n < 2u)
+            {
+                if (auto s = engine.decode(anchor, &logits); !s.ok())
+                {
+                    return report(s, "decode");
+                }
+                if (auto s = feed_last_taps(); !s.ok()) { return report(s, "drafter inject"); }
+                auto next = engine.sample_next_token(logits, cli.sample, step++);
+                if (!next.ok()) { return report(next.status, "sample"); }
+                output.push_back(*next.value);
+                anchor = *next.value;
+                continue;
+            }
+            if (auto s = drafter.draft_block(anchor, cli.draft_n, drafted, nullptr); !s.ok())
+            {
+                return report(s, "draft_block");
+            }
             if (auto s = engine.decode(anchor, &logits); !s.ok())
             {
                 return report(s, "decode");
             }
             if (auto s = feed_last_taps(); !s.ok()) { return report(s, "drafter inject"); }
-            auto next = engine.sample_next_token(logits, cli.sample, step++);
-            if (!next.ok()) { return report(next.status, "sample"); }
-            output.push_back(*next.value);
-            anchor = *next.value;
-            continue;
-        }
-        if (auto s = drafter.draft_block(anchor, cli.draft_n, drafted, nullptr); !s.ok())
-        {
-            return report(s, "draft_block");
-        }
-        if (auto s = engine.decode(anchor, &logits); !s.ok())
-        {
-            return report(s, "decode");
-        }
-        if (auto s = feed_last_taps(); !s.ok()) { return report(s, "drafter inject"); }
-        bool rejected = false;
-        uint32_t accepted_in_block = 0u;
-        for (uint32_t i = 0u; i < drafted.size() && output.size() < cli.max_tokens; ++i)
-        {
-            auto next = engine.sample_next_token(logits, cli.sample, step++);
-            if (!next.ok()) { return report(next.status, "sample"); }
-            const uint32_t target_tok = *next.value;
-            ++total_drafted;
-            output.push_back(target_tok);
-            anchor = target_tok;
-            if (drafted[i] == target_tok)
+            bool rejected = false;
+            uint32_t accepted_in_block = 0u;
+            for (uint32_t i = 0u; i < drafted.size() && output.size() < cli.max_tokens; ++i)
             {
-                ++total_accepted;
-                ++accepted_in_block;
-                if (tokenizer.is_stop_token(target_tok) || output.size() >= cli.max_tokens)
+                auto next = engine.sample_next_token(logits, cli.sample, step++);
+                if (!next.ok()) { return report(next.status, "sample"); }
+                const uint32_t target_tok = *next.value;
+                ++total_drafted;
+                output.push_back(target_tok);
+                anchor = target_tok;
+                if (drafted[i] == target_tok)
                 {
+                    ++total_accepted;
+                    ++accepted_in_block;
+                    if (tokenizer.is_stop_token(target_tok) || output.size() >= cli.max_tokens)
+                    {
+                        break;
+                    }
+                    if (auto s = engine.decode(target_tok, &logits); !s.ok())
+                    {
+                        return report(s, "decode");
+                    }
+                    if (auto s = feed_last_taps(); !s.ok()) { return report(s, "drafter inject"); }
+                }
+                else
+                {
+                    rejected = true;
                     break;
                 }
-                if (auto s = engine.decode(target_tok, &logits); !s.ok())
-                {
-                    return report(s, "decode");
-                }
-                if (auto s = feed_last_taps(); !s.ok()) { return report(s, "drafter inject"); }
             }
-            else
+            if (!rejected && accepted_in_block == drafted.size() &&
+                output.size() < cli.max_tokens && !tokenizer.is_stop_token(output.back()))
             {
-                rejected = true;
-                break;
+                auto bonus = engine.sample_next_token(logits, cli.sample, step++);
+                if (!bonus.ok()) { return report(bonus.status, "sample"); }
+                output.push_back(*bonus.value);
+                anchor = *bonus.value;
             }
         }
-        if (!rejected && accepted_in_block == drafted.size() && output.size() < cli.max_tokens &&
-            !tokenizer.is_stop_token(output.back()))
+        decode_ms = clock_now_ms() - decode_begin;
+        (void)engine.memory_snapshot();
+        const auto after = engine.info();
+        if (cli.runs > 1u)
         {
-            auto bonus = engine.sample_next_token(logits, cli.sample, step++);
-            if (!bonus.ok()) { return report(bonus.status, "sample"); }
-            output.push_back(*bonus.value);
-            anchor = *bonus.value;
+            const bool warmup = run + 1u < cli.runs;
+            const uint64_t run_hits = after.cache_hits - before.cache_hits;
+            const uint64_t run_misses = after.cache_misses - before.cache_misses;
+            const uint64_t run_evictions = after.evictions - before.evictions;
+            const uint64_t run_upload_bytes = after.upload_bytes - before.upload_bytes;
+            const uint64_t run_reloads = after.reload_count - before.reload_count;
+            const uint64_t run_requests = run_hits + run_misses;
+            const double run_hit_rate = run_requests > 0u
+                                            ? 100.0 * static_cast<double>(run_hits) /
+                                                  static_cast<double>(run_requests)
+                                            : 0.0;
+            std::printf("run %u/%u [%s]: prefill=%zu tok in %.2f ms (%.1f tok/s) inject=%.2f ms | "
+                        "decode=%zu tok in %.2f ms (%.1f tok/s, accepted=%llu/%llu) | "
+                        "moe_delta: hits=%llu misses=%llu evictions=%llu hit_rate=%.1f%% "
+                        "uploaded=%.2f MiB reloads=%llu\n",
+                        run + 1u, cli.runs, warmup ? "warmup" : "measured", prompt_ids.size(),
+                        prefill_ms,
+                        prefill_ms > 0.0
+                            ? 1000.0 * static_cast<double>(prompt_ids.size()) / prefill_ms
+                            : 0.0,
+                        inject_ms, output.size(), decode_ms,
+                        decode_ms > 0.0
+                            ? 1000.0 * static_cast<double>(output.size()) / decode_ms
+                            : 0.0,
+                        static_cast<unsigned long long>(total_accepted),
+                        static_cast<unsigned long long>(total_drafted),
+                        static_cast<unsigned long long>(run_hits),
+                        static_cast<unsigned long long>(run_misses),
+                        static_cast<unsigned long long>(run_evictions), run_hit_rate,
+                        run_upload_bytes / 1048576.0,
+                        static_cast<unsigned long long>(run_reloads));
         }
     }
-    const double decode_ms = clock_now_ms() - decode_begin;
     // ---- report -------------------------------------------------------------
     luisa::string ids;
     for (size_t i = 0u; i < output.size(); ++i)
@@ -1175,27 +1263,71 @@ int report(const Status &status, const char *what)
         return 2;
     }
     // ---- generation ---------------------------------------------------------
-    if (auto s = engine.reset(); !s.ok()) { return report(s, "engine reset"); }
     luisa::vector<float> logits;
     luisa::Clock generation_clock;
-    generation_clock.tic();
-    const double prefill_begin = clock_now_ms();
-    if (auto s = engine.prefill(prompt_ids, &logits); !s.ok()) { return report(s, "prefill"); }
-    const double prefill_ms = clock_now_ms() - prefill_begin;
     luisa::vector<uint32_t> output;
-    auto next = engine.sample_next_token(logits, cli.sample, 0u);
-    if (!next.ok()) { return report(next.status, "sample"); }
-    output.push_back(*next.value);
-    uint64_t step = 1u;
-    const double decode_begin = clock_now_ms();
-    while (output.size() < cli.max_tokens && !tokenizer->is_stop_token(output.back()))
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    generation_clock.tic();
+    for (uint32_t run = 0u; run < cli.runs; ++run)
     {
-        if (auto s = engine.decode(output.back(), &logits); !s.ok()) { return report(s, "decode"); }
-        auto token = engine.sample_next_token(logits, cli.sample, step++);
-        if (!token.ok()) { return report(token.status, "sample"); }
-        output.push_back(*token.value);
+        if (auto s = engine.reset(); !s.ok()) { return report(s, "engine reset"); }
+        (void)engine.memory_snapshot();
+        const auto before = engine.info();
+        const double prefill_begin = clock_now_ms();
+        if (auto s = engine.prefill(prompt_ids, &logits); !s.ok()) { return report(s, "prefill"); }
+        prefill_ms = clock_now_ms() - prefill_begin;
+        output.clear();
+        auto next = engine.sample_next_token(logits, cli.sample, 0u);
+        if (!next.ok()) { return report(next.status, "sample"); }
+        output.push_back(*next.value);
+        uint64_t step = 1u;
+        const double decode_begin = clock_now_ms();
+        while (output.size() < cli.max_tokens && !tokenizer->is_stop_token(output.back()))
+        {
+            if (auto s = engine.decode(output.back(), &logits); !s.ok()) { return report(s, "decode"); }
+            auto token = engine.sample_next_token(logits, cli.sample, step++);
+            if (!token.ok()) { return report(token.status, "sample"); }
+            output.push_back(*token.value);
+        }
+        decode_ms = clock_now_ms() - decode_begin;
+        (void)engine.memory_snapshot();
+        const auto after = engine.info();
+        if (cli.runs > 1u)
+        {
+            const bool warmup = run + 1u < cli.runs;
+            const uint64_t run_hits = after.cache_hits - before.cache_hits;
+            const uint64_t run_misses = after.cache_misses - before.cache_misses;
+            const uint64_t run_evictions = after.evictions - before.evictions;
+            const uint64_t run_upload_bytes = after.upload_bytes - before.upload_bytes;
+            const uint64_t run_reloads = after.reload_count - before.reload_count;
+            const uint64_t run_requests = run_hits + run_misses;
+            const double run_hit_rate = run_requests > 0u
+                                            ? 100.0 * static_cast<double>(run_hits) /
+                                                  static_cast<double>(run_requests)
+                                            : 0.0;
+            const uint32_t run_decoded_tokens =
+                output.empty() ? 0u : static_cast<uint32_t>(output.size() - 1u);
+            std::printf("run %u/%u [%s]: prefill=%zu tok in %.2f ms (%.1f tok/s) | "
+                        "decode=%u tok in %.2f ms (%.1f tok/s) | moe_delta: hits=%llu "
+                        "misses=%llu evictions=%llu hit_rate=%.1f%% uploaded=%.2f MiB "
+                        "reloads=%llu\n",
+                        run + 1u, cli.runs, warmup ? "warmup" : "measured",
+                        prompt_ids.size(), prefill_ms,
+                        prefill_ms > 0.0
+                            ? 1000.0 * static_cast<double>(prompt_ids.size()) / prefill_ms
+                            : 0.0,
+                        run_decoded_tokens, decode_ms,
+                        decode_ms > 0.0 && run_decoded_tokens > 0u
+                            ? 1000.0 * static_cast<double>(run_decoded_tokens) / decode_ms
+                            : 0.0,
+                        static_cast<unsigned long long>(run_hits),
+                        static_cast<unsigned long long>(run_misses),
+                        static_cast<unsigned long long>(run_evictions), run_hit_rate,
+                        run_upload_bytes / 1048576.0,
+                        static_cast<unsigned long long>(run_reloads));
+        }
     }
-    const double decode_ms = clock_now_ms() - decode_begin;
     generation_clock.toc();
     // ---- report -------------------------------------------------------------
     luisa::string ids;
