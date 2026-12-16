@@ -76,6 +76,8 @@ endfunction()
 # GROUP <solution-group> IDE folder (mirrors xmake's set_group)
 # CXX_STANDARD <cxxNN> optional per-target C++ standard
 # SOURCES <files...> (globs allowed, resolved with CONFIGURE_DEPENDS)
+# QT_SOURCES <files...> compiled and linked against Qt 6 Widgets only when Qt 6 was
+#                found; the target then also gets LUISA_COMPOSITING_QT
 # EXCLUDE_SOURCES <files...> sources dropped again from the SOURCES globs
 # HEADERS <files...>
 # DEPS <xmake-target-names...> mapped to CMake targets
@@ -104,7 +106,7 @@ function(gallery_target name)
     cmake_parse_arguments(GT
             "GUI_DEP;MIRROR_AS_TEST;NO_HEADLESS_TEST;HEADLESS"
             "KIND;GROUP;CXX_STANDARD"
-            "SOURCES;EXCLUDE_SOURCES;HEADERS;DEPS;PUBLIC_DEPS;INCLUDES;PUBLIC_INCLUDES;DEFINES;PUBLIC_DEFINES;COND_DEFINES;PUBLIC_COND_DEFINES;LIBS;REQUIRES;REQUIRES_ANY;REQUIRES_TARGET;EMBED_DAT;EMBED_DAT_BASE;HEADLESS_ARGS;SKIP_BACKENDS"
+            "SOURCES;QT_SOURCES;EXCLUDE_SOURCES;HEADERS;DEPS;PUBLIC_DEPS;INCLUDES;PUBLIC_INCLUDES;DEFINES;PUBLIC_DEFINES;COND_DEFINES;PUBLIC_COND_DEFINES;LIBS;REQUIRES;REQUIRES_ANY;REQUIRES_TARGET;EMBED_DAT;EMBED_DAT_BASE;HEADLESS_ARGS;SKIP_BACKENDS"
             ${ARGN})
 
     # --- conditions --------------------------------------------------------
@@ -217,6 +219,23 @@ function(gallery_target name)
             add_library(${_variant} ${_kind} ${_sources})
         endif ()
         target_link_libraries(${_variant} PRIVATE luisa::compute)
+        if (GT_QT_SOURCES AND TARGET Qt6::Widgets)
+            foreach (_qt_src IN LISTS GT_QT_SOURCES)
+                target_sources(${_variant} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/${_qt_src}")
+            endforeach ()
+            target_link_libraries(${_variant} PRIVATE Qt6::Widgets Qt6::Gui Qt6::Core)
+            target_compile_definitions(${_variant} PRIVATE LUISA_COMPOSITING_QT QT_NO_KEYWORDS)
+            if (WIN32)
+                # Qt's DLLs and platform plugin next to the binary, so it starts from any shell.
+                add_custom_command(TARGET ${_variant} POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:Qt6::Core> $<TARGET_FILE:Qt6::Gui> $<TARGET_FILE:Qt6::Widgets>
+                        $<TARGET_FILE_DIR:${_variant}>
+                        COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:${_variant}>/platforms
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:Qt6::QWindowsIntegrationPlugin> $<TARGET_FILE_DIR:${_variant}>/platforms)
+            endif ()
+        endif ()
         if (GT_CXX_STANDARD)
             string(REGEX REPLACE "^cxx" "" _cxx_standard "${GT_CXX_STANDARD}")
             set_target_properties(${_variant} PROPERTIES CXX_STANDARD "${_cxx_standard}" CXX_STANDARD_REQUIRED ON)

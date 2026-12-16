@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "output": "merge",
+  "nodes": [
+    {
+      "id": "background",
+      "type": "Read",
+      "position": [
+        0,
+        0
+      ],
+      "params": {
+        "path": "inputs/background.png"
+      }
+    },
+    {
+      "id": "foreground",
+      "type": "Read",
+      "position": [
+        230,
+        0
+      ],
+      "params": {
+        "path": "inputs/foreground.png"
+      }
+    },
+    {
+      "id": "grade",
+      "type": "Grade",
+      "position": [
+        230,
+        120
+      ],
+      "params": {
+        "gain": [
+          0.75,
+          1.05,
+          1.5
+        ],
+        "exposure": 0.35,
+        "saturation": 1.15
+      },
+      "inputs": {
+        "in": "foreground"
+      }
+    },
+    {
+      "id": "merge",
+      "type": "Merge",
+      "position": [
+        115,
+        250
+      ],
+      "params": {
+        "operation": "Over"
+      },
+      "inputs": {
+        "background": "background",
+        "foreground": "grade"
+      }
+    }
+  ]
+}

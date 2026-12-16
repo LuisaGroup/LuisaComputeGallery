@@ -118,6 +118,8 @@ def emit_xmake_target(target: dict) -> str:
         opts["objcopy"] = target["objcopy"]
     if target.get("cxx_standard"):
         opts["cxx_standard"] = target["cxx_standard"]
+    if target.get("qt_sources"):
+        opts["qt_sources"] = target["qt_sources"]
 
     lines = [f'gallery_example("{target["name"]}", {lua_value(opts)})']
     note = target.get("notes")
@@ -144,6 +146,8 @@ def emit_cmake_target(target: dict) -> str:
     lines.append("    SOURCES " + " ".join(f'"{s}"' for s in sources))
     if headers:
         lines.append("    HEADERS " + " ".join(f'"{h}"' for h in headers))
+    if target.get("qt_sources"):
+        lines.append("    QT_SOURCES " + " ".join(f'"{s}"' for s in target["qt_sources"]))
     if target.get("exclude_sources"):
         lines.append("    EXCLUDE_SOURCES " + " ".join(f'"{s}"' for s in target["exclude_sources"]))
     deps = [d for d in target.get("deps") or [] if d != "lc-backends-dummy"]
