@@ -3,6 +3,75 @@
   "note": "Targets currently built by LuisaCompute/examples/ (union of examples/xmake.lua + examples/CMakeLists.txt and the per-directory build files). 'sources' are relative to the group dir, which becomes src/<dir>/. Tokens: $LC = LuisaCompute root, $SRC = this repo's src/ root (the old examples/ root), $GROUP = src/<dir>. 'deps' list only EXTRA xmake targets beyond the per-target defaults (lc-runtime, lc-dsl, lc-vstl, stb-image, plus lc-gui when gui_dep/gui); lc-ast/lc-xir do not exist as xmake targets, so XIR-gated targets only carry the 'xir' condition key. 'requires' is AND-only: OR-conditions are spelled out in 'notes' (example_dstorage). ios_only targets intentionally have no 'sources' (their TUs are shared with the desktop examples and generated at configure time). 'mirror_as_test'==true means the CMake file passed MIRROR_AS_TEST, which also creates a test_<name> executable from the same sources.",
   "groups": [
     {
+      "dir": "compositing",
+      "targets": [
+        {
+          "name": "lc-compositing",
+          "kind": "static",
+          "sources": [
+            "src/compositor.cpp",
+            "src/graph.cpp",
+            "src/image_file.cpp"
+          ],
+          "public_includes": [
+            "$GROUP/include"
+          ],
+          "deps": [
+            "lc-yyjson"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false
+        },
+        {
+          "name": "example_luisa_compositing",
+          "kind": "binary",
+          "sources": [
+            "app/main.cpp"
+          ],
+          "qt_sources": [
+            "app/editor.cpp"
+          ],
+          "deps": [
+            "lc-compositing",
+            "lc-yyjson"
+          ],
+          "requires": [],
+          "mirror_as_test": false,
+          "gui_dep": false,
+          "headless_hint": "Evaluates the five demo graphs and compares each with its reference image; the Qt 6 editor window is built when Qt is found.",
+          "notes": "cmake: Qt 6 through find_package (CMAKE_PREFIX_PATH). The editor is wired up for cmake only.",
+          "headless": [
+            "--graph",
+            "$ROOT/src/compositing/demos/merge_over.json",
+            "--compare",
+            "$ROOT/src/compositing/demos/reference/merge_over.png",
+            "--graph",
+            "$ROOT/src/compositing/demos/procedural_stone.json",
+            "--compare",
+            "$ROOT/src/compositing/demos/reference/procedural_stone.png",
+            "--graph",
+            "$ROOT/src/compositing/demos/stmap_lens.json",
+            "--compare",
+            "$ROOT/src/compositing/demos/reference/stmap_lens.png",
+            "--graph",
+            "$ROOT/src/compositing/demos/soft_matte.json",
+            "--compare",
+            "$ROOT/src/compositing/demos/reference/soft_matte.png",
+            "--graph",
+            "$ROOT/src/compositing/demos/channel_shuffle.json",
+            "--compare",
+            "$ROOT/src/compositing/demos/reference/channel_shuffle.png"
+          ],
+          "headless_skip": {
+            "vk": "unvalidated",
+            "metal": "unvalidated",
+            "hip": "unvalidated"
+          }
+        }
+      ]
+    },
+    {
       "dir": "rendering",
       "targets": [
         {

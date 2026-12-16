@@ -41,19 +41,22 @@ or one whose feature only exists on some backends, says so in the same cell.
 | <a href="examples/example_fire_simulation.md"><img src="images/example_fire_simulation.jpg" width="220"></a> | <a href="examples/example_game_of_life.md"><img src="images/example_game_of_life.jpg" width="220"></a> | <a href="examples/example_mpm3d.md"><img src="images/example_mpm3d.jpg" width="220"></a> | <a href="examples/example_mpm88.md"><img src="images/example_mpm88.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
 | [example_fire_simulation](examples/example_fire_simulation.md) | [example_game_of_life](examples/example_game_of_life.md) | [example_mpm3d](examples/example_mpm3d.md) | [example_mpm88](examples/example_mpm88.md) |
-| <a href="examples/example_nbody_simulation.md"><img src="images/example_nbody_simulation.jpg" width="220"></a> | <a href="examples/example_wave_equation.md"><img src="images/example_wave_equation.jpg" width="220"></a> | <a href="examples/example_eulerian_grid.md"><img src="images/example_eulerian_grid.jpg" width="220"></a> | <a href="examples/example_imgui.md"><img src="images/example_imgui.jpg" width="220"></a> |
+| <a href="examples/example_nbody_simulation.md"><img src="images/example_nbody_simulation.jpg" width="220"></a> | <a href="examples/example_wave_equation.md"><img src="images/example_wave_equation.jpg" width="220"></a> | <a href="examples/example_imgui.md"><img src="images/example_imgui.jpg" width="220"></a> | <a href="examples/example_swapchain.md"><img src="images/example_swapchain.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
-| [example_nbody_simulation](examples/example_nbody_simulation.md) | [example_wave_equation](examples/example_wave_equation.md) | [example_eulerian_grid](examples/example_eulerian_grid.md) | [example_imgui](examples/example_imgui.md) |
-| <a href="examples/example_swapchain.md"><img src="images/example_swapchain.jpg" width="220"></a> | <a href="examples/example_swapchain_static.md"><img src="images/example_swapchain_static.jpg" width="220"></a> | <a href="examples/example_win_hdr.md"><img src="images/example_win_hdr.jpg" width="220"></a> | <a href="examples/example_image_process.md"><img src="images/example_image_process.jpg" width="220"></a> |
+| [example_nbody_simulation](examples/example_nbody_simulation.md) | [example_wave_equation](examples/example_wave_equation.md) | [example_imgui](examples/example_imgui.md) | [example_swapchain](examples/example_swapchain.md) |
+| <a href="examples/example_swapchain_static.md"><img src="images/example_swapchain_static.jpg" width="220"></a> | <a href="examples/example_win_hdr.md"><img src="images/example_win_hdr.jpg" width="220"></a> | <a href="examples/example_image_process.md"><img src="images/example_image_process.jpg" width="220"></a> | <a href="examples/example_procedural_tex.md"><img src="images/example_procedural_tex.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
-| [example_swapchain](examples/example_swapchain.md) | [example_swapchain_static](examples/example_swapchain_static.md) | [example_win_hdr](examples/example_win_hdr.md) | [example_image_process](examples/example_image_process.md) |
-| <a href="examples/example_procedural_tex.md"><img src="images/example_procedural_tex.jpg" width="220"></a> | <a href="examples/example_image_processing.md"><img src="images/example_image_processing.jpg" width="220"></a> | <a href="examples/example_coro_external_stage_neural_sdf.md"><img src="images/example_coro_external_stage_neural_sdf.jpg" width="220"></a> | <a href="examples/example_coro_on_demand_texture.md"><img src="images/example_coro_on_demand_texture.jpg" width="220"></a> |
+| [example_swapchain_static](examples/example_swapchain_static.md) | [example_win_hdr](examples/example_win_hdr.md) | [example_image_process](examples/example_image_process.md) | [example_procedural_tex](examples/example_procedural_tex.md) |
+| <a href="examples/example_image_processing.md"><img src="images/example_image_processing.jpg" width="220"></a> | <a href="examples/example_coro_external_stage_neural_sdf.md"><img src="images/example_coro_external_stage_neural_sdf.jpg" width="220"></a> | <a href="examples/example_coro_on_demand_texture.md"><img src="images/example_coro_on_demand_texture.jpg" width="220"></a> | <a href="examples/luisa_ntc_viewer.md"><img src="images/luisa_ntc_viewer.jpg" width="220"></a> |
 | :-: | :-: | :-: | :-: |
-| [example_procedural_tex](examples/example_procedural_tex.md) | [example_image_processing](examples/example_image_processing.md) | [example_coro_external_stage_neural_sdf](examples/example_coro_external_stage_neural_sdf.md) | [example_coro_on_demand_texture](examples/example_coro_on_demand_texture.md) |
-| <a href="examples/luisa_ntc_viewer.md"><img src="images/luisa_ntc_viewer.jpg" width="220"></a> |
-| :-: |
-| [luisa_ntc_viewer](examples/luisa_ntc_viewer.md) |
+| [example_image_processing](examples/example_image_processing.md) | [example_coro_external_stage_neural_sdf](examples/example_coro_external_stage_neural_sdf.md) | [example_coro_on_demand_texture](examples/example_coro_on_demand_texture.md) | [luisa_ntc_viewer](examples/luisa_ntc_viewer.md) |
 
+
+## compositing
+
+| Example | What it shows | Backends |
+|---|---|---|
+| [example_luisa_compositing](examples/example_luisa_compositing.md) | A node-based 2D compositor on LuisaCompute: an operator library, a JSON graph format with a GPU evaluator, a Qt 6 editor and a command line. | cuda, dx |
 
 ## rendering
 
@@ -209,6 +212,7 @@ or one whose feature only exists on some backends, says so in the same cell.
 
 | Group | Pages |
 |---|---|
+| compositing | 1 |
 | rendering | 20 |
 | simulation | 7 |
 | gui | 6 |
@@ -225,4 +229,4 @@ or one whose feature only exists on some backends, says so in the same cell.
 | inference/embedding_mm | 1 |
 | ocr | 2 |
 | ntc | 4 |
-| **total** | **70** |
+| **total** | **71** |

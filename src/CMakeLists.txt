@@ -4,6 +4,7 @@
 
 # Aggregator: every example group of src/.
 
+add_subdirectory(compositing)
 add_subdirectory(rendering)
 add_subdirectory(simulation)
 add_subdirectory(gui)

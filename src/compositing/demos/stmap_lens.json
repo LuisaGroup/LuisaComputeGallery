@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "output": "lens",
+  "nodes": [
+    {
+      "id": "chart",
+      "type": "Read",
+      "position": [
+        0,
+        0
+      ],
+      "params": {
+        "path": "inputs/chart.png"
+      }
+    },
+    {
+      "id": "map",
+      "type": "Read",
+      "position": [
+        230,
+        0
+      ],
+      "params": {
+        "path": "inputs/lens_stmap.exr"
+      }
+    },
+    {
+      "id": "lens",
+      "type": "STMap",
+      "position": [
+        115,
+        140
+      ],
+      "params": {},
+      "inputs": {
+        "in": "chart",
+        "map": "map"
+      }
+    }
+  ]
+}

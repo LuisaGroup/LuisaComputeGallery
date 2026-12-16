@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "output": "stone",
+  "nodes": [
+    {
+      "id": "noise",
+      "type": "FractalNoise",
+      "position": [
+        0,
+        0
+      ],
+      "params": {
+        "width": 640,
+        "height": 360,
+        "frequency": 4.0,
+        "octaves": 6,
+        "persistence": 0.58,
+        "seed": 7,
+        "noise": "Smooth"
+      }
+    },
+    {
+      "id": "cells",
+      "type": "CellularPattern",
+      "position": [
+        240,
+        0
+      ],
+      "params": {
+        "width": 640,
+        "height": 360,
+        "cells": 7.0,
+        "seed": 3,
+        "jitter": 0.95,
+        "pattern": "Edge Distance",
+        "amplitude": 3.2
+      }
+    },
+    {
+      "id": "veins",
+      "type": "NoiseWarp",
+      "position": [
+        240,
+        120
+      ],
+      "params": {
+        "strength": 58.0,
+        "frequency": 3.5,
+        "octaves": 5,
+        "persistence": 0.55,
+        "seed": 11,
+        "basis": "Simplex"
+      },
+      "inputs": {
+        "in": "cells"
+      }
+    },
+    {
+      "id": "texture",
+      "type": "Merge",
+      "position": [
+        120,
+        250
+      ],
+      "params": {
+        "operation": "Multiply"
+      },
+      "inputs": {
+        "background": "noise",
+        "foreground": "veins"
+      }
+    },
+    {
+      "id": "stone",
+      "type": "Grade",
+      "position": [
+        120,
+        370
+      ],
+      "params": {
+        "gain": [
+          1.28,
+          1.08,
+          0.88
+        ],
+        "offset": 0.025,
+        "exposure": 0.55,
+        "gamma": 1.25
+      },
+      "inputs": {
+        "in": "texture"
+      }
+    }
+  ]
+}
