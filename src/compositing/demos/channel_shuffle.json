@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "output": "copy",
+  "nodes": [
+    {
+      "id": "sphere",
+      "type": "Read",
+      "position": [
+        0,
+        0
+      ],
+      "params": {
+        "path": "inputs/foreground.png"
+      }
+    },
+    {
+      "id": "swap",
+      "type": "Shuffle",
+      "position": [
+        0,
+        130
+      ],
+      "params": {
+        "red": "Blue",
+        "green": "Red",
+        "blue": "Green",
+        "alpha": "Alpha"
+      },
+      "inputs": {
+        "in": "sphere"
+      }
+    },
+    {
+      "id": "chart",
+      "type": "Read",
+      "position": [
+        250,
+        0
+      ],
+      "params": {
+        "path": "inputs/chart.png"
+      }
+    },
+    {
+      "id": "merge",
+      "type": "Merge",
+      "position": [
+        120,
+        260
+      ],
+      "params": {
+        "operation": "Over"
+      },
+      "inputs": {
+        "background": "chart",
+        "foreground": "swap"
+      }
+    },
+    {
+      "id": "copy",
+      "type": "Copy",
+      "position": [
+        120,
+        390
+      ],
+      "params": {
+        "source_channel": "Alpha",
+        "target_channel": "Blue"
+      },
+      "inputs": {
+        "in": "merge",
+        "source": "sphere"
+      }
+    }
+  ]
+}

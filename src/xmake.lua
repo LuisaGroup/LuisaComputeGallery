@@ -4,6 +4,7 @@
 
 -- Aggregator: every example group of src/.
 
+includes("compositing")
 includes("rendering")
 includes("simulation")
 includes("gui")

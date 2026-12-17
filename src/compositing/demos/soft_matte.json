@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "output": "copy",
+  "nodes": [
+    {
+      "id": "plate",
+      "type": "Read",
+      "position": [
+        0,
+        120
+      ],
+      "params": {
+        "path": "inputs/background.png"
+      }
+    },
+    {
+      "id": "bright",
+      "type": "Grade",
+      "position": [
+        0,
+        240
+      ],
+      "params": {
+        "gain": [
+          1.5,
+          1.35,
+          1.1
+        ],
+        "exposure": 0.7
+      },
+      "inputs": {
+        "in": "plate"
+      }
+    },
+    {
+      "id": "roto",
+      "type": "Roto",
+      "position": [
+        250,
+        0
+      ],
+      "params": {
+        "width": 640,
+        "height": 360,
+        "center_x": 0.5,
+        "center_y": 0.55,
+        "radius_x": 0.31,
+        "radius_y": 0.34,
+        "feather": 0.08
+      }
+    },
+    {
+      "id": "soften",
+      "type": "Blur",
+      "position": [
+        250,
+        240
+      ],
+      "params": {
+        "radius": 28
+      },
+      "inputs": {
+        "in": "roto"
+      }
+    },
+    {
+      "id": "copy",
+      "type": "Copy",
+      "position": [
+        120,
+        370
+      ],
+      "params": {
+        "source_channel": "Alpha",
+        "target_channel": "Alpha"
+      },
+      "inputs": {
+        "in": "bright",
+        "source": "soften"
+      }
+    }
+  ]
+}
