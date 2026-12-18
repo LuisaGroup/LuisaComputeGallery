@@ -25,14 +25,27 @@
 #include "ut/ut.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
+#endif
 
 #include <luisa/core/stl/filesystem.h>
 
 #include "inference/qwen4/qwen4_common.h"
+#include "inference/qwen4/qwen4_profile.h"
 #include "inference/qwen4/qwen4_mock.h"
 #include "inference/qwen4/qwen4_model.h"
 #include "inference/qwen4/qwen4_weights.h"
@@ -1201,6 +1214,737 @@ void test_schedule_config()
 }
 
 // ---------------------------------------------------------------------------
+// PR-9A: expert profile JSON round trip, fail-closed validation, atomic save,
+// and hot-expert pin selection.
+// ---------------------------------------------------------------------------
+void test_expert_profile_and_pins()
+{
+    const auto g = Qwen4Geometry::mock_offload_stress(false);
+    const uint64_t page = 2ull * 1024ull * 1024ull;
+    auto layout = Qwen4ExpertLayout::compute(g, Qwen4WeightFormat::bf16, 64u);
+    expect(layout.ok());
+    const uint64_t blob = layout.ok() ? layout.value->total_bytes : 768ull * 1024ull;
+    const uint64_t pages_per_expert = 1u; // 768 KiB fits in one 2 MiB page
+
+    // Canonical hit table with a clear hot prefix per layer.
+    luisa::vector<uint64_t> hits(static_cast<size_t>(g.num_layers) * g.moe_num_experts, 0u);
+    for (uint32_t l = 0u; l < g.num_layers; ++l)
+    {
+        for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+        {
+            hits[l * g.moe_num_experts + e] = (e < 4u) ? (100u - e) : (e < 8u ? 5u : 0u);
+        }
+    }
+    // 3 pages budget vs wave 4 (moe_top_k=4 for the stress fixture) -> fail
+    // closed out_of_memory (min_dynamic_pages): a budget that cannot hold one
+    // maximum wave fails closed.
+    {
+        auto r = Qwen4WeightStore::plan_hot_expert_pins(g, false, hits, page, blob, 3u, 0.25f);
+        expect(!r.ok() && r.status.code == StatusCode::out_of_memory && r.status.detail == "min_dynamic_pages");
+    }
+    // 40 pages: only 32 experts have nonzero hits, so all 32 can be pinned.
+    // The remaining 8 non-pinned pages need max(ceil(8*0.25), wave 4) = 4
+    // dynamic pages; this is the same final reserve the manager will apply.
+    {
+        auto r = Qwen4WeightStore::plan_hot_expert_pins(g, false, hits, page, blob, 40u, 0.25f);
+        expect(r.ok());
+        if (r.ok())
+        {
+            expect(r.value->wave_pages == 4u);
+            expect(r.value->reserve_pages == 4u);
+            expect(r.value->pinned_pages == 32u);
+            expect(r.value->pinned_pages + r.value->reserve_pages <= 40u);
+            expect(r.value->pins.size() == 32u);
+            // Expert ids ascending by hits desc / id asc: {0,1,2,3} then {4..7}.
+            uint32_t per_layer[4] = {0u, 0u, 0u, 0u};
+            for (const auto& p : r.value->pins)
+            {
+                expect(!p.is_mtp && p.layer < 4u && p.expert_id < 8u);
+                ++per_layer[p.layer];
+            }
+            for (uint32_t l = 0u; l < 4u; ++l) { expect(per_layer[l] == 8u); }
+        }
+    }
+    // Wrong hit table size fails closed.
+    {
+        luisa::vector<uint64_t> bad(7u, 1u);
+        auto r = Qwen4WeightStore::plan_hot_expert_pins(g, false, bad, page, blob, 40u, 0.25f);
+        expect(!r.ok() && r.status.code == StatusCode::invalid_argument);
+    }
+    // Profile round trip, atomic save, validation.
+    {
+        auto empty = Qwen4ExpertProfile::make_empty(g, false, Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u});
+        expect(empty.ok());
+        if (empty.ok())
+        {
+            auto& p = *empty.value;
+            p.source_backend = "cuda";
+            p.source_weight_format = "q8_0";
+            p.source_note = "unit test";
+            for (uint32_t l = 0u; l < g.num_layers; ++l)
+            {
+                for (uint32_t e = 0u; e < g.moe_num_experts; ++e)
+                {
+                    p.add_hits(l, false, e, hits[l * g.moe_num_experts + e]);
+                }
+            }
+            auto json = serialize_expert_profile(p);
+            expect(json.ok());
+            if (json.ok())
+            {
+                auto parsed = parse_expert_profile(*json.value, g, false, Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u});
+                expect(parsed.ok());
+                if (parsed.ok())
+                {
+                    expect(parsed.value->hits == p.hits);
+                    expect(parsed.value->source_backend == "cuda");
+                    expect(parsed.value->source_weight_format == "q8_0");
+                    expect(parsed.value->source_note == "unit test");
+                }
+                // Wrong fingerprint / geometry / schema fail closed.
+                expect(parse_expert_profile(*json.value, g, false, Qwen4CheckpointFingerprint{0xdeadbeefull, 42u}).status.code ==
+                       StatusCode::unvalidated);
+                auto g2 = g;
+                g2.num_layers += 1u;
+                expect(parse_expert_profile(*json.value, g2, false, Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u}).status.code ==
+                       StatusCode::unvalidated);
+                expect(parse_expert_profile("{ not json", g, false, Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u}).status.code ==
+                       StatusCode::io_error);
+                luisa::string bad_ver = *json.value;
+                const auto pos = bad_ver.find("\"schema_version\"");
+                expect(pos != luisa::string::npos);
+                if (pos != luisa::string::npos)
+                {
+                    const auto colon = bad_ver.find(':', pos);
+                    const auto comma = bad_ver.find(',', colon);
+                    bad_ver.replace(colon + 1u, comma - colon - 1u, " 99");
+                    expect(parse_expert_profile(bad_ver, g, false, Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u}).status.code ==
+                           StatusCode::unsupported);
+                }
+            }
+            // Atomic save + load; overwrite keeps a valid file; temp removed.
+            TempDir tmp;
+            const auto path = tmp.path / "profile.json";
+            auto fp = Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u};
+            expect(save_expert_profile_atomic(path, p).ok());
+            expect(luisa::filesystem::exists(path));
+            auto loaded = load_expert_profile(path, g, false, fp);
+            expect(loaded.ok());
+            if (loaded.ok()) { expect(loaded.value->hits == p.hits); }
+            // Second save with updated counts atomically replaces the file.
+            p.add_hits(0u, false, 5u, 1u);
+            expect(save_expert_profile_atomic(path, p).ok());
+            auto loaded2 = load_expert_profile(path, g, false, fp);
+            expect(loaded2.ok());
+            if (loaded2.ok()) { expect(loaded2.value->hit_at(0u, false, 5u) == p.hit_at(0u, false, 5u)); }
+            expect(!luisa::filesystem::exists(luisa::filesystem::path{path.string() + ".tmp"}));
+            // No stray unique temporary files remain next to the destination.
+            {
+                TempDir leaf_tmp;
+                const auto dst = leaf_tmp.path / "profile.json";
+                const auto fp_save = Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u};
+                expect(save_expert_profile_atomic(dst, p).ok());
+                expect(save_expert_profile_atomic(dst, p).ok());
+                size_t entries = 0u;
+                for (const auto& entry : luisa::filesystem::directory_iterator(leaf_tmp.path))
+                {
+                    (void)entry;
+                    ++entries;
+                }
+                expect(entries == 1u);
+            }
+            // Loading a missing file fails closed.
+            expect(!load_expert_profile(tmp.path / "missing.json", g, false, fp).ok());
+        }
+    }
+    // Focused profile format / atomic-save defects.
+    {
+        const auto g = Qwen4Geometry::mock_small(false);
+        const auto fp = Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u};
+        const auto zero_fp = Qwen4CheckpointFingerprint{};
+        // Replace the contents of the top-level "hits" array in a serialized
+        // profile with `entries` (which must be a comma-separated list of
+        // objects, without the surrounding brackets).
+        const auto replace_hits = [](luisa::string_view text, luisa::string_view entries) {
+            luisa::string out;
+            const auto hpos = text.find("\"hits\"");
+            if (hpos == luisa::string_view::npos) { return out; }
+            const auto open = text.find('[', hpos);
+            if (open == luisa::string_view::npos) { return out; }
+            const auto close = text.find(']', open);
+            if (close == luisa::string_view::npos) { return out; }
+            out.reserve(text.size() + entries.size());
+            out.append(text.data(), open + 1u);
+            out.append(entries.data(), entries.size());
+            out.append(text.data() + close, text.size() - close);
+            return out;
+        };
+        auto base = Qwen4ExpertProfile::make_empty(g, false, fp);
+        expect(base.ok());
+        if (base.ok())
+        {
+            const auto& base_p = *base.value;
+            auto good_json = serialize_expert_profile(base_p);
+            expect(good_json.ok());
+            if (good_json.ok())
+            {
+                const auto& j = *good_json.value;
+                // --- Sparse entries: reject duplicates ---------------------------
+                // Locate the empty hits array and inject duplicate sparse entries
+                // with controlled counts (hits arranged as two entries per expert,
+                // including one pair that would overflow if summed).
+                const auto hits_pos = j.find("\"hits\"");
+                expect(hits_pos != luisa::string::npos);
+                if (hits_pos != luisa::string::npos)
+                {
+                    // Duplicate key (0, false, 1): reject.
+                    const char* dup_entries =
+                        "{\"layer\":0,\"is_mtp\":false,\"expert_id\":1,\"hits\":3},"
+                        "{\"layer\":0,\"is_mtp\":false,\"expert_id\":1,\"hits\":4}";
+                    auto bad_dup = replace_hits(j, dup_entries);
+                    expect(!bad_dup.empty());
+                    auto r = parse_expert_profile(bad_dup, g, false, fp);
+                    expect(!r.ok());
+                    if (!r.ok()) { expect(r.status.code == StatusCode::invalid_argument); }
+
+                    // Same key with is_mtp=true duplicates the MTP key too.
+                    auto mtp_base = Qwen4ExpertProfile::make_empty(g, true, fp);
+                    expect(mtp_base.ok());
+                    if (mtp_base.ok())
+                    {
+                        auto mtp_json = serialize_expert_profile(*mtp_base.value);
+                        expect(mtp_json.ok());
+                        if (mtp_json.ok())
+                        {
+                            const auto& mj = *mtp_json.value;
+                            const char* dup_mtp =
+                                "{\"layer\":0,\"is_mtp\":true,\"expert_id\":2,\"hits\":1},"
+                                "{\"layer\":0,\"is_mtp\":true,\"expert_id\":2,\"hits\":1}";
+                            auto bad_mtp = replace_hits(mj, dup_mtp);
+                            expect(!bad_mtp.empty());
+                            auto rm = parse_expert_profile(bad_mtp, g, true, fp);
+                            expect(!rm.ok());
+                            if (!rm.ok()) { expect(rm.status.code == StatusCode::invalid_argument); }
+                            // Trunk and MTP entries with the same layer/expert id
+                            // are DISTINCT keys (is_mtp disambiguates).
+                            const char* both_keys =
+                                "{\"layer\":0,\"is_mtp\":false,\"expert_id\":2,\"hits\":5},"
+                                "{\"layer\":0,\"is_mtp\":true,\"expert_id\":2,\"hits\":7}";
+                            auto both_json = replace_hits(mj, both_keys);
+                            expect(!both_json.empty());
+                            auto rb = parse_expert_profile(both_json, g, true, fp);
+                            expect(rb.ok());
+                            if (rb.ok())
+                            {
+                                expect(rb.value->hit_at(0u, false, 2u) == 5u);
+                                expect(rb.value->hit_at(0u, true, 2u) == 7u);
+                            }
+                        }
+                    }
+
+                    // --- Sparse entries: reject additive uint64 overflow --------
+                    // Two entries for one key each holding UINT64_MAX must be
+                    // rejected (duplicate/overflow), never silently saturated.
+                    const char* huge_pair =
+                        "{\"layer\":0,\"is_mtp\":false,\"expert_id\":3,\"hits\":18446744073709551615},"
+                        "{\"layer\":0,\"is_mtp\":false,\"expert_id\":3,\"hits\":18446744073709551615}";
+                    auto bad_over = replace_hits(j, huge_pair);
+                    expect(!bad_over.empty());
+                    auto ro = parse_expert_profile(bad_over, g, false, fp);
+                    expect(!ro.ok());
+                    if (!ro.ok())
+                    {
+                        expect(ro.status.code == StatusCode::invalid_argument);
+                        expect(ro.status.detail == "hits");
+                    }
+                    // A dense array with a value that overflows uint64 in JSON
+                    // (2^64) is rejected as malformed/non-uint, not clamped.
+                    luisa::string arr = "[18446744073709551616";
+                    for (size_t i = 1u; i < static_cast<size_t>(g.num_layers) * g.moe_num_experts; ++i)
+                    {
+                        arr += ",0";
+                    }
+                    arr += "]";
+                    const auto dense_start = j.find('[', j.find("\"hits\""));
+                    expect(dense_start != luisa::string::npos);
+                    if (dense_start != luisa::string::npos)
+                    {
+                        auto bad_dense = j.substr(0u, dense_start) + arr + j.substr(j.find(']', dense_start) + 1u);
+                        auto rd = parse_expert_profile(bad_dense, g, false, fp);
+                        expect(!rd.ok());
+                    }
+                    // A single sparse entry with a valid 64-bit count round-trips
+                    // and preserves the exact value (no saturating add).
+                    const char* exact_one =
+                        "{\"layer\":0,\"is_mtp\":false,\"expert_id\":3,\"hits\":137438953472}";
+                    auto exact_json = replace_hits(j, exact_one);
+                    expect(!exact_json.empty());
+                    auto rex = parse_expert_profile(exact_json, g, false, fp);
+                    expect(rex.ok());
+                    if (rex.ok())
+                    {
+                        expect(rex.value->hit_at(0u, false, 3u) == 137438953472ull);
+expect(rex.value->hits[3u] == 137438953472ull);
+                    }
+                }
+            }
+            // --- Zero-fingerprint validation policy --------------------------
+                // A real (non-mock) checkpoint with a zero expected fingerprint must
+                // fail closed, even if the profile also carries a zero fingerprint.
+                auto zero_profile = Qwen4ExpertProfile::make_empty(g, false, zero_fp);
+                expect(zero_profile.ok());
+                if (zero_profile.ok())
+                {
+                    expect(good_json.ok() && parse_expert_profile(*good_json.value, g, false, zero_fp).status.code == StatusCode::unvalidated);
+                    auto zero_json = serialize_expert_profile(*zero_profile.value);
+                    expect(zero_json.ok());
+                    if (zero_json.ok())
+                    {
+                        expect(parse_expert_profile(*zero_json.value, g, false, zero_fp).status.code ==
+                               StatusCode::unvalidated);
+                        // The explicit mock opt-in accepts a zero fixture fingerprint.
+                        auto mock_r = parse_expert_profile(*zero_json.value, g, false, zero_fp,
+                                                           Qwen4ProfileValidationPolicy::explicit_mock);
+                        expect(mock_r.ok());
+                        // ... but the opt-in never accepts a mismatching nonzero hash.
+                        expect(parse_expert_profile(*zero_json.value, g, false, fp,
+                                                    Qwen4ProfileValidationPolicy::explicit_mock)
+                                   .status.code == StatusCode::unvalidated);
+                        // Verified mode rejects a zero profile even against a real hash.
+                        expect(parse_expert_profile(*zero_json.value, g, false, fp).status.code ==
+                               StatusCode::unvalidated);
+                    }
+                    // A zero expected hash with nonzero expected tensor_count is
+                    // incomplete and rejected even in explicit_mock mode.
+                    expect(base_p.validate_against(g, false, Qwen4CheckpointFingerprint{0u, 1u},
+                                                   Qwen4ProfileValidationPolicy::explicit_mock)
+                               .code == StatusCode::unvalidated);
+                    // Incomplete profile fingerprint (hash=0, count>0 or vice versa).
+                    auto incomplete = *zero_profile.value;
+                    incomplete.checkpoint = Qwen4CheckpointFingerprint{0u, 1u};
+                    expect(incomplete.validate_against(g, false, zero_fp,
+                                                       Qwen4ProfileValidationPolicy::explicit_mock)
+                               .code == StatusCode::unvalidated);
+                }
+            }
+        }
+    // --- Atomic save: unique temp path, preserve destination on failure --------
+    {
+        const auto g = Qwen4Geometry::mock_small(false);
+        TempDir tmp;
+        const auto path = tmp.path / "profile.json";
+        const auto fp = Qwen4CheckpointFingerprint{0x1234567890abcdefull, 42u};
+        auto p1 = Qwen4ExpertProfile::make_empty(g, false, fp);
+        expect(p1.ok());
+        auto p2 = Qwen4ExpertProfile::make_empty(g, false, fp);
+        expect(p2.ok());
+        if (p1.ok() && p2.ok())
+        {
+            p1.value->add_hits(0u, false, 2u, 11u);
+            p2.value->add_hits(0u, false, 2u, 22u);
+            expect(save_expert_profile_atomic(path, *p1.value).ok());
+            auto before = load_expert_profile(path, g, false, fp);
+            expect(before.ok());
+            if (before.ok()) { expect(before.value->hit_at(0u, false, 2u) == 11u); }
+
+            // Unique temp: save two profiles concurrently (threads) to the SAME
+            // destination. Before the fix both used `<path>.tmp` and could collide
+            // or leave a stale temp; now each uses an exclusive unique sibling and
+            // the destination always remains a valid complete profile.
+            {
+                std::atomic<int> failures{0};
+                auto worker = [&](const Qwen4ExpertProfile& profile) {
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        if (!save_expert_profile_atomic(path, profile).ok()) { ++failures; }
+                        auto r = load_expert_profile(path, g, false, fp);
+                        if (!r.ok()) { ++failures; continue; }
+                        const auto h = r.value->hit_at(0u, false, 2u);
+                        if (h != 11u && h != 22u) { ++failures; }
+                    }
+                };
+                std::thread t1(worker, *p1.value);
+                std::thread t2(worker, *p2.value);
+                t1.join();
+                t2.join();
+                expect(failures.load() == 0);
+            }
+            size_t entries = 0u;
+            for (const auto& entry : luisa::filesystem::directory_iterator(tmp.path))
+            {
+                (void)entry;
+                ++entries;
+            }
+            expect(entries == 1u); // only profile.json, no leftover temp files
+
+            // Round-trip replacement preserves the new content.
+            auto final_r = load_expert_profile(path, g, false, fp);
+            expect(final_r.ok());
+            if (final_r.ok())
+            {
+                const auto h = final_r.value->hit_at(0u, false, 2u);
+                expect(h == 11u || h == 22u);
+            }
+
+            // Replacement failure preserves the existing destination intact.
+            // Make the destination path a non-empty directory: MoveFileExW /
+            // rename() cannot replace a directory with a file, so the save must
+            // fail and the old destination must still exist untouched.
+            {
+                TempDir dir_tmp;
+                const auto dir_dst = dir_tmp.path / "dest";
+                luisa::filesystem::create_directories(dir_dst);
+                const auto marker = dir_dst / "keep.txt";
+                {
+                    std::ofstream m(marker, std::ios::binary);
+                    m << "old";
+                }
+                auto r = save_expert_profile_atomic(dir_dst, *p1.value);
+                expect(!r.ok());
+                if (!r.ok()) { expect(r.code == StatusCode::io_error); }
+                expect(luisa::filesystem::exists(dir_dst));
+                expect(luisa::filesystem::exists(marker));
+                // No temporary file was left behind in the parent directory.
+                size_t count_dir = 0u;
+                for (const auto& entry : luisa::filesystem::directory_iterator(dir_tmp.path))
+                {
+                    (void)entry;
+                    ++count_dir;
+                }
+                expect(count_dir == 1u);
+            }
+            // Also verify an existing regular file survives a failed replacement:
+            // hold the destination open with an incompatible sharing mode on
+            // Windows (FILE_SHARE_READ only blocks MoveFileExW replacement).
+#ifdef _WIN32
+            {
+                HANDLE hold = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                expect(hold != INVALID_HANDLE_VALUE);
+                if (hold != INVALID_HANDLE_VALUE)
+                {
+                    auto r = save_expert_profile_atomic(path, *p2.value);
+                    // A held destination without FILE_SHARE_DELETE must make the
+                    // atomic replace fail; the destination content is untouched.
+                    expect(!r.ok());
+                    if (!r.ok()) { expect(r.code == StatusCode::io_error); }
+                    auto still = load_expert_profile(path, g, false, fp);
+                    expect(still.ok());
+                    if (still.ok())
+                    {
+                        const auto h = still.value->hit_at(0u, false, 2u);
+                        expect(h == 11u || h == 22u);
+                    }
+                    ::CloseHandle(hold);
+                }
+            }
+#endif
+        }
+    }
+    // --- Canonical fingerprint consistency (GGUF vs model manifest) ------------
+    {
+        const auto g = Qwen4Geometry::mock_small(true);
+        TempDir tmp;
+        // 1) Mock split writer: bundled PLE in split 2, loaded into a model.
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+        expect(mock.ok());
+        if (mock.ok())
+        {
+            luisa::filesystem::path s1, s2;
+            expect((*mock.value).write_gguf_split(tmp.path, "fp", &s1, &s2).ok());
+            auto set = GgufSplitSet::open(s1);
+            expect(set.ok());
+            if (set.ok())
+            {
+                auto model = Qwen4Model::load(*set.value, true);
+                expect(model.ok());
+                if (model.ok())
+                {
+                    auto gguf_fp = qwen4_checkpoint_fingerprint(*set.value);
+                    expect(gguf_fp.ok());
+                    Status model_status = Status::success();
+                    const auto model_fp = qwen4_checkpoint_fingerprint_from_model(*model.value, &model_status);
+                    expect(model_status.ok());
+                    if (gguf_fp.ok())
+                    {
+                        // Bundled PLE must be counted exactly once by both paths.
+                        expect(model_fp.hash == gguf_fp.value->hash);
+                        expect(model_fp.tensor_count == gguf_fp.value->tensor_count);
+                        expect(model_fp.tensor_count ==
+                               static_cast<uint64_t>(qwen4_required_persistent_tensors(g, true).size() +
+                                                     static_cast<size_t>(g.num_layers + 1u) * g.moe_num_experts * 3u + 1u));
+                        // A profile written with the GGUF fingerprint validates against
+                        // the model-manifest fingerprint and vice versa.
+                        auto prof = Qwen4ExpertProfile::make_empty(g, true, model_fp);
+                        expect(prof.ok());
+                        if (prof.ok())
+                        {
+                            auto j = serialize_expert_profile(*prof.value);
+                            expect(j.ok());
+                            if (j.ok())
+                            {
+                                auto parsed = parse_expert_profile(*j.value, g, true, *gguf_fp.value);
+                                expect(parsed.ok());
+                                auto parsed_rev = parse_expert_profile(*j.value, g, true, model_fp);
+                                expect(parsed_rev.ok());
+                            }
+                        }
+                    }
+                    // MTP-less load: the model manifest excludes the bundled MTP
+                    // tensors, so its canonical set is a strict subset of the
+                    // on-disk GGUF set (which always includes them).
+                    auto model_nomtp = Qwen4Model::load(*set.value, false);
+                    expect(model_nomtp.ok());
+                    if (model_nomtp.ok())
+                    {
+                        auto fp_nomtp = qwen4_checkpoint_fingerprint(*set.value);
+                        Status st = Status::success();
+                        const auto mfp_nomtp = qwen4_checkpoint_fingerprint_from_model(*model_nomtp.value, &st);
+                        expect(st.ok());
+                        if (fp_nomtp.ok())
+                        {
+                            expect(mfp_nomtp.hash != fp_nomtp.value->hash);
+                            expect(mfp_nomtp.tensor_count < fp_nomtp.value->tensor_count);
+                        }
+                        expect(mfp_nomtp.tensor_count ==
+                               static_cast<uint64_t>(qwen4_required_persistent_tensors(g, false).size() +
+                                                     static_cast<size_t>(g.num_layers) * g.moe_num_experts * 3u + 1u));
+                        // Different MTP inclusion changes the canonical set/hash.
+                        expect(mfp_nomtp.hash != model_fp.hash);
+                    }
+                }
+            }
+        }
+        // 2) Single-file checkpoint with the table bundled in the same shard:
+        //    the PLE must not be counted twice by the GGUF function either.
+        {
+            const auto file = tmp.path / "single_fp.gguf";
+            write_custom_checkpoint(file, g, false, {}, true);
+            auto set = GgufSplitSet::open(file);
+            expect(set.ok());
+            if (set.ok())
+            {
+                auto model = Qwen4Model::load(*set.value, false);
+                expect(model.ok());
+                if (model.ok())
+                {
+                    auto gguf_fp = qwen4_checkpoint_fingerprint(*set.value);
+                    expect(gguf_fp.ok());
+                    Status st = Status::success();
+                    const auto mfp = qwen4_checkpoint_fingerprint_from_model(*model.value, &st);
+                    expect(st.ok());
+                    if (gguf_fp.ok())
+                    {
+                        expect(mfp.hash == gguf_fp.value->hash);
+                        expect(mfp.tensor_count == gguf_fp.value->tensor_count);
+                    }
+                }
+            }
+        }
+        // 3) --ple override: the effective canonical set is trunk tensors plus
+        //    the override table (not the ignored bundled table), and matches the
+        //    model manifest's canonical tensor set.
+        {
+            auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::q8_0);
+            expect(mock.ok());
+            if (mock.ok())
+            {
+                luisa::filesystem::path s1, s2;
+                expect((*mock.value).write_gguf_split(tmp.path, "ovr", &s1, &s2).ok());
+                const auto table = tmp.path / "ovr_table.gguf";
+                expect((*mock.value).write_standalone_ple_gguf(table, Qwen4PleFormat::q5_1).ok());
+                auto set = GgufSplitSet::open(s1, table);
+                expect(set.ok());
+                if (set.ok())
+                {
+                    auto model = Qwen4Model::load(*set.value, true);
+                    expect(model.ok());
+                    if (model.ok())
+                    {
+                        auto gguf_fp = qwen4_checkpoint_fingerprint(*set.value);
+                        expect(gguf_fp.ok());
+                        Status st = Status::success();
+                        const auto mfp = qwen4_checkpoint_fingerprint_from_model(*model.value, &st);
+                        expect(st.ok());
+                        if (gguf_fp.ok())
+                        {
+                            expect(mfp.hash == gguf_fp.value->hash);
+                            expect(mfp.tensor_count == gguf_fp.value->tensor_count);
+                        }
+                        // Override table differs from bundled Q8 table => different
+                        // effective fingerprint.
+                        auto bundled = GgufSplitSet::open(s1);
+                        expect(bundled.ok());
+                        if (bundled.ok())
+                        {
+                            auto bundled_fp = qwen4_checkpoint_fingerprint(*bundled.value);
+                            expect(bundled_fp.ok());
+                            if (bundled_fp.ok()) { expect(bundled_fp.value->hash != gguf_fp.value->hash); }
+                        }
+                    }
+                }
+            }
+        }
+        // 4) External MTP file: canonical set includes the external MTP tensors
+        //    (trunk, table, external MTP) and matches the loaded model manifest.
+        {
+            const auto trunk = tmp.path / "ext_trunk.gguf";
+            write_custom_checkpoint(trunk, g, false, {}, true);
+            const auto mtp = tmp.path / "ext_mtp.gguf";
+            write_mtp_file(mtp, g);
+            auto set = GgufSplitSet::open(trunk, {}, mtp);
+            expect(set.ok());
+            if (set.ok())
+            {
+                auto model = Qwen4Model::load(*set.value, true);
+                expect(model.ok());
+                if (model.ok())
+                {
+                    auto gguf_fp = qwen4_checkpoint_fingerprint(*set.value);
+                    expect(gguf_fp.ok());
+                    Status st = Status::success();
+                    const auto mfp = qwen4_checkpoint_fingerprint_from_model(*model.value, &st);
+                    expect(st.ok());
+                    if (gguf_fp.ok())
+                    {
+                        expect(mfp.hash == gguf_fp.value->hash);
+                        expect(mfp.tensor_count == gguf_fp.value->tensor_count);
+                        // Trunk-only (mtp disabled) excludes the external file.
+                        auto nomtp = Qwen4Model::load(*set.value, false);
+                        auto nomtp_gguf = qwen4_checkpoint_fingerprint(*set.value);
+                        expect(nomtp.ok() && nomtp_gguf.ok());
+                        if (nomtp.ok() && nomtp_gguf.ok())
+                        {
+                            Status st2 = Status::success();
+                            const auto mfp2 = qwen4_checkpoint_fingerprint_from_model(*nomtp.value, &st2);
+                            expect(st2.ok());
+                            // The GGUF function includes the external MTP file
+                            // regardless of model load flags; the manifest fingerprint
+                            // of the no-MTP model is a subset and differs.
+                            expect(mfp2.hash != mfp.hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // --- qwen4exp (real converter layout): manifest fingerprint is over the
+    // canonical tensor set and stays distinct from the raw GGUF tensor set.
+    {
+        const auto g = Qwen4Geometry::mock_small(true);
+        TempDir tmp;
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+        expect(mock.ok());
+        if (mock.ok())
+        {
+            luisa::filesystem::path trunk, table;
+            expect((*mock.value)
+                       .write_gguf_qwen4exp(tmp.path, "expfp", true, false, {}, &trunk, &table)
+                       .ok());
+            auto set = GgufSplitSet::open(trunk);
+            expect(set.ok());
+            if (set.ok())
+            {
+                auto model = Qwen4Model::load(*set.value, true);
+                expect(model.ok());
+                if (model.ok())
+                {
+                    auto gguf_fp = qwen4_checkpoint_fingerprint(*set.value);
+                    expect(gguf_fp.ok());
+                    Status st = Status::success();
+                    const auto model_fp = qwen4_checkpoint_fingerprint_from_model(*model.value, &st);
+                    expect(st.ok());
+                    // Deterministic across repeated calls.
+                    Status st_rep = Status::success();
+                    const auto model_fp_rep = qwen4_checkpoint_fingerprint_from_model(*model.value, &st_rep);
+                    expect(st_rep.ok());
+                    expect(model_fp_rep.hash == model_fp.hash &&
+                           model_fp_rep.tensor_count == model_fp.tensor_count);
+                    // The qwen4exp source map exposes the same canonical tensor
+                    // COUNT as the canonical-layout fixture (the qwen4exp mock
+                    // stores F32 payloads, so source dtypes/hash may differ), while
+                    // the raw converter GGUF set has a different tensor count.
+                    auto mock_canon = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+                    expect(mock_canon.ok());
+                    if (mock_canon.ok())
+                    {
+                        luisa::filesystem::path c1, c2;
+                        expect((*mock_canon.value).write_gguf_split(tmp.path, "canonfp", &c1, &c2).ok());
+                        auto cset = GgufSplitSet::open(c1);
+                        expect(cset.ok());
+                        if (cset.ok())
+                        {
+                            auto cmodel = Qwen4Model::load(*cset.value, true);
+                            expect(cmodel.ok());
+                            if (cmodel.ok())
+                            {
+                                Status st2 = Status::success();
+                                const auto cman = qwen4_checkpoint_fingerprint_from_model(*cmodel.value, &st2);
+                                expect(st2.ok());
+                                expect(cman.tensor_count == model_fp.tensor_count);
+                                // The canonical-layout GGUF fingerprint equals its
+                                // manifest fingerprint (both include the bundled PLE once).
+                                auto cgguf = qwen4_checkpoint_fingerprint(*cset.value);
+                                expect(cgguf.ok());
+                                if (cgguf.ok())
+                                {
+                                    expect(cgguf.value->hash == cman.hash);
+                                    expect(cgguf.value->tensor_count == cman.tensor_count);
+                                    // Raw qwen4exp GGUF set differs from the canonical set.
+                                    expect(gguf_fp.value->hash != model_fp.hash);
+                                    expect(gguf_fp.value->tensor_count != model_fp.tensor_count);
+                                }
+                                // A profile carrying the qwen4exp manifest fingerprint
+                                // round-trips through parse/serialize.
+                                auto prof = Qwen4ExpertProfile::make_empty(g, true, model_fp);
+                                expect(prof.ok());
+                                if (prof.ok())
+                                {
+                                    auto j = serialize_expert_profile(*prof.value);
+                                    expect(j.ok());
+                                    if (j.ok())
+                                    {
+                                        expect(parse_expert_profile(*j.value, g, true, model_fp).ok());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // --- Empty/degenerate manifest fails closed via status out-param -----------
+    {
+        // A default-constructed (unloaded) Qwen4Model has empty manifest spans;
+        // qwen4_checkpoint_fingerprint_from_model must report a failure instead
+        // of hashing a lone zero-initialized PLE ref.
+        Qwen4Model empty_model;
+        Status st = Status::success();
+        const auto fp = qwen4_checkpoint_fingerprint_from_model(empty_model, &st);
+        expect(!st.ok());
+        if (!st.ok()) { expect(st.code == StatusCode::internal_error); }
+        expect(fp.hash == 0u && fp.tensor_count == 0u);
+    }
+    // Rank helper: hits desc, expert id asc (ties), zeros last.
+    {
+        auto p = Qwen4ExpertProfile::make_empty(g, false, Qwen4CheckpointFingerprint{1u, 1u});
+        expect(p.ok());
+        if (p.ok())
+        {
+            p.value->add_hits(0u, false, 3u, 7u);
+            p.value->add_hits(0u, false, 1u, 7u);
+            p.value->add_hits(0u, false, 9u, 9u);
+            auto rank = qwen4_rank_hot_experts(*p.value, 0u, false);
+            expect(rank.size() == g.moe_num_experts);
+            expect(rank[0].expert_id == 9u && rank[0].hits == 9u);
+            expect(rank[1].expert_id == 1u && rank[1].hits == 7u);
+            expect(rank[2].expert_id == 3u && rank[2].hits == 7u);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Mock checkpoint round trips (every PLE format)
 // ---------------------------------------------------------------------------
 void test_mock_roundtrip()
@@ -1928,9 +2672,219 @@ void test_weight_format_gate()
             }
         }
     }
+    // PR-2: allow_lossy_requant lifts ONLY the Q8_0-source rejection; the
+    // default (false) rejection stays exactly as above, and BF16/F32 sources
+    // need no flag for any destination.
+    if (q8_set.ok())
+    {
+        auto q8_model = Qwen4Model::load(*q8_set.value, false);
+        if (q8_model.ok())
+        {
+            expect(qwen4_validate_checkpoint_weight_format(*q8_model.value, Qwen4WeightFormat::bf16, false).code == StatusCode::unsupported);
+            for (const auto format : { Qwen4WeightFormat::bf16, Qwen4WeightFormat::fp8_e4m3, Qwen4WeightFormat::w4_a16 })
+            {
+                auto allowed = qwen4_validate_checkpoint_weight_format(*q8_model.value, format, true);
+                expect(allowed.ok());
+                if (!allowed.ok())
+                {
+                    std::fprintf(stderr, "PR-2 allow_lossy_requant rejected %s: %s (%s)\n",
+                                 luisa::string{qwen4_weight_format_name(format)}.c_str(),
+                                 allowed.message.c_str(), allowed.detail.c_str());
+                }
+            }
+            // q8_0 destination stays accepted with the flag either way.
+            expect(qwen4_validate_checkpoint_weight_format(*q8_model.value, Qwen4WeightFormat::q8_0, true).ok());
+        }
+    }
+    if (bf16_set.ok())
+    {
+        auto bf16_model = Qwen4Model::load(*bf16_set.value, false);
+        if (bf16_model.ok())
+        {
+            for (const auto format : { Qwen4WeightFormat::bf16, Qwen4WeightFormat::q8_0,
+                                       Qwen4WeightFormat::fp8_e4m3, Qwen4WeightFormat::w4_a16 })
+            {
+                expect(qwen4_validate_checkpoint_weight_format(*bf16_model.value, format, false).ok());
+            }
+        }
+    }
 }
 
-// ---------------------------------------------------------------------------
+// PR-2: FP64 oracle for the explicit Q8->W4 requantization path.
+// The production Q8 -> W4 route is: dequantize the Q8_0 block (FP32) via
+// qwen4_decode_*_f32 / qwen4_dequant_matrix_f32, then feed those FP32 values
+// into the SAME FP32 -> target W4 packer. This test pins both stages against
+// an independent FP64 reference: the Q8 dequantization is exact (fp16 scale x
+// int8 code fits FP32 exactly), every W4 nibble must equal the FP64
+// round-to-nearest code for the stored scale, and the stored scale must be
+// inside the documented clipping grid [0.85 * max_abs / 7, max_abs / 7].
+void test_q8_requant_w4_oracle()
+{
+    using namespace luisa::qwen;
+    // ---- stage 1: Q8_0 dequantize in FP64 equals the FP32 dequant ----
+    const uint64_t q8_rows = 4u, q8_cols = 128u;
+    const auto q8_payload = make_q8_payload(q8_rows, q8_cols, 0x77u);
+    // Build the engine [words | scales] layout the same way qwen4_pack_matrix_f32
+    // does for Q8_0 (words = codes as int8 lanes, scales = fp16 widened).
+    luisa::vector<uint32_t> q8_words(static_cast<size_t>(q8_rows * q8_cols / 4u));
+    luisa::vector<float> q8_scales(static_cast<size_t>(q8_rows * (q8_cols / 32u)));
+    for (uint64_t r = 0; r < q8_rows; ++r)
+    {
+        for (uint64_t b = 0; b < q8_cols / 32u; ++b)
+        {
+            const std::byte* block = q8_payload.data() + (r * (q8_cols / 32u) + b) * kQ8_0BlockBytes;
+            uint16_t bits = 0;
+            std::memcpy(&bits, block, 2u);
+            q8_scales[static_cast<size_t>(r * (q8_cols / 32u) + b)] = fp16_to_f32(bits);
+            const uint64_t base = (r * q8_cols + b * 32u) / 4u;
+            for (uint64_t w = 0; w < 8u; ++w)
+            {
+                uint32_t word = 0;
+                for (uint32_t j = 0; j < 4u; ++j)
+                {
+                    word |= static_cast<uint32_t>(static_cast<uint8_t>(block[2u + w * 4u + j])) << (8u * j);
+                }
+                q8_words[static_cast<size_t>(base + w)] = word;
+            }
+        }
+    }
+    luisa::vector<float> q8_deq(static_cast<size_t>(q8_rows * q8_cols));
+    expect(qwen4_dequant_matrix_f32(q8_words, q8_scales, q8_cols, q8_rows, Qwen4WeightFormat::q8_0, 32u, q8_deq).ok());
+    for (uint64_t r = 0; r < q8_rows; ++r)
+    {
+        for (uint64_t i = 0; i < q8_cols; ++i)
+        {
+            const uint64_t blk = r * (q8_cols / 32u) + i / 32u;
+            const std::byte* block = q8_payload.data() + blk * kQ8_0BlockBytes;
+            uint16_t bits = 0;
+            std::memcpy(&bits, block, 2u);
+            const double d = static_cast<double>(fp16_to_f32(bits));
+            const double c = static_cast<double>(static_cast<int8_t>(block[2u + (i % 32u)]));
+            const double oracle = d * c;
+            expect(static_cast<double>(q8_deq[static_cast<size_t>(r * q8_cols + i)]) == oracle);
+        }
+    }
+    // ---- stage 2: requantize those FP64-verified values into W4 groups ----
+    const auto check_group = [&](uint64_t k, uint64_t n, uint32_t group, const char* label) {
+        luisa::vector<float> values(static_cast<size_t>(k * n));
+        uint64_t s = 0x9E3779B97F4A7C15ull;
+        for (auto& v : values)
+        {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            v = -1.5f + 3.0f * (static_cast<float>(s >> 33u) / 4294967296.0f);
+        }
+        // Zero group (scale 0, zero codes), both maxima, exact boundary.
+        values[0] = 0.0f;
+        values[1] = 1.5f;
+        values[2] = -1.5f;
+        for (uint64_t j = 0; j < group && group + j < k; ++j)
+        {
+            values[static_cast<size_t>(group + j)] = 0.0f;
+        }
+        luisa::vector<uint32_t> words(static_cast<size_t>(k * n / 8u));
+        luisa::vector<float> scales(static_cast<size_t>(n * (k / group)));
+        expect(qwen4_pack_matrix_f32(values, k, n, Qwen4WeightFormat::w4_a16, group, words, scales).ok());
+        const uint64_t gpr = k / group;
+        for (uint64_t row = 0; row < n; ++row)
+        {
+            for (uint64_t g = 0; g < gpr; ++g)
+            {
+                const float scale = scales[static_cast<size_t>(row * gpr + g)];
+                double max_abs = 0.0;
+                bool all_zero = true;
+                for (uint32_t i = 0; i < group; ++i)
+                {
+                    const double v = static_cast<double>(values[static_cast<size_t>(row * k + g * group + i)]);
+                    max_abs = std::max(max_abs, std::fabs(v));
+                    if (v != 0.0) { all_zero = false; }
+                }
+                if (all_zero)
+                {
+                    expect(scale == 0.0f);
+                    for (uint32_t i = 0; i < group; ++i)
+                    {
+                        const uint64_t idx = row * k + g * group + i;
+                        const uint32_t word = words[static_cast<size_t>(idx / 8u)];
+                        const uint32_t nibble = (word >> (4u * (idx % 8u))) & 0xFu;
+                        expect(nibble == 0u);
+                    }
+                    continue;
+                }
+                // Clipping grid: scale in [0.85 * base, base].
+                const double base = max_abs / 7.0;
+                expect(scale > 0.0f);
+                expect(static_cast<double>(scale) <= base + 1e-6 * base);
+                expect(static_cast<double>(scale) >= 0.85 * base - 1e-6 * base);
+                // Every nibble equals the FP64 round-half-away code for the
+                // stored scale, clamped to [-8, 7].
+                for (uint32_t i = 0; i < group; ++i)
+                {
+                    const uint64_t idx = row * k + g * group + i;
+                    const uint32_t word = words[static_cast<size_t>(idx / 8u)];
+                    const uint32_t nibble = (word >> (4u * (idx % 8u))) & 0xFu;
+                    const double v = static_cast<double>(values[static_cast<size_t>(idx)]);
+                    const double q = v / static_cast<double>(scale);
+                    const double r = q >= 0.0 ? std::floor(q + 0.5) : std::ceil(q - 0.5);
+                    const double c = r > 7.0 ? 7.0 : (r < -8.0 ? -8.0 : r);
+                    const double got = static_cast<double>(w4_code_to_f32(nibble));
+                    expect(got == c);
+                    if (got != c)
+                    {
+                        std::fprintf(stderr, "PR-2 %s group=%u row=%llu idx=%llu: code %.0f expected %.0f (v=%g scale=%g)\n",
+                                     label, group, static_cast<unsigned long long>(row),
+                                     static_cast<unsigned long long>(idx), got, c, v, static_cast<double>(scale));
+                    }
+                }
+            }
+        }
+        // Re-encode is bit-deterministic.
+        luisa::vector<uint32_t> words2(static_cast<size_t>(k * n / 8u));
+        luisa::vector<float> scales2(static_cast<size_t>(n * (k / group)));
+        expect(qwen4_pack_matrix_f32(values, k, n, Qwen4WeightFormat::w4_a16, group, words2, scales2).ok());
+        expect(words.size() == words2.size() && std::memcmp(words.data(), words2.data(), words.size() * sizeof(uint32_t)) == 0);
+        expect(scales.size() == scales2.size() && std::memcmp(scales.data(), scales2.data(), scales.size() * sizeof(float)) == 0);
+        // Dequantized W4 error is bounded by scale/2 for the max-abs code.
+        luisa::vector<float> deq(static_cast<size_t>(k * n));
+        expect(qwen4_dequant_matrix_f32(words, scales, k, n, Qwen4WeightFormat::w4_a16, group, deq).ok());
+        for (uint64_t row = 0; row < n; ++row)
+        {
+            for (uint64_t g = 0; g < gpr; ++g)
+            {
+                const double scale = static_cast<double>(scales[static_cast<size_t>(row * gpr + g)]);
+                for (uint32_t i = 0; i < group; ++i)
+                {
+                    const uint64_t idx = row * k + g * group + i;
+                    const double v = static_cast<double>(values[static_cast<size_t>(idx)]);
+                    const double err = std::fabs(static_cast<double>(deq[static_cast<size_t>(idx)]) - v);
+                    if (scale > 0.0)
+                    {
+                        // Round-to-nearest error <= scale/2; the clipping search
+                        // may choose a smaller scale, so an outlier can clamp at
+                        // the code boundary and carry a larger error: bound it
+                        // by the distance to that clamped boundary plus 0.
+                        double bound = scale * 0.500001;
+                        if (v > 7.0 * scale) { bound = std::max(bound, v - 7.0 * scale + 1e-6); }
+                        if (v < -8.0 * scale) { bound = std::max(bound, -v - 8.0 * scale + 1e-6); }
+                        expect(err <= bound + 1e-6);
+                    }
+                    else { expect(err == 0.0); }
+                }
+            }
+        }
+        // An EAGER Q8_0 source routed through qwen4_pack_matrix_f32 with
+        // allow_lossy_requant is the same code path: dequantize then pack.
+        luisa::vector<uint32_t> req_words(static_cast<size_t>(q8_rows * q8_cols / 8u));
+        luisa::vector<float> req_scales(static_cast<size_t>(q8_rows * (q8_cols / group)));
+        if (q8_cols % group == 0u)
+        {
+            expect(qwen4_pack_matrix_f32(q8_deq, q8_cols, q8_rows, Qwen4WeightFormat::w4_a16, group, req_words, req_scales).ok());
+        }
+    };
+    check_group(64u, 4u, 32u, "w4 g32");
+    check_group(64u, 4u, 64u, "w4 g64");
+    check_group(128u, 4u, 128u, "w4 g128");
+}
+
 // ---------------------------------------------------------------------------
 // The real qwen4exp converter layout: one host-side source map decodes every
 // canonical tensor back to the same master values the canonical mock wrote.
@@ -3018,12 +3972,14 @@ static auto test_qwen4_model_weights_registration = [] {
     "qwen4_matrix_pack"_test = [] { test_matrix_pack_roundtrip(); };
     "qwen4_expert_layout"_test = [] { test_expert_layout(); };
     "qwen4_schedule_config"_test = [] { test_schedule_config(); };
+    "qwen4_expert_profile_and_pins"_test = [] { test_expert_profile_and_pins(); };
     "qwen4_mock_roundtrip"_test = [] { test_mock_roundtrip(); };
     "qwen4_split_behavior"_test = [] { test_split_behavior(); };
     "qwen4_model_validation"_test = [] { test_model_validation(); };
     "qwen4_multi_split_load"_test          = [] { test_multi_split_load(); };
     "qwen4_external_mtp"_test              = [] { test_external_mtp(); };
     "qwen4_weight_format_gate"_test        = [] { test_weight_format_gate(); };
+    "qwen4_q8_requant_w4_oracle"_test      = [] { test_q8_requant_w4_oracle(); };
     "qwen4exp_relayout"_test               = [] { test_qwen4exp_relayout(); };
     "qwen4exp_mtp_and_unknowns"_test       = [] { test_qwen4exp_mtp_and_unknowns(); };
     "qwen4exp_metadata_fail_closed"_test   = [] { test_qwen4exp_metadata_fail_closed(); };

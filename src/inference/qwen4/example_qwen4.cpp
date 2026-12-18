@@ -44,6 +44,7 @@
 #include "inference/qwen4/qwen4_mock.h"
 #include "inference/qwen4/qwen4_model.h"
 #include "inference/qwen4/qwen4_mtp.h"
+#include "inference/qwen4/qwen4_profile.h"
 #include "inference/qwen4/qwen4_tokenizer.h"
 
 using namespace luisa;
@@ -79,7 +80,17 @@ void print_usage(const char* argv0)
         "  --w4-group <32|64|128>     default 64 (auto 32 under --mock when unset)\n"
         "  --ple-format <f>           bf16 (default) | q8_0 | q5_1 | iq4_nl\n"
         "  --vram-budget <MiB>        0 = auto (2 GiB mock / 8 GiB real)\n"
-        "  --no-offload               every routed expert persistent (fail-closed OOM)\n"
+"  --no-offload every routed expert persistent (fail-closed OOM)\n"
+          "  --allow-requant explicit opt-in: Q8_0 source -> non-Q8 destination\n"
+          " (lossy dequantize + requantize; default rejects Q8_0 sources)\n"
+        "  --cuda-graph               opt-in CUDA graph replay for R1 (--no-offload)\n"
+          " DSL decode; unsupported on cuda_nvrtc/DX/VK/R2 (fail-closed)\n"
+        "  --expert-profile <json>    load a routing profile and pin hot experts\n"
+        "  --expert-profile-out <json> write the updated profile after success\n"
+        "  --dynamic-resident-ratio <f> dynamic reserve fraction (default 0.25 with profile)\n"
+        "  --host-content-cache-mib <MiB> optional packed-content host cache (0 off)\n"
+        "  --factory-inflight-mib <MiB>   cap bytes of concurrent expert factories (0 unlimited)\n"
+        "  --async-prefetch           dedicated upload stream + readiness events\n"
         "  --no-parallel-repack       pack expert matrices serially (A/B; default parallel)\n"
         "  --host-cache-mib <MiB>     reusable factory host-block pool cap (default 256, 0 off)\n"
         "  --prefetch-on-create       eager pre-upload of pre-allocated experts (default off)\n"
@@ -137,9 +148,18 @@ struct Cli {
     uint32_t draft_depth{3u};
     uint64_t vram_budget_mib{0u};
     bool no_offload{false};
+    bool allow_requant{false};
+    bool cuda_graph{false};
     bool parallel_repack{true};
     uint64_t host_cache_mib{256u};
     bool prefetch_on_create{false};
+    luisa::string expert_profile;
+    luisa::string expert_profile_out;
+    float dynamic_resident_ratio{0.0f}; // 0 = default (0.25 with profile)
+    bool dynamic_resident_ratio_set{false};
+    uint64_t host_content_cache_mib{0u};
+    uint64_t factory_inflight_mib{0u};
+    bool async_prefetch{false};
     uint32_t max_context{0u}; // 0 = default (128 mock / 2048 real)
     Qwen4ReasoningEffort effort{Qwen4ReasoningEffort::high};
     luisa::string prompt{"Hello Qwen4!"};
@@ -224,6 +244,14 @@ struct Cli {
         {
             cli.no_offload = true;
         }
+        else if (arg == "--allow-requant")
+        {
+            cli.allow_requant = true;
+        }
+        else if (arg == "--cuda-graph")
+        {
+            cli.cuda_graph = true;
+        }
         else if (arg == "--no-parallel-repack")
         {
             cli.parallel_repack = false;
@@ -240,6 +268,51 @@ struct Cli {
         else if (arg == "--prefetch-on-create")
         {
             cli.prefetch_on_create = true;
+        }
+        else if (arg == "--expert-profile")
+        {
+            const char *v = next("--expert-profile");
+            if (v == nullptr) { return false; }
+            cli.expert_profile = v;
+        }
+        else if (arg == "--expert-profile-out")
+        {
+            const char* v = next("--expert-profile-out");
+            if (v == nullptr) { return false; }
+            cli.expert_profile_out = v;
+        }
+        else if (arg == "--dynamic-resident-ratio")
+        {
+            const char *v = next("--dynamic-resident-ratio");
+            if (v == nullptr || !parse_f32(v, cli.dynamic_resident_ratio) ||
+                !(cli.dynamic_resident_ratio >= 0.0f) || cli.dynamic_resident_ratio > 1.0f)
+            {
+                std::fprintf(stderr, "invalid --dynamic-resident-ratio (must be inside [0, 1])\n");
+                return false;
+            }
+            cli.dynamic_resident_ratio_set = true;
+        }
+        else if (arg == "--host-content-cache-mib")
+        {
+            const char* v = next("--host-content-cache-mib");
+            if (v == nullptr || !parse_u64(v, cli.host_content_cache_mib))
+            {
+                std::fprintf(stderr, "invalid --host-content-cache-mib (MiB)\n");
+                return false;
+            }
+        }
+        else if (arg == "--factory-inflight-mib")
+        {
+            const char* v = next("--factory-inflight-mib");
+            if (v == nullptr || !parse_u64(v, cli.factory_inflight_mib))
+            {
+                std::fprintf(stderr, "invalid --factory-inflight-mib (MiB)\n");
+                return false;
+            }
+        }
+        else if (arg == "--async-prefetch")
+        {
+            cli.async_prefetch = true;
         }
         else if (arg == "--model")
         {
@@ -556,7 +629,7 @@ struct Cli {
         auto m = Qwen4Model::load(gguf, cli.mtp);
         if (!m.ok()) { return report(m.status, "Qwen4Model::load"); }
         model = std::move(*m.value);
-        if (auto s = qwen4_validate_checkpoint_weight_format(model, cli.weight_format); !s.ok())
+        if (auto s = qwen4_validate_checkpoint_weight_format(model, cli.weight_format, cli.allow_requant); !s.ok())
         {
             return report(s, "checkpoint weight-format check");
         }
@@ -565,6 +638,29 @@ struct Cli {
         std::printf("checkpoint: %s (layers=%u experts=%ux%u vocab=%u mtp_weights=%d)\n", cli.model_path.c_str(), geometry.num_layers, geometry.moe_num_experts, geometry.num_layers, geometry.vocab_size, model.has_mtp() ? 1 : 0);
         std::printf("mtp weights: %s\n", gguf.has_external_mtp() ? "external --mtp-file" : "bundled");
     }
+    bool checkpoint_has_q8 = false;
+    luisa::string checkpoint_source_format = is_mock ? "f32" : "bf16_or_f32";
+    if (!is_mock)
+    {
+        bool has_bf16 = false;
+        bool has_f32 = false;
+        const auto scan_source = [&](const Qwen4TensorRef &ref) noexcept {
+            switch (static_cast<luisa::qwen::GgufTensorType>(ref.gguf_type))
+            {
+                case luisa::qwen::GgufTensorType::q8_0: checkpoint_has_q8 = true; break;
+                case luisa::qwen::GgufTensorType::bf16: has_bf16 = true; break;
+                case luisa::qwen::GgufTensorType::f32: has_f32 = true; break;
+                default: break;
+            }
+        };
+        for (const auto &ref : model.persistent_tensors()) { scan_source(ref); }
+        for (const auto &ref : model.expert_tensors()) { scan_source(ref); }
+        if (checkpoint_has_q8) { checkpoint_source_format = "q8_0"; }
+        else if (has_bf16) { checkpoint_source_format = "bf16"; }
+        else if (has_f32) { checkpoint_source_format = "f32"; }
+    }
+    const bool q8_requant_active = checkpoint_has_q8 && cli.allow_requant &&
+                                   cli.weight_format != Qwen4WeightFormat::q8_0;
 
     // ---- 2. device (explicit --backend, else first available of cuda/dx/vk) ----
     compute::Context context{argv[0]};
@@ -608,18 +704,84 @@ struct Cli {
     info.options.weights.max_reserved_bytes =
         cli.vram_budget_mib != 0u ? cli.vram_budget_mib * 1024ull * 1024ull : (is_mock ? 2ull : 8ull) * 1024ull * 1024ull * 1024ull;
     info.options.weights.disable_offload = cli.no_offload;
+    info.options.weights.allow_lossy_requant = cli.allow_requant;
     info.options.weights.parallel_expert_repack = cli.parallel_repack;
     info.options.weights.host_cache_bytes = cli.host_cache_mib * 1024ull * 1024ull;
     info.options.weights.prefetch_on_create = cli.prefetch_on_create;
+    info.options.weights.host_content_cache_bytes = cli.host_content_cache_mib * 1024ull * 1024ull;
+    info.options.weights.factory_inflight_bytes_limit = cli.factory_inflight_mib * 1024ull * 1024ull;
+    info.options.weights.enable_async_prefetch = cli.async_prefetch;
+    // PR-9A: expert profile loading (fail closed on malformed/mismatched files).
+    Qwen4ExpertProfile loaded_profile{};
+    Qwen4CheckpointFingerprint fingerprint{};
+    bool have_fingerprint = false;
+    if (!cli.expert_profile.empty() || !cli.expert_profile_out.empty())
+    {
+        if (is_mock)
+        {
+            // Mock checkpoints have no GGUF files; build a fingerprint from the
+            // mock geometry/seed so profiles round-trip on fixtures. Explicit
+            // profile files are not loaded against mocks (fail closed).
+            if (!cli.expert_profile.empty())
+            {
+                std::fprintf(stderr, "--expert-profile requires --model (no file checkpoint to verify)\n");
+                return 2;
+            }
+        }
+        else
+        {
+            auto fp = qwen4_checkpoint_fingerprint(gguf);
+            if (!fp.ok()) { return report(fp.status, "qwen4_checkpoint_fingerprint"); }
+            fingerprint = *fp.value;
+            have_fingerprint = true;
+        }
+    }
+    bool profile_guided = false;
+    if (!cli.expert_profile.empty())
+    {
+        luisa::filesystem::path profile_path;
+        if (!luisa::path_from_narrow(cli.expert_profile, profile_path))
+        {
+            std::fprintf(stderr, "invalid --expert-profile path\n");
+            return 2;
+        }
+        const bool profile_mtp = cli.mtp && model.has_mtp();
+        auto lp = load_expert_profile(profile_path, geometry, profile_mtp, fingerprint);
+        if (!lp.ok()) { return report(lp.status, "load_expert_profile"); }
+        loaded_profile = std::move(*lp.value);
+        info.options.weights.profile_hits = loaded_profile.hits;
+        info.options.weights.profile_guided_residency = true;
+        if (cli.dynamic_resident_ratio_set)
+        {
+            info.options.weights.dynamic_resident_ratio = cli.dynamic_resident_ratio;
+        }
+        profile_guided = true;
+    }
+    else if (cli.dynamic_resident_ratio_set)
+    {
+        info.options.weights.dynamic_resident_ratio = cli.dynamic_resident_ratio;
+    }
     info.options.ngram.mode = cli.ngram_mode;
     info.options.ngram.ple_format = cli.ple_format;
     info.options.enable_mtp = cli.mtp;
+    info.options.caps.enable_cuda_graphs = cli.cuda_graph;
     info.options.max_context = cli.max_context != 0u ? cli.max_context : (is_mock ? 128u : 2048u);
     info.norm_convention = Qwen4NormConvention::one_plus_w;
     info.kv_dtype = luisa::qwen::QwenKvDType::f32;
     info.max_prefill_chunk = std::max(64u, cli.draft_depth + 1u);
     info.qsa_query_chunk = info.max_prefill_chunk;
     info.bench_mode = cli.bench_mode;
+    if (q8_requant_active)
+    {
+        // PR-2: loud warning only for the actual Q8-source opt-in conversion;
+        // BF16/F32 conversion does not require --allow-requant.
+        std::fprintf(stderr,
+                     "WARNING: --allow-requant set: source Q8_0 checkpoint -> destination %s (group %u) "
+                     "performs lossy dequantize + requantize; greedy token parity with Q8_0 is no longer "
+                     "guaranteed (quality is reported separately).\n",
+                     qwen4_weight_format_name(cli.weight_format).data(),
+                     static_cast<unsigned>(info.options.weights.w4_group));
+    }
     auto engine_r                        = is_mock ? Qwen4Engine::create_from_mock(device, stream, mock, info) : Qwen4Engine::create_from_gguf(device, stream, gguf, model, info);
     if (!engine_r.ok()) { return report(engine_r.status, "Qwen4Engine::create"); }
     auto engine = std::move(*engine_r.value);
@@ -658,24 +820,40 @@ struct Cli {
     if (!cli.mtp)
     {
         if (auto s = engine->reset(); !s.ok()) { return report(s, "engine reset"); }
-        luisa::vector<float> logits;
-        if (auto s = engine->prefill(prompt_ids, &logits); !s.ok())
+        if (cli.temperature == 0.0f)
         {
-            return report(s, "prefill");
-        }
-        auto next = engine->sample_next_token(logits, sample, 0u);
-        if (!next.ok()) { return report(next.status, "sample"); }
-        output.push_back(*next.value);
-        uint64_t step = 1u;
-        while (output.size() < cli.max_tokens && !tokenizer.is_stop_token(output.back()))
-        {
-            if (auto s = engine->decode(output.back(), &logits); !s.ok())
+            // PR-3B: greedy-only checked device argmax (8-byte result D2H).
+            auto first = engine->prefill_greedy(prompt_ids);
+            if (!first.ok()) { return report(first.status, "prefill_greedy"); }
+            output.push_back(first.value->token_id);
+            while (output.size() < cli.max_tokens && !tokenizer.is_stop_token(output.back()))
             {
-                return report(s, "decode");
+                auto t = engine->decode_greedy(output.back());
+                if (!t.ok()) { return report(t.status, "decode_greedy"); }
+                output.push_back(t.value->token_id);
             }
-            auto t = engine->sample_next_token(logits, sample, step++);
-            if (!t.ok()) { return report(t.status, "sample"); }
-            output.push_back(*t.value);
+        }
+        else
+        {
+            luisa::vector<float> logits;
+            if (auto s = engine->prefill(prompt_ids, &logits); !s.ok())
+            {
+                return report(s, "prefill");
+            }
+            auto next = engine->sample_next_token(logits, sample, 0u);
+            if (!next.ok()) { return report(next.status, "sample"); }
+            output.push_back(*next.value);
+            uint64_t step = 1u;
+            while (output.size() < cli.max_tokens && !tokenizer.is_stop_token(output.back()))
+            {
+                if (auto s = engine->decode(output.back(), &logits); !s.ok())
+                {
+                    return report(s, "decode");
+                }
+                auto t = engine->sample_next_token(logits, sample, step++);
+                if (!t.ok()) { return report(t.status, "sample"); }
+                output.push_back(*t.value);
+            }
         }
     }
     else
@@ -710,6 +888,57 @@ struct Cli {
     }
     const double gen_ms = gen_clock.toc();
 
+    // PR-9A: write the updated expert profile after a successful synchronized
+    // run (atomic temp+rename; a failed run never reaches here and leaves the
+    // previous profile untouched).
+    if (!cli.expert_profile_out.empty() && engine->weights() != nullptr)
+    {
+        luisa::filesystem::path out_path;
+        if (!luisa::path_from_narrow(cli.expert_profile_out, out_path))
+        {
+            std::fprintf(stderr, "invalid --expert-profile-out path\n");
+            return 2;
+        }
+        // Merge the in-memory cumulative hits (this run) with any loaded profile.
+        Qwen4ExpertProfile out_profile;
+        {
+            Qwen4CheckpointFingerprint fp{};
+            if (!is_mock && have_fingerprint) { fp = fingerprint; }
+            const bool profile_mtp = cli.mtp && (is_mock ? mock.has_mtp : model.has_mtp());
+            auto empty = Qwen4ExpertProfile::make_empty(geometry, profile_mtp, fp);
+            if (!empty.ok()) { return report(empty.status, "make_empty profile"); }
+            out_profile = std::move(*empty.value);
+            if (profile_guided && loaded_profile.hits.size() == out_profile.hits.size())
+            {
+                out_profile.hits = loaded_profile.hits;
+            }
+        }
+        const auto counts = engine->weights()->expert_hit_counts();
+        {
+            // The store's canonical order is trunk layers then the MTP layer
+            // (same as out_profile.hits); add this run's cumulative counts.
+            const uint32_t group_count = geometry.num_layers + (geometry.has_mtp ? 1u : 0u);
+            const uint64_t expected = static_cast<uint64_t>(group_count) * geometry.moe_num_experts;
+            const uint64_t out_expected = static_cast<uint64_t>(geometry.num_layers + (out_profile.has_mtp ? 1u : 0u)) * geometry.moe_num_experts;
+            for (uint64_t i = 0u; i < counts.size() && i < out_profile.hits.size(); ++i)
+            {
+                (void)expected;
+                (void)out_expected;
+                const auto v = out_profile.hits[static_cast<size_t>(i)];
+                const auto add = counts[static_cast<size_t>(i)];
+                out_profile.hits[static_cast<size_t>(i)] = (v > UINT64_MAX - add) ? UINT64_MAX : v + add;
+            }
+            out_profile.source_backend = backend;
+            out_profile.source_weight_format = luisa::string{qwen4_weight_format_name(cli.weight_format)};
+            out_profile.source_note = "example_qwen4";
+        }
+        if (auto s = save_expert_profile_atomic(out_path, out_profile); !s.ok())
+        {
+            return report(s, "save_expert_profile_atomic");
+        }
+        std::printf("expert profile: wrote %s\n", cli.expert_profile_out.c_str());
+    }
+
     // ---- 7. report ------------------------------------------------------------------------
     luisa::string ids;
     for (size_t i = 0u; i < output.size(); ++i)
@@ -737,9 +966,15 @@ struct Cli {
         std::printf("MTP timing: draft=%.2f ms verify=%.2f ms rollback=%.2f ms\n", mtp_stats.total_draft_ms, mtp_stats.total_verify_ms, mtp_stats.total_rollback_ms);
     }
     const auto mem = engine->memory_snapshot();
+    const uint64_t offload_logical_pool_bytes = engine->weights()->offload_logical_bytes();
     std::printf("memory: vram_total=%.1f MiB (persistent=%.1f offload_resident=%.1f "
                 "qsa_kv=%.1f gdn=%.1f ple=%.1f act=%.1f mtp_state=%.1f) host_table=%.1f MiB\n",
                 mem.vram_total_tracked / 1048576.0, mem.vram_persistent_weights / 1048576.0, mem.vram_offload_resident / 1048576.0, mem.vram_qsa_kv_committed / 1048576.0, mem.vram_gdn_state / 1048576.0, mem.vram_ple_state / 1048576.0, mem.vram_activations / 1048576.0, mem.vram_mtp_state / 1048576.0, mem.host_ngram_table / 1048576.0);
+    // PR-1B: host_offload_weights is retained host offload bytes (eager/factory
+    // payload + idle pool + detached in-flight payload); the logical virtual
+    // pool size is a separate metadata-only value (never a host RAM gauge).
+    std::printf("memory_host: offload_retained=%.1f MiB offload_logical_pool=%.1f MiB\n",
+                mem.host_offload_weights / 1048576.0, offload_logical_pool_bytes / 1048576.0);
 
     // ---- 8. benchmark export (Rule 5) --------------------------------------------------------
     if (!cli.bench_out.empty())
@@ -756,6 +991,16 @@ struct Cli {
         metadata.emplace("kernel_mode", luisa::string{qwen4_kernel_mode_name(cli.kernel_mode)});
         metadata.emplace("ngram_mode", luisa::string{qwen4_ngram_mode_name(cli.ngram_mode)});
         metadata.emplace("weight_format", luisa::string{ qwen4_weight_format_name(cli.weight_format) });
+        metadata.emplace("allow_requant", cli.allow_requant ? "true" : "false");
+    metadata.emplace("graph_requested", cli.cuda_graph ? "true" : "false");
+    metadata.emplace("graph_replay", engine->graph_replay_active() ? "true" : "false");
+    metadata.emplace("graph_segments", std::to_string(engine->last_forward_graph_segments()).c_str());
+    metadata.emplace("graph_reason", engine->graph_reason().c_str());
+        metadata.emplace("weight_w4_group", std::to_string(info.options.weights.w4_group).c_str());
+        metadata.emplace("requant_source_format", checkpoint_source_format);
+        metadata.emplace("requant_active", q8_requant_active ? "true" : "false");
+        metadata.emplace("requant_destination_format", luisa::string{ qwen4_weight_format_name(cli.weight_format) });
+        metadata.emplace("requant_destination_group", std::to_string(info.options.weights.w4_group).c_str());
         metadata.emplace("ple_format", luisa::string{qwen4_ple_format_name(cli.ple_format)});
         metadata.emplace("enable_mtp", cli.mtp ? "true" : "false");
         metadata.emplace("draft_depth", std::to_string(cli.draft_depth).c_str());
@@ -764,6 +1009,8 @@ struct Cli {
         metadata.emplace("generated_tokens", std::to_string(output.size()).c_str());
         metadata.emplace("temperature", std::to_string(cli.temperature).c_str());
         metadata.emplace("seed", std::to_string(cli.seed).c_str());
+        metadata.emplace("offload_logical_pool_mib", std::to_string(static_cast<double>(offload_logical_pool_bytes) / 1048576.0).c_str());
+        metadata.emplace("host_offload_retained_mib", std::to_string(static_cast<double>(mem.host_offload_weights) / 1048576.0).c_str());
         if (auto s = engine->bench_context().export_all(out_dir, metadata); !s.ok())
         {
             return report(s, "bench export_all");

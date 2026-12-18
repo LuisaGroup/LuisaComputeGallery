@@ -264,6 +264,35 @@ struct Qwen4Launch {
 // One 32-lane warp per work item, 4 warps per 128-thread block.
 [[nodiscard]] Result<Qwen4Launch> qwen4_plan_warp_launch(uint64_t warp_count) noexcept;
 
+// ---- PR-3A packed-GEMV planning / dispatch gates ---------------------------
+// Per-warp scale-cache budget (floats): 4 warps x 256 = 1024 floats = 4 KiB of
+// TGSM, well under the 32 KiB DX12 TGSM limit. The scale cache is only selected
+// when gpr = ceil(K / group) <= this per-warp cap; otherwise the legacy kernel
+// keeps loading scales from global memory.
+inline constexpr uint32_t kQwen4GemvScaleCachePerWarp = 256u;
+
+// Host-computed checked log2 of the packed-word scale group:
+//   group_words = group / pack(format)
+// must be nonzero and a power of two. BF16 bypasses scales and returns 0.
+[[nodiscard]] Result<uint32_t> qwen4_gemv_group_shift_host(Qwen4WeightFormat format, uint32_t group) noexcept;
+
+// Host-side dispatch plan for one packed GEMV call (independent of M):
+//  * group_shift: checked host log2(group / pack);
+//  * scale_cache:  scaled format and gpr <= kQwen4GemvScaleCachePerWarp;
+//  * vectorized:   scale_cache && scaled format && 16-byte-aligned x/w view
+//                  offsets && K pack-aligned && words % 4 == 0 && a scale group
+//                  spans whole uint4s (group_words % 4 == 0), so the aligned
+//                  uint4 weight loads and float4 activation rows never cross a
+//                  row/subview end or a scale group. BF16 stays on legacy.
+struct Qwen4GemvDispatchPlan {
+    uint32_t group_shift{0};
+    bool scale_cache{false};
+    bool vectorized{false};
+};
+[[nodiscard]] Result<Qwen4GemvDispatchPlan> qwen4_plan_packed_gemv(
+    Qwen4WeightFormat format, uint32_t group, uint32_t K, uint64_t x_offset_bytes,
+    uint64_t w_offset_bytes) noexcept;
+
 // ---- kernel factories -------------------------------------------------------
 // Every factory is device-free and captures nothing; the returned kernel
 // composes into a compute::CommandList through Qwen4DslOps (or directly).
@@ -281,14 +310,34 @@ make_qwen4_embed_replicate4_kernel(Qwen4WeightFormat format) noexcept;
 
 // 2. packed_gemv: one warp per output column n; one pass over K with M
 //    register accumulators (M in [1, 8]); FP32 accumulation; optional residual.
+//    `group_shift` is the host-checked log2(group / pack) uniform (replaces
+//    the former device while-loop). The legacy kernel is the geometry/parity
+//    fallback; the cached and vectorized kernels below preserve its exact
+//    per-output FP32 accumulation/warp-reduction order.
 using Qwen4PackedGemvKernel = compute::Kernel2D<void(
     compute::Buffer<float> /*x [M, K]*/, compute::Buffer<uint32_t> /*w packed [N, K]*/,
     compute::Buffer<float> /*scales*/, compute::Buffer<float> /*residual [M, N] (dummy when none)*/,
     compute::Buffer<float> /*y [M, N]*/, uint32_t /*M*/, uint32_t /*N*/, uint32_t /*K*/,
-    uint32_t /*scale_group*/, uint32_t /*has_residual*/
+    uint32_t /*scale_group*/, uint32_t /*group_shift*/, uint32_t /*has_residual*/
 )>;
 [[nodiscard]] Qwen4PackedGemvKernel
 make_qwen4_packed_gemv_kernel(Qwen4WeightFormat format) noexcept;
+// Scalar-word kernel with the per-column group scales cached in TGSM once per
+// warp (selected for scaled formats when gpr <= kQwen4GemvScaleCachePerWarp).
+// Budget: 4 warps x kQwen4GemvScaleCachePerWarp floats = 4 KiB TGSM.
+[[nodiscard]] Qwen4PackedGemvKernel
+make_qwen4_packed_gemv_cached_kernel(Qwen4WeightFormat format) noexcept;
+// Aligned float4/uint4 specialization for the scaled formats (FP8/Q8/W4; BF16
+// stays on the legacy kernel). Same word/lane walk and warp reduction as the
+// legacy kernel; requires 16-byte-aligned x/w views and words % 4 == 0.
+using Qwen4PackedGemvVecKernel = compute::Kernel2D<void(
+    compute::Buffer<float4> /*x [M, K] as float4*/, compute::Buffer<uint4> /*w packed as uint4*/,
+    compute::Buffer<float> /*scales*/, compute::Buffer<float> /*residual [M, N] (dummy when none)*/,
+    compute::Buffer<float> /*y [M, N]*/, uint32_t /*M*/, uint32_t /*N*/, uint32_t /*K*/,
+    uint32_t /*scale_group*/, uint32_t /*group_shift*/, uint32_t /*has_residual*/
+)>;
+[[nodiscard]] Qwen4PackedGemvVecKernel
+make_qwen4_packed_gemv_vec_kernel(Qwen4WeightFormat format) noexcept;
 
 // 3. packed_gemm: one thread per (m, n) output (prefill M >= 1); FP32
 //    accumulation; optional residual. 2D plan rows=M, cols=N (folded).
@@ -300,6 +349,35 @@ using Qwen4PackedGemmKernel = compute::Kernel2D<void(
 )>;
 [[nodiscard]] Qwen4PackedGemmKernel
 make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) noexcept;
+
+// 3b. packed_gemv_hc_inject / packed_gemm_hc_inject (PR-4B): explicit
+//     hyper-connection inject projection epilogue. Compute dot[t, d] once with
+//     the EXACT same dot-product order as packed_gemv / packed_gemm, then
+//     update X_inout[t, c*H + d] += inj[t, c] * dot[t, d] in place for
+//     c = 0..C-1 in fixed ascending order. N == H is validated by the host
+//     wrapper (the projected columns are the hidden width). Optionally writes
+//     the plain block_out [M, N] (dummy view + write_block_out == 0 otherwise).
+using Qwen4PackedGemvHcInjectKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*x [M, K]*/, compute::Buffer<uint32_t> /*w packed [N, K]*/,
+    compute::Buffer<float> /*scales*/, compute::Buffer<float> /*inj [M, C]*/,
+    compute::Buffer<float> /*X_inout [M, C*H]*/,
+    compute::Buffer<float> /*block_out [M, N] (dummy when not written)*/, uint32_t /*M*/,
+    uint32_t /*N*/, uint32_t /*K*/, uint32_t /*scale_group*/, uint32_t /*group_shift*/,
+    uint32_t /*streams*/, uint32_t /*write_block_out*/
+)>;
+[[nodiscard]] Qwen4PackedGemvHcInjectKernel
+make_qwen4_packed_gemv_hc_inject_kernel(Qwen4WeightFormat format) noexcept;
+
+using Qwen4PackedGemmHcInjectKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*x [M, K]*/, compute::Buffer<uint32_t> /*w packed [N, K]*/,
+    compute::Buffer<float> /*scales*/, compute::Buffer<float> /*inj [M, C]*/,
+    compute::Buffer<float> /*X_inout [M, C*H]*/,
+    compute::Buffer<float> /*block_out [M, N] (dummy when not written)*/, uint32_t /*M*/,
+    uint32_t /*N*/, uint32_t /*K*/, uint32_t /*scale_group*/, uint32_t /*streams*/,
+    uint32_t /*write_block_out*/, uint32_t /*padded_cols*/
+)>;
+[[nodiscard]] Qwen4PackedGemmHcInjectKernel
+make_qwen4_packed_gemm_hc_inject_kernel(Qwen4WeightFormat format) noexcept;
 
 // 4. hc_branch_rmsnorm: one warp per (t, c) row over H dims.
 using Qwen4HcBranchRmsNormKernel = compute::Kernel2D<void(
@@ -340,6 +418,59 @@ using Qwen4HcPostInjectKernel = compute::Kernel2D<void(
     uint32_t /*hidden*/
 )>;
 [[nodiscard]] Qwen4HcPostInjectKernel make_qwen4_hc_post_inject_kernel() noexcept;
+
+// 5g. PR-5A hyper-connection pre-mix fusion. All three kernels consume the
+//     SAME packed weight ABI (format captured at compile time in DSL, runtime
+//     uniform in NVRTC) and preserve the packed_gemv per-column dot-product
+//     order (32-lane strided word walk + warp_active_sum).
+//
+//     hc_down_silu: r[t, b] = SiLU((W_down * norm_X)[t, b] / C); one warp per
+//     (t, b) over K = C*H. With hc_branch_rmsnorm before it and
+//     hc_up_mix_inject after it this is the three-launch baseline.
+using Qwen4HcDownSiluKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*norm_X [T, C*H]*/, compute::Buffer<uint32_t> /*w_down [B, C*H]*/,
+    compute::Buffer<float> /*scales_down*/, compute::Buffer<float> /*r_out [T, B]*/,
+    uint32_t /*tokens*/, uint32_t /*streams*/, uint32_t /*hidden*/,
+    uint32_t /*bottleneck*/, uint32_t /*scale_group*/
+)>;
+[[nodiscard]] Qwen4HcDownSiluKernel
+make_qwen4_hc_down_silu_kernel(Qwen4WeightFormat format) noexcept;
+
+//     hc_up_mix_inject: work item (t, d) computes the C up-projection dots of
+//     row d in fixed c = 0..C-1 order, applies sigmoid, multiplies normalized X
+//     and writes block_in[t, d] = sum_c / C. Independent work item (t, c)
+//     computes the inject projection dot over C*H and writes
+//     inj_out[t, c] = 2 * sigmoid(dot / C) in the SAME launch. When
+//     has_inject == 0, w_inject/s_inject/inj_out are never read/written (dummy
+//     views) and only the T*H up/mix warps are launched. K values (B for up,
+//     C*H for inject) must be pack-aligned (host validated).
+using Qwen4HcUpMixInjectKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*r [T, B]*/, compute::Buffer<float> /*norm_X [T, C*H]*/,
+    compute::Buffer<uint32_t> /*w_up [C*H, B]*/, compute::Buffer<float> /*scales_up*/,
+    compute::Buffer<uint32_t> /*w_inject [C, C*H]*/, compute::Buffer<float> /*scales_inject*/,
+    compute::Buffer<float> /*block_in [T, H]*/, compute::Buffer<float> /*inj_out [T, C]*/,
+    uint32_t /*tokens*/, uint32_t /*streams*/, uint32_t /*hidden*/,
+    uint32_t /*bottleneck*/, uint32_t /*scale_group*/, uint32_t /*has_inject*/
+)>;
+[[nodiscard]] Qwen4HcUpMixInjectKernel
+make_qwen4_hc_up_mix_inject_kernel(Qwen4WeightFormat format) noexcept;
+
+//     hc_norm_down_silu: two-launch candidate. One CTA per (t, b_tile) of 4
+//     columns computes the C RMSNorm scales independently (one warp per stream
+//     c in shared memory, same lane-strided reduction as hc_branch_rmsnorm),
+//     then each warp computes one down dot over the on-the-fly normalized X
+//     and applies SiLU before writing r. A designated DISJOINT CTA set
+//     (sub == 0) writes norm_X_out for the up/mix/inject launch; down CTAs
+//     never write norm_X_out, so there is no race and no cross-CTA barrier.
+using Qwen4HcNormDownSiluKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*X [T, C*H]*/, compute::Buffer<float> /*w_norm [C*H]*/,
+    compute::Buffer<float> /*norm_X_out [T, C*H]*/, compute::Buffer<uint32_t> /*w_down [B, C*H]*/,
+    compute::Buffer<float> /*scales_down*/, compute::Buffer<float> /*r_out [T, B]*/,
+    uint32_t /*tokens*/, uint32_t /*streams*/, uint32_t /*hidden*/,
+    uint32_t /*bottleneck*/, uint32_t /*scale_group*/, float /*eps*/, uint32_t /*one_plus_w*/
+)>;
+[[nodiscard]] Qwen4HcNormDownSiluKernel
+make_qwen4_hc_norm_down_silu_kernel(Qwen4WeightFormat format) noexcept;
 // 5e. mtp_fc_combine: the NextN/MTP FC input combine. nextn.eh_proj is
 // [e_norm(H) ; h_norm_stream(H)] -> H for EACH hyper-connection stream, so
 //   fc_embedding(e_norm) is applied once and added to every stream, while
@@ -385,7 +516,7 @@ using Qwen4GdnConvRingUpdateKernel = compute::Kernel2D<void(
 [[nodiscard]] Qwen4GdnConvRingUpdateKernel make_qwen4_gdn_conv_ring_update_kernel() noexcept;
 
 // 8. gdn_gates: one thread per (t, h): beta = sigmoid(b), g = -exp(a_log) *
-//    softplus(a + dt_bias).
+// softplus(a + dt_bias).
 using Qwen4GdnGatesKernel = compute::Kernel2D<void(
     compute::Buffer<float> /*a [T, Vh]*/, compute::Buffer<float> /*b [T, Vh]*/,
     compute::Buffer<float> /*a_log [Vh]*/, compute::Buffer<float> /*dt_bias [Vh]*/,
@@ -393,6 +524,32 @@ using Qwen4GdnGatesKernel = compute::Kernel2D<void(
     uint32_t /*tokens*/, uint32_t /*v_heads*/
 )>;
 [[nodiscard]] Qwen4GdnGatesKernel make_qwen4_gdn_gates_kernel() noexcept;
+
+// 8b. gdn_conv_ring_gates_fused (PR-4A): conv4 + SiLU + L2 norm + Q scale +
+//     V SiLU + per-(t, v_head) gates + the history-out update in ONE launch.
+//     Work items 0 .. T*(qk_heads+v_heads)-1 are the existing QK/V warp items
+//     (identical per-head math), followed by T*v_heads independent gate items
+//     (lane 0 of a warp each). When in_place_history != 0 (T == 1 decode) the
+//     history update is written IN-PLACE to history_out == history_in: each
+//     warp owns its disjoint channel slice and finishes every tap read for a
+//     channel before writing the shifted history for that same channel (the
+//     ascending j loop reads history_in[j+1] before it is overwritten, the
+//     same order as the legacy ring update). When in_place_history == 0
+//     (T > 1 prefill/chunk) history_out MUST NOT alias history_in: every token
+//     item reads the same initial history.
+using Qwen4GdnConvRingGatesFusedKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*qkv_in [T, QKV]*/, compute::Buffer<float> /*conv_w [QKV, K]*/,
+    compute::Buffer<float> /*a [T, Vh]*/, compute::Buffer<float> /*b [T, Vh]*/,
+    compute::Buffer<float> /*a_log [Vh]*/, compute::Buffer<float> /*dt_bias [Vh]*/,
+    compute::Buffer<float> /*history_in [(K-1), QKV]*/,
+    compute::Buffer<float> /*history_out [(K-1), QKV]*/,
+    compute::Buffer<float> /*q_out [T, Q]*/, compute::Buffer<float> /*k_out [T, K]*/,
+    compute::Buffer<float> /*v_out [T, V]*/, compute::Buffer<float> /*beta_out [T, Vh]*/,
+    compute::Buffer<float> /*g_out [T, Vh]*/, uint32_t /*tokens*/, uint32_t /*qk_heads*/,
+    uint32_t /*v_heads*/, uint32_t /*head_dim*/, uint32_t /*kernel*/, float /*eps*/,
+    uint32_t /*in_place_history*/
+)>;
+[[nodiscard]] Qwen4GdnConvRingGatesFusedKernel make_qwen4_gdn_conv_ring_gates_fused_kernel() noexcept;
 
 // 9. gdn_recurrent: one 128-thread block per V head; FP32 state update; Qwen4
 //    consecutive V-head pairing (qk_h = v_h / (v_heads / qk_heads)).
@@ -498,6 +655,94 @@ using Qwen4QsaIdxScoreKernel = compute::Kernel2D<void(
 )>;
 [[nodiscard]] Qwen4QsaIdxScoreKernel make_qwen4_qsa_idx_score_blocks_kernel() noexcept;
 
+// 12b. PR-5B qsa_prepare_append (f32/bf16 cache): one warp per (t, slot);
+//      slots = q_heads (q+gate) + kv_heads (K norm+RoPE -> K cache, V copy ->
+//      V cache) + idx_q_heads (idx_q) + 1 (raw idx k, un-normalized/un-rotated).
+//      Fuses qsa_prepare_qkv_idx with the element-wise K/V cache append.
+using Qwen4QsaPrepareAppendKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*q_gate [T, 2*Qh*D]*/, compute::Buffer<float> /*k_in [T, KVh*D]*/,
+    compute::Buffer<float> /*v_in [T, KVh*D]*/,
+    compute::Buffer<float> /*idx_qk [T, (idx_qh+1)*idx_D]*/, compute::Buffer<float> /*q_norm_w [D]*/,
+    compute::Buffer<float> /*k_norm_w [D]*/, compute::Buffer<float> /*idx_q_norm_w [idx_D]*/,
+    compute::Buffer<float> /*q_out [T, Qh*D]*/, compute::Buffer<float> /*gate_out [T, Qh*D]*/,
+    compute::Buffer<float> /*idx_q_out [T, idx_qh*idx_D]*/,
+    compute::Buffer<float> /*idx_raw_k_out [T, idx_D]*/,
+    compute::Buffer<float> /*k_cache*/, compute::Buffer<float> /*v_cache*/,
+    uint32_t /*tokens*/, uint32_t /*pos0*/, uint32_t /*q_heads*/, uint32_t /*kv_heads*/,
+    uint32_t /*head_dim*/, uint32_t /*idx_q_heads*/, uint32_t /*idx_head_dim*/,
+    uint32_t /*rope_dims*/, float /*rope_theta*/, float /*eps*/, uint32_t /*one_plus_w*/,
+    uint32_t /*capacity*/, uint32_t /*kv_dtype*/
+)>;
+[[nodiscard]] Qwen4QsaPrepareAppendKernel make_qwen4_qsa_prepare_append_kernel() noexcept;
+
+// 12c. PR-5B qsa_prepare_append_fp8 (fp8_e4m3 blocked64 cache): one 128-thread
+//      CTA per (touched 64-position block, kv_head) performs the online K/V
+//      append (K normalized+RoPE'd on the fly, block maxima + growing block
+//      scales, prefix rewrite); a DISJOINT CTA range prepares q/gate/idx_q/
+//      raw idx_k (one warp per (t, slot), slots = q_heads + idx_q_heads + 1).
+using Qwen4QsaPrepareAppendFp8Kernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*q_gate [T, 2*Qh*D]*/, compute::Buffer<float> /*k_in [T, KVh*D]*/,
+    compute::Buffer<float> /*v_in [T, KVh*D]*/,
+    compute::Buffer<float> /*idx_qk [T, (idx_qh+1)*idx_D]*/, compute::Buffer<float> /*q_norm_w [D]*/,
+    compute::Buffer<float> /*k_norm_w [D]*/, compute::Buffer<float> /*idx_q_norm_w [idx_D]*/,
+    compute::Buffer<float> /*q_out [T, Qh*D]*/, compute::Buffer<float> /*gate_out [T, Qh*D]*/,
+    compute::Buffer<float> /*idx_q_out [T, idx_qh*idx_D]*/,
+    compute::Buffer<float> /*idx_raw_k_out [T, idx_D]*/,
+    compute::Buffer<float> /*k_cache*/, compute::Buffer<float> /*v_cache*/,
+    compute::Buffer<float> /*k_scale*/, compute::Buffer<float> /*v_scale*/,
+    uint32_t /*tokens*/, uint32_t /*pos0*/, uint32_t /*q_heads*/, uint32_t /*kv_heads*/,
+    uint32_t /*head_dim*/, uint32_t /*idx_q_heads*/, uint32_t /*idx_head_dim*/,
+    uint32_t /*rope_dims*/, float /*rope_theta*/, float /*eps*/, uint32_t /*one_plus_w*/,
+    uint32_t /*capacity*/
+)>;
+[[nodiscard]] Qwen4QsaPrepareAppendFp8Kernel make_qwen4_qsa_prepare_append_fp8_kernel() noexcept;
+
+// 15c. PR-5B qsa_idx_score_tail: the score kernel PLUS one extra warp that
+//      rewrites raw_k_tail with the leftover 0..block_size-1 raw keys of the
+//      concatenated stream. Ordered after the compress launch in the command
+//      list, so the tail writes cannot race the compression reads.
+using Qwen4QsaIdxScoreTailKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*idx_q [T, idx_qh*idx_D]*/,
+    compute::Buffer<float> /*compressed_k [num_blocks, idx_D]*/,
+    compute::Buffer<float> /*scores [T, score_stride]*/,
+    compute::Buffer<float> /*idx_raw_k [T, idx_D]*/,
+    compute::Buffer<float> /*raw_k_tail_inout [(bs-1), idx_D]*/, uint32_t /*tokens*/,
+    uint32_t /*pos0*/, uint32_t /*block_size*/, uint32_t /*idx_q_heads*/,
+    uint32_t /*idx_head_dim*/, uint32_t /*score_stride*/, uint32_t /*blocks_per_query*/,
+    uint32_t /*tail_len_in*/
+)>;
+[[nodiscard]] Qwen4QsaIdxScoreTailKernel make_qwen4_qsa_idx_score_tail_kernel() noexcept;
+
+// 16b. PR-5B split-selected-key sparse attention (long-context guard): the
+//      selected-key loop is cut into fixed chunks of `chunk_keys`. The partial
+//      kernel (one warp per (row, chunk)) produces (m, l, acc) partials; the
+//      merge kernel (one warp per row) merges them deterministically in chunk
+//      order and applies the sigmoid(gate) epilogue. No atomic softmax updates.
+using Qwen4QsaSparseAttnSplitPartialKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*q [T, Qh*D]*/, compute::Buffer<float> /*k_cache*/,
+    compute::Buffer<float> /*v_cache*/, compute::Buffer<float> /*k_scale (dummy unless fp8)*/,
+    compute::Buffer<float> /*v_scale (dummy unless fp8)*/,
+    compute::Buffer<int> /*selected_indices [T, row_stride]*/,
+    compute::Buffer<float> /*partial_m [rows, chunks]*/,
+    compute::Buffer<float> /*partial_l [rows, chunks]*/,
+    compute::Buffer<float> /*partial_acc [rows, chunks, D]*/, uint32_t /*tokens*/,
+    uint32_t /*q_heads*/, uint32_t /*kv_heads*/, uint32_t /*head_dim*/, uint32_t /*capacity*/,
+    uint32_t /*kv_dtype*/, uint32_t /*max_selected*/, uint32_t /*row_stride*/,
+    uint32_t /*chunk_keys*/, uint32_t /*chunks*/
+)>;
+[[nodiscard]] Qwen4QsaSparseAttnSplitPartialKernel
+make_qwen4_qsa_sparse_attn_split_partial_kernel() noexcept;
+
+using Qwen4QsaSparseAttnSplitMergeKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*partial_m [rows, chunks]*/,
+    compute::Buffer<float> /*partial_l [rows, chunks]*/,
+    compute::Buffer<float> /*partial_acc [rows, chunks, D]*/,
+    compute::Buffer<float> /*gate [T, Qh*D]*/, compute::Buffer<float> /*out [T, Qh*D]*/,
+    uint32_t /*tokens*/, uint32_t /*q_heads*/, uint32_t /*head_dim*/, uint32_t /*chunks*/
+)>;
+[[nodiscard]] Qwen4QsaSparseAttnSplitMergeKernel
+make_qwen4_qsa_sparse_attn_split_merge_kernel() noexcept;
+
 // 15b. qsa_idx_topk_select: one warp per query; deterministic top-K (lower
 //     block index breaks ties) into shared, ascending emission, current-group
 //     tail append, -1 padding, valid_count at slot max_selected. Shared: 512
@@ -525,6 +770,65 @@ using Qwen4QsaSparseAttnKernel = compute::Kernel2D<void(
     uint32_t /*row_stride*/
 )>;
 [[nodiscard]] Qwen4QsaSparseAttnKernel make_qwen4_qsa_sparse_attn_kernel() noexcept;
+
+// ---------------------------------------------------------------------------
+// PR-8 (CUDA graph support): device parameter mirror + graph-variant QSA ops.
+// The mirror is a small Buffer<uint32_t> owned by the engine: word 0 is the
+// logical position (kv_len). The dynamic QSA kernels read the position from the
+// mirror instead of a baked scalar argument, so a captured CUDA graph replays
+// at advancing positions. When graphs are disabled the legacy scalar operators
+// are used and none of these kernels is launched.
+// ---------------------------------------------------------------------------
+// mirror[0] += advance (one thread).
+using Qwen4MirrorAdvanceKernel = compute::Kernel2D<void(
+    compute::Buffer<uint32_t> /*mirror*/, uint32_t /*advance*/
+)>;
+[[nodiscard]] Qwen4MirrorAdvanceKernel make_qwen4_mirror_advance_kernel() noexcept;
+
+// 12b-dyn: qsa_prepare_append reading pos0 from mirror[0] (T tokens starting at
+// pos; graph decode uses T == 1). Same body as qsa_prepare_append otherwise.
+using Qwen4QsaPrepareAppendDynKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*q_gate*/, compute::Buffer<float> /*k_in*/,
+    compute::Buffer<float> /*v_in*/, compute::Buffer<float> /*idx_qk*/,
+    compute::Buffer<float> /*q_norm_w*/, compute::Buffer<float> /*k_norm_w*/,
+    compute::Buffer<float> /*idx_q_norm_w*/, compute::Buffer<float> /*q_out*/,
+    compute::Buffer<float> /*gate_out*/, compute::Buffer<float> /*idx_q_out*/,
+    compute::Buffer<float> /*idx_raw_k_out*/, compute::Buffer<float> /*k_cache*/,
+    compute::Buffer<float> /*v_cache*/, compute::Buffer<uint32_t> /*mirror*/,
+    uint32_t /*tokens*/, uint32_t /*q_heads*/, uint32_t /*kv_heads*/,
+    uint32_t /*head_dim*/, uint32_t /*idx_q_heads*/, uint32_t /*idx_head_dim*/,
+    uint32_t /*rope_dims*/, float /*rope_theta*/, float /*eps*/,
+    uint32_t /*one_plus_w*/, uint32_t /*capacity*/, uint32_t /*kv_dtype*/
+)>;
+[[nodiscard]] Qwen4QsaPrepareAppendDynKernel make_qwen4_qsa_prepare_append_dyn_kernel() noexcept;
+
+// 14-dyn: qsa_idx_compress_groups reading tail_len / group_start from mirror[0].
+using Qwen4QsaIdxCompressDynKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*idx_raw_k*/, compute::Buffer<float> /*raw_k_tail*/,
+    compute::Buffer<float> /*idx_k_norm_w*/, compute::Buffer<float> /*compressed_k*/,
+    compute::Buffer<uint32_t> /*mirror*/, uint32_t /*tokens*/, uint32_t /*block_size*/,
+    uint32_t /*idx_head_dim*/, uint32_t /*rope_dims*/, float /*rope_theta*/,
+    float /*eps*/, uint32_t /*one_plus_w*/
+)>;
+[[nodiscard]] Qwen4QsaIdxCompressDynKernel make_qwen4_qsa_idx_compress_dyn_kernel() noexcept;
+
+// 15-dyn: qsa_idx_score_tail reading pos0 / tail_len from mirror[0].
+using Qwen4QsaIdxScoreTailDynKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*idx_q*/, compute::Buffer<float> /*compressed_k*/,
+    compute::Buffer<float> /*scores*/, compute::Buffer<float> /*idx_raw_k*/,
+    compute::Buffer<float> /*raw_k_tail_inout*/, compute::Buffer<uint32_t> /*mirror*/,
+    uint32_t /*tokens*/, uint32_t /*block_size*/, uint32_t /*idx_q_heads*/,
+    uint32_t /*idx_head_dim*/, uint32_t /*score_stride*/, uint32_t /*blocks_per_query*/
+)>;
+[[nodiscard]] Qwen4QsaIdxScoreTailDynKernel make_qwen4_qsa_idx_score_tail_dyn_kernel() noexcept;
+
+// 15b-dyn: qsa_idx_topk_select reading pos0 from mirror[0].
+using Qwen4QsaIdxTopkDynKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*scores*/, compute::Buffer<int> /*selected_indices*/,
+    compute::Buffer<uint32_t> /*mirror*/, uint32_t /*tokens*/, uint32_t /*block_size*/,
+    uint32_t /*top_k_blocks*/, uint32_t /*score_stride*/, uint32_t /*max_selected*/
+)>;
+[[nodiscard]] Qwen4QsaIdxTopkDynKernel make_qwen4_qsa_idx_topk_select_dyn_kernel() noexcept;
 
 // 17. moe_router_topk: one warp per query: FP32 softmax + deterministic top-K
 //     + renormalize. E <= 1024 (32 scores per lane at E = 1024).
@@ -583,6 +887,101 @@ using Qwen4MoeReduceAddSharedKernel = compute::Kernel2D<void(
 )>;
 [[nodiscard]] Qwen4MoeReduceAddSharedKernel make_qwen4_moe_reduce_add_shared_kernel() noexcept;
 
+// 21b. moe_reduce_inject_fused (PR-4B): the same deterministic
+//     shared+sorted-slot reduction as moe_reduce_add_shared, then the MoE HC
+//     post-injection X[t, c*H+d] += inj[t, c] * acc in the SAME work item
+//     (fixed c = 0..C-1 order). Writes the unmodified acc to out [T, H] too so
+//     callers that inspect block_out still see it.
+using Qwen4MoeReduceInjectFusedKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*slot_outs [T, K, H]*/, compute::Buffer<float> /*weights [T, K]*/,
+    compute::Buffer<float> /*shared_out [T, H]*/, compute::Buffer<float> /*shared_gate_logit [T]*/,
+    compute::Buffer<float> /*inj [T, C]*/, compute::Buffer<float> /*X_inout [T, C*H]*/,
+    compute::Buffer<float> /*out [T, H]*/, uint32_t /*tokens*/, uint32_t /*top_k*/,
+    uint32_t /*hidden*/, uint32_t /*streams*/, uint32_t /*padded_cols*/
+)>;
+[[nodiscard]] Qwen4MoeReduceInjectFusedKernel make_qwen4_moe_reduce_inject_fused_kernel() noexcept;
+
+// 21c. moe_grouped_gate_up_swiglu (PR-6A): two-kernel grouped routed MoE,
+//      kernel G1. One warp per (a = t*K + k, i in [0, I)): reads the expert id
+//      e = router_indices[a], skips when e >= E, and when a wave filter is
+//      active (wave_count > 0) skips unless e is one of the wave_ids. Reads X
+//      directly from row t (no gather), resolves the expert blob through the
+//      bindless directory at slot_base + e (Qwen4ExpertLayout word offsets add
+//      the gate/up rows), computes the gate and up dots in the exact
+//      packed_gemv 32-lane strided order, and writes
+//      act[a, i] = SiLU(gate) * up [T*K, I].
+using Qwen4MoeGroupedGateUpKernel = compute::Kernel2D<void(
+    compute::BindlessArray /*dir (one slot per expert blob)*/,
+    compute::Buffer<float> /*x [T, H]*/,
+    compute::Buffer<uint> /*router_indices [T*K]*/,
+    compute::Buffer<float> /*act [T*K, I]*/,
+    compute::Buffer<uint> /*wave_ids [wave_count] (dummy when wave_count == 0)*/,
+    uint32_t /*tokens*/, uint32_t /*top_k*/, uint32_t /*hidden*/,
+    uint32_t /*intermediate*/, uint32_t /*experts*/,
+    uint32_t /*slot_base*/, uint32_t /*group*/,
+    uint32_t /*gate_up_word_offset*/, uint32_t /*scales_gate_up_word_offset*/,
+    uint32_t /*gate_row_words*/, uint32_t /*gpr_hidden*/, uint32_t /*wave_count*/
+)>;
+[[nodiscard]] Qwen4MoeGroupedGateUpKernel
+make_qwen4_moe_grouped_gate_up_swiglu_kernel(Qwen4WeightFormat format) noexcept;
+
+// 21d. moe_grouped_down_slot (PR-6A): kernel G2. One warp per (a = t*K + k,
+//      d in [0, H)): same router-id read and wave filter, computes
+//      dot(act[a, :], W_down[e][d, :]) in packed_gemv order and writes the
+//      UNWEIGHTED slot_outs[a, d] ([T, K, H]); the deterministic reduce applies
+//      the router weight exactly once.
+using Qwen4MoeGroupedDownKernel = compute::Kernel2D<void(
+    compute::BindlessArray /*dir (one slot per expert blob)*/,
+    compute::Buffer<float> /*act [T*K, I]*/,
+    compute::Buffer<uint> /*router_indices [T*K]*/,
+    compute::Buffer<float> /*slot_outs [T, K, H]*/,
+    compute::Buffer<uint> /*wave_ids [wave_count] (dummy when wave_count == 0)*/,
+    uint32_t /*tokens*/, uint32_t /*top_k*/, uint32_t /*hidden*/,
+    uint32_t /*intermediate*/, uint32_t /*experts*/,
+    uint32_t /*slot_base*/, uint32_t /*group*/,
+    uint32_t /*down_word_offset*/, uint32_t /*scales_down_word_offset*/,
+    uint32_t /*down_row_words*/, uint32_t /*gpr_inter*/, uint32_t /*wave_count*/
+)>;
+[[nodiscard]] Qwen4MoeGroupedDownKernel
+make_qwen4_moe_grouped_down_slot_kernel(Qwen4WeightFormat format) noexcept;
+
+// 21e. shared_gate_up_swiglu (PR-6B): the persistent shared expert's gate and
+//      up projections + SwiGLU in ONE launch. One warp per (t, i in [0, Is)):
+//      dot(x[t, :], W_gate[i, :]) and dot(x[t, :], W_up[i, :]) in packed_gemv
+//      order; writes act[t, i] = SiLU(gate) * up.
+using Qwen4SharedGateUpSwigluKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*x [T, H]*/,
+    compute::Buffer<uint> /*w_gate [Is, H] packed*/,
+    compute::Buffer<float> /*scales_gate (dummy for bf16)*/,
+    compute::Buffer<uint> /*w_up [Is, H] packed*/,
+    compute::Buffer<float> /*scales_up (dummy for bf16)*/,
+    compute::Buffer<float> /*act [T, Is]*/,
+    uint32_t /*tokens*/, uint32_t /*hidden*/, uint32_t /*intermediate*/,
+    uint32_t /*group*/
+)>;
+[[nodiscard]] Qwen4SharedGateUpSwigluKernel
+make_qwen4_shared_gate_up_swiglu_kernel(Qwen4WeightFormat format) noexcept;
+
+// 21f. shared_down_and_gate (PR-6B): one launch with TWO independent work sets.
+//      Set 1 (warps [0, T*H)): down projection shared_out[t, d] = dot(act[t, :],
+//      W_down[d, :]). Set 2 (warps [T*H, T*H + T)): scalar shared gate logit
+//      gate_logit[t] = dot(x[t, :], W_gate_w[0, :]). They share no intermediate
+//      so both are safe in one launch.
+using Qwen4SharedDownAndGateKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*act [T, Is]*/,
+    compute::Buffer<uint> /*w_down [H, Is] packed*/,
+    compute::Buffer<float> /*scales_down (dummy for bf16)*/,
+    compute::Buffer<float> /*x [T, H]*/,
+    compute::Buffer<uint> /*w_gate_w [1, H] packed*/,
+    compute::Buffer<float> /*scales_gate_w (dummy for bf16)*/,
+    compute::Buffer<float> /*shared_out [T, H]*/,
+    compute::Buffer<float> /*gate_logit [T]*/,
+    uint32_t /*tokens*/, uint32_t /*hidden*/, uint32_t /*intermediate*/,
+    uint32_t /*m_tiles*/, uint32_t /*group*/
+)>;
+[[nodiscard]] Qwen4SharedDownAndGateKernel
+make_qwen4_shared_down_and_gate_kernel(Qwen4WeightFormat format) noexcept;
+
 // 22. argmax_f32: one 128-thread block per row; deterministic lowest-index
 //     tie-break argmax over [M, vocab].
 using Qwen4ArgmaxKernel = compute::Kernel2D<void(
@@ -590,6 +989,47 @@ using Qwen4ArgmaxKernel = compute::Kernel2D<void(
     uint32_t /*rows*/, uint32_t /*vocab*/
 )>;
 [[nodiscard]] Qwen4ArgmaxKernel make_qwen4_argmax_f32_kernel() noexcept;
+
+// 22b. argmax_checked_f32 (PR-3B Stage 1): checked deterministic argmax over
+//      [M, vocab]. Each row writes indices[row] and flags[row] where flags[row]
+//      is the number of NaN logits seen in the row (0 == no NaN). The scan
+//      starts from -inf/invalid index so an all -inf row selects index 0; NaN
+//      never wins the comparison and only sets the flag. Ties keep the lowest
+//      index, infinities order normally.
+using Qwen4ArgmaxCheckedKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*logits [M, vocab]*/, compute::Buffer<uint> /*indices [M]*/,
+    compute::Buffer<uint> /*nan_flags [M]*/, uint32_t /*rows*/, uint32_t /*vocab*/
+)>;
+[[nodiscard]] Qwen4ArgmaxCheckedKernel make_qwen4_argmax_checked_f32_kernel() noexcept;
+
+// 22c. lm_head_argmax_partial (PR-3B Stage 2): split-vocab fused LM-head +
+//      argmax partial stage. One block per (row, tile) computes `tile_n` output
+//      logits in the same dot-product order as packed_gemv and writes one
+//      (best_value, best_index, nan_flag) candidate per tile. When `write_logits`
+//      != 0 every logit is ALSO written to logits_out at [row, tile*TILE_N + j].
+//      Candidates are reduced by lm_head_argmax_finish in tile order.
+//      Candidate order: value desc, index asc; NaN never wins, nan_flag != 0
+//      records a NaN in the tile.
+using Qwen4LmHeadArgmaxPartialKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*x [M, K]*/, compute::Buffer<uint32_t> /*w packed [N, K]*/,
+    compute::Buffer<float> /*scales*/, compute::Buffer<float> /*logits_out [M, N] (dummy when write_logits==0)*/,
+    compute::Buffer<float> /*cand_values [M, tiles]*/, compute::Buffer<uint> /*cand_indices [M, tiles]*/,
+    compute::Buffer<uint> /*cand_nan [M, tiles]*/, uint32_t /*M*/, uint32_t /*N*/, uint32_t /*K*/,
+    uint32_t /*scale_group*/, uint32_t /*tile_n*/, uint32_t /*tiles*/, uint32_t /*write_logits*/
+)>;
+[[nodiscard]] Qwen4LmHeadArgmaxPartialKernel
+make_qwen4_lm_head_argmax_partial_kernel(Qwen4WeightFormat format) noexcept;
+
+// 22d. lm_head_argmax_finish: deterministic finish over the per-tile
+//      candidates, one 32-thread warp per row; writes indices[row] and
+//      nan_flags[row]. Uses the same (value desc, index asc) ordering with NaN
+//      flags propagated independently of candidate order.
+using Qwen4LmHeadArgmaxFinishKernel = compute::Kernel2D<void(
+    compute::Buffer<float> /*cand_values [M, tiles]*/, compute::Buffer<uint> /*cand_indices [M, tiles]*/,
+    compute::Buffer<uint> /*cand_nan [M, tiles]*/, compute::Buffer<uint> /*indices [M]*/,
+    compute::Buffer<uint> /*nan_flags [M]*/, uint32_t /*M*/, uint32_t /*tiles*/
+)>;
+[[nodiscard]] Qwen4LmHeadArgmaxFinishKernel make_qwen4_lm_head_argmax_finish_kernel() noexcept;
 
 // ---------------------------------------------------------------------------
 // Qwen4DslOps: compiles every portable shader once on a Device for one
@@ -630,6 +1070,12 @@ public:
     // residual: empty view -> no residual add. M in [1, 8].
     [[nodiscard]] Status packed_gemv(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> y, uint32_t M, uint32_t N, uint32_t K, compute::BufferView<float> residual = {}) noexcept;
     [[nodiscard]] Status packed_gemm(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> y, uint32_t M, uint32_t N, uint32_t K, compute::BufferView<float> residual = {}) noexcept;
+    // PR-4B: explicit HC-inject projection epilogue (see the kernel comments
+    // above). N must equal the hidden width H of X_inout [M, C*H] and
+    // inj [M, C]; everything is validated BEFORE any command is appended.
+    // write_block_out: also store the raw projection dot[M, N] to block_out.
+    [[nodiscard]] Status packed_gemv_hc_inject(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> inj, compute::BufferView<float> X_inout, compute::BufferView<float> block_out, uint32_t M, uint32_t N, uint32_t K, uint32_t C, bool write_block_out) noexcept;
+    [[nodiscard]] Status packed_gemm_hc_inject(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> inj, compute::BufferView<float> X_inout, compute::BufferView<float> block_out, uint32_t M, uint32_t N, uint32_t K, uint32_t C, bool write_block_out) noexcept;
 
     // ---- hyper-connections ------------------------------------------------------
     [[nodiscard]] Status hc_branch_rmsnorm(compute::CommandList& cmd, compute::BufferView<float> X, compute::BufferView<float> w, compute::BufferView<float> norm_out, uint32_t T, uint32_t C, uint32_t H, float eps, Qwen4NormConvention conv) noexcept;
@@ -641,6 +1087,19 @@ public:
     [[nodiscard]] Status hc_scale_sigmoid2(compute::CommandList& cmd, compute::BufferView<float> inject_out, compute::BufferView<float> inj_out, uint32_t T, uint32_t C) noexcept;
     // X[t, c*H+d] += inj[t, c] * y[t, d] (in-place residual).
     [[nodiscard]] Status hc_post_inject(compute::CommandList& cmd, compute::BufferView<float> X_inout, compute::BufferView<float> y, compute::BufferView<float> inj, uint32_t T, uint32_t C, uint32_t H) noexcept;
+    // PR-5A fused pre-mix operators (see the kernel comments above).
+    // hc_down_silu: r [T, B], norm_X [T, C*H], w_down [B, C*H] packed words.
+    // K = C*H must be pack-aligned (q8_0 also K % 32 == 0, w4 K % group == 0).
+    [[nodiscard]] Status hc_down_silu(compute::CommandList& cmd, compute::BufferView<float> norm_X, compute::BufferView<uint32_t> w_down, compute::BufferView<float> scales_down, compute::BufferView<float> r_out, uint32_t T, uint32_t C, uint32_t H, uint32_t B) noexcept;
+    // hc_up_mix_inject: up/mix + (optional) inject in ONE launch. An empty
+    // w_inject view means "no inject" (inj_out is then never written and may
+    // also be empty). has_inject is derived from w_inject being non-empty;
+    // scales views must be valid when the format is scaled.
+    [[nodiscard]] Status hc_up_mix_inject(compute::CommandList& cmd, compute::BufferView<float> r, compute::BufferView<float> norm_X, compute::BufferView<uint32_t> w_up, compute::BufferView<float> scales_up, compute::BufferView<uint32_t> w_inject, compute::BufferView<float> scales_inject, compute::BufferView<float> block_in, compute::BufferView<float> inj_out, uint32_t T, uint32_t C, uint32_t H, uint32_t B) noexcept;
+    // hc_norm_down_silu: two-launch candidate fusing norm + down + SiLU; also
+    // writes norm_X_out [T, C*H] from a disjoint CTA subset for the subsequent
+    // hc_up_mix_inject launch (norm_X_out must not alias X).
+    [[nodiscard]] Status hc_norm_down_silu(compute::CommandList& cmd, compute::BufferView<float> X, compute::BufferView<float> w_norm, compute::BufferView<float> norm_X_out, compute::BufferView<uint32_t> w_down, compute::BufferView<float> scales_down, compute::BufferView<float> r_out, uint32_t T, uint32_t C, uint32_t H, uint32_t B, float eps, Qwen4NormConvention conv) noexcept;
     // ---- MTP FC input prep (Plan 04) ---------------------------------------------
     // out[t, c*H+d] = h_proj[t, c*H+d] + e_proj[t, d]: fc_hidden applied per
     // stream, fc_embedding applied once and broadcast over the streams.
@@ -667,6 +1126,11 @@ public:
     [[nodiscard]] Status gdn_conv4_silu_l2norm(compute::CommandList& cmd, compute::BufferView<float> qkv_in, compute::BufferView<float> conv_w, compute::BufferView<float> history_in, compute::BufferView<float> q_out, compute::BufferView<float> k_out, compute::BufferView<float> v_out, uint32_t T, uint32_t qk_heads, uint32_t v_heads, uint32_t head_dim, uint32_t kernel, float eps) noexcept;
     [[nodiscard]] Status gdn_conv_ring_update(compute::CommandList& cmd, compute::BufferView<float> qkv_in, compute::BufferView<float> history_in, compute::BufferView<float> history_out, uint32_t T, uint32_t qkv_dim, uint32_t kernel) noexcept;
     [[nodiscard]] Status gdn_gates(compute::CommandList& cmd, compute::BufferView<float> a, compute::BufferView<float> b, compute::BufferView<float> a_log, compute::BufferView<float> dt_bias, compute::BufferView<float> beta_out, compute::BufferView<float> g_out, uint32_t T, uint32_t v_heads) noexcept;
+    // PR-4A: fused conv4+SiLU+L2 norm + V SiLU + gates + history-out update
+    // (T == 1 in-place history; T > 1 writes history_out, which must not alias
+    // history_in). One launch replaces the separate conv, ring-update copy,
+    // and gates launches for T == 1, and folds the ring-update launch for T>1.
+    [[nodiscard]] Status gdn_conv_ring_gates_fused(compute::CommandList& cmd, compute::BufferView<float> qkv_in, compute::BufferView<float> conv_w, compute::BufferView<float> a, compute::BufferView<float> b, compute::BufferView<float> a_log, compute::BufferView<float> dt_bias, compute::BufferView<float> history_in, compute::BufferView<float> history_out, compute::BufferView<float> q_out, compute::BufferView<float> k_out, compute::BufferView<float> v_out, compute::BufferView<float> beta_out, compute::BufferView<float> g_out, uint32_t T, uint32_t qk_heads, uint32_t v_heads, uint32_t head_dim, uint32_t kernel, float eps, bool in_place_history) noexcept;
     [[nodiscard]] Status gdn_recurrent(compute::CommandList& cmd, compute::BufferView<float> q, compute::BufferView<float> k, compute::BufferView<float> v, compute::BufferView<float> beta, compute::BufferView<float> g, compute::BufferView<float> state, compute::BufferView<float> out, uint32_t T, uint32_t qk_heads, uint32_t v_heads, uint32_t head_dim) noexcept;
     [[nodiscard]] Status gdn_chunk64_wy_ut(compute::CommandList& cmd, compute::BufferView<float> q, compute::BufferView<float> k, compute::BufferView<float> v, compute::BufferView<float> beta, compute::BufferView<float> g, compute::BufferView<float> state, compute::BufferView<float> w_scratch, compute::BufferView<float> v_new_scratch, compute::BufferView<float> out, uint32_t T, uint32_t qk_heads, uint32_t v_heads, uint32_t head_dim) noexcept;
     [[nodiscard]] Status gdn_sigmoid_gated_rmsnorm(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<float> z, compute::BufferView<float> w, compute::BufferView<float> out, uint32_t T, uint32_t v_heads, uint32_t head_dim, float eps) noexcept;
@@ -688,6 +1152,33 @@ public:
     [[nodiscard]] Status qsa_idx_score_and_topk(compute::CommandList& cmd, compute::BufferView<float> idx_q, compute::BufferView<float> compressed_k, compute::BufferView<float> scores_scratch, compute::BufferView<int> selected_indices, uint32_t T, uint32_t pos0, uint32_t num_blocks, uint32_t block_size, uint32_t top_k_blocks, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t row_stride) noexcept;
     // Sparse GQA attention over the selected indices of one cache layer.
     [[nodiscard]] Status qsa_sparse_attn(compute::CommandList& cmd, compute::BufferView<float> q, compute::BufferView<float> gate, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<int> selected_indices, compute::BufferView<float> out, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t max_selected, uint32_t row_stride) noexcept;
+    // PR-5B: fused Q/K/index normalization + RoPE + K/V cache append in ONE
+    // launch (all three KV cache layouts). The normalized+rotated K goes
+    // straight into the KV cache (no k_out mirror). Requires head_dim <= 256,
+    // head_dim % 32 == 0 and cache geometry == the passed head geometry; the
+    // caller falls back to the legacy prepare + kv_append pair otherwise.
+    // `qsa_layer` selects the cache layer; ensure_capacity(pos0 + T) must have
+    // committed residency.
+    [[nodiscard]] Status qsa_prepare_append(compute::CommandList& cmd, compute::BufferView<float> q_gate, compute::BufferView<float> k_in, compute::BufferView<float> v_in, compute::BufferView<float> idx_qk, compute::BufferView<float> q_norm_w, compute::BufferView<float> k_norm_w, compute::BufferView<float> idx_q_norm_w, compute::BufferView<float> q_out, compute::BufferView<float> gate_out, compute::BufferView<float> idx_q_out, compute::BufferView<float> idx_raw_k_out, Qwen4QsaCache& cache, uint32_t qsa_layer, uint32_t pos0, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv) noexcept;
+    // PR-5B: fused indexer ingest: compress groups (if any), then the score
+    // launch that also rewrites the raw tail (ordered AFTER the compression
+    // reads), then top-k. `scores_scratch` is [T, blocks_per_query].
+    [[nodiscard]] Status qsa_idx_ingest_select(compute::CommandList& cmd, compute::BufferView<float> idx_q, compute::BufferView<float> idx_raw_k, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<float> idx_k_norm_w, compute::BufferView<float> scores_scratch, compute::BufferView<int> selected_indices, uint32_t T, uint32_t pos0, uint32_t num_blocks, uint32_t block_size, uint32_t top_k_blocks, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv, uint32_t row_stride) noexcept;
+    // PR-8 graph variants (DSL only; Qwen4BackendOps rejects them on cuda_nvrtc
+    // because a graph request is refused there): position read from mirror[0].
+    // mirror is a Buffer<uint32_t> with at least 1 element. All shapes are
+    // validated before any command is appended; pos_upper_bound must satisfy
+    // pos_upper_bound + T <= cache.max_context() and is used only for the
+    // launch grid / scratch row width upper bounds (kernels mask inactive work).
+    [[nodiscard]] Status qsa_mirror_advance(compute::CommandList& cmd, compute::BufferView<uint32_t> mirror, uint32_t advance) noexcept;
+    [[nodiscard]] Status qsa_prepare_append_dyn(compute::CommandList& cmd, compute::BufferView<float> q_gate, compute::BufferView<float> k_in, compute::BufferView<float> v_in, compute::BufferView<float> idx_qk, compute::BufferView<float> q_norm_w, compute::BufferView<float> k_norm_w, compute::BufferView<float> idx_q_norm_w, compute::BufferView<float> q_out, compute::BufferView<float> gate_out, compute::BufferView<float> idx_q_out, compute::BufferView<float> idx_raw_k_out, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<uint32_t> mirror, uint32_t pos_upper_bound, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv) noexcept;
+    [[nodiscard]] Status qsa_idx_ingest_select_dyn(compute::CommandList& cmd, compute::BufferView<float> idx_q, compute::BufferView<float> idx_raw_k, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<float> idx_k_norm_w, compute::BufferView<float> scores_scratch, compute::BufferView<int> selected_indices, compute::BufferView<uint32_t> mirror, uint32_t pos_upper_bound, uint32_t T, uint32_t block_size, uint32_t top_k_blocks, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv, uint32_t row_stride, uint32_t score_row_stride) noexcept;
+
+    // PR-5B: split-selected-key sparse attention (long-context guard). Fixed
+    // chunks of `chunk_keys` selected keys produce partials in
+    // partial_m/partial_l [T*Qh, chunks] and partial_acc [T*Qh, chunks, D];
+    // the merge kernel combines them in chunk order and applies the gate.
+    [[nodiscard]] Status qsa_sparse_attn_split(compute::CommandList& cmd, compute::BufferView<float> q, compute::BufferView<float> gate, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<int> selected_indices, compute::BufferView<float> partial_m, compute::BufferView<float> partial_l, compute::BufferView<float> partial_acc, compute::BufferView<float> out, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t max_selected, uint32_t row_stride, uint32_t chunk_keys) noexcept;
 
     // ---- MoE / sampling ---------------------------------------------------------------
     [[nodiscard]] Status moe_router_topk(compute::CommandList& cmd, compute::BufferView<float> logits, compute::BufferView<uint32_t> indices, compute::BufferView<float> weights, uint32_t T, uint32_t E, uint32_t top_k) noexcept;
@@ -698,7 +1189,76 @@ public:
     [[nodiscard]] Status swiglu_split(compute::CommandList& cmd, compute::BufferView<float> gate, compute::BufferView<float> up, compute::BufferView<float> out, uint32_t M, uint32_t I) noexcept;
     [[nodiscard]] Status moe_scatter_to_slots(compute::CommandList& cmd, compute::BufferView<float> y_grouped, compute::BufferView<uint32_t> token_ids, compute::BufferView<uint32_t> slot_ids, compute::BufferView<float> slot_outs, uint32_t assignments, uint32_t H, uint32_t top_k) noexcept;
     [[nodiscard]] Status moe_reduce_add_shared(compute::CommandList& cmd, compute::BufferView<float> slot_outs, compute::BufferView<float> weights, compute::BufferView<float> shared_out, compute::BufferView<float> shared_gate_logit, compute::BufferView<float> out, uint32_t T, uint32_t K, uint32_t H) noexcept;
+    // PR-4B: deterministic reduce + MoE HC post-injection in one launch.
+    [[nodiscard]] Status moe_reduce_inject_fused(compute::CommandList& cmd, compute::BufferView<float> slot_outs, compute::BufferView<float> weights, compute::BufferView<float> shared_out, compute::BufferView<float> shared_gate_logit, compute::BufferView<float> inj, compute::BufferView<float> X_inout, compute::BufferView<float> out, uint32_t T, uint32_t K, uint32_t H, uint32_t C) noexcept;
+    // PR-6A: two-kernel grouped routed MoE (Plan 01 section 10). The directory
+    // bindless array carries one slot per expert blob in the layout's slot
+    // order; slot_base is the layer's first slot (trunk_slots for MTP).
+    // `wave_ids` is an EMPTY view for the R1 unfiltered call (every expert
+    // resident) or a [wave_count] device buffer of the currently acquired
+    // wave's unique expert IDs for the R2 filtered call. G1 computes the
+    // gate/up + SwiGLU into act [T*K, I]; G2 computes the down projection and
+    // writes unweighted slot_outs [T, K, H]. No global barrier, no atomics,
+    // no host permutation, duplicates across tokens are reread correctly.
+    // Validates every shape/geometry before appending: H % pack == 0, I % pack
+    // == 0 (plus the format's group alignment), E <= UINT16_MAX-ish slot range
+    // covered by the layout, wave_count <= 1024.
+    [[nodiscard]] Status moe_grouped_gate_up_swiglu(compute::CommandList& cmd,
+                                                    const compute::BindlessArray& directory,
+                                                    compute::BufferView<float> x,
+                                                    compute::BufferView<uint32_t> router_indices,
+                                                    compute::BufferView<float> act,
+                                                    compute::BufferView<uint32_t> wave_ids,
+                                                    uint32_t T, uint32_t K, uint32_t H, uint32_t I,
+                                                    uint32_t E, uint32_t slot_base,
+                                                    uint32_t gate_up_word_offset,
+                                                    uint32_t scales_gate_up_word_offset,
+                                                    uint32_t down_word_offset,
+                                                    uint32_t scales_down_word_offset,
+                                                    uint32_t wave_count) noexcept;
+    // G2 of the grouped pair (same directory / filter contract).
+    [[nodiscard]] Status moe_grouped_down_slot(compute::CommandList& cmd,
+                                               const compute::BindlessArray& directory,
+                                               compute::BufferView<float> act,
+                                               compute::BufferView<uint32_t> router_indices,
+                                               compute::BufferView<float> slot_outs,
+                                               compute::BufferView<uint32_t> wave_ids,
+                                               uint32_t T, uint32_t K, uint32_t H, uint32_t I,
+                                               uint32_t E, uint32_t slot_base,
+                                               uint32_t gate_up_word_offset,
+                                               uint32_t scales_gate_up_word_offset,
+                                               uint32_t down_word_offset,
+                                               uint32_t scales_down_word_offset,
+                                               uint32_t wave_count) noexcept;
+    // PR-6B: shared expert fusion (two launches per layer).
+    [[nodiscard]] Status shared_gate_up_swiglu(compute::CommandList& cmd,
+                                               compute::BufferView<float> x,
+                                               compute::BufferView<uint32_t> w_gate,
+                                               compute::BufferView<float> scales_gate,
+                                               compute::BufferView<uint32_t> w_up,
+                                               compute::BufferView<float> scales_up,
+                                               compute::BufferView<float> act,
+                                               uint32_t T, uint32_t H, uint32_t Is) noexcept;
+    [[nodiscard]] Status shared_down_and_gate(compute::CommandList& cmd,
+                                              compute::BufferView<float> act,
+                                              compute::BufferView<uint32_t> w_down,
+                                              compute::BufferView<float> scales_down,
+                                              compute::BufferView<float> x,
+                                              compute::BufferView<uint32_t> w_gate_w,
+                                              compute::BufferView<float> scales_gate_w,
+                                              compute::BufferView<float> shared_out,
+                                              compute::BufferView<float> gate_logit,
+                                              uint32_t T, uint32_t H, uint32_t Is) noexcept;
     [[nodiscard]] Status argmax_f32(compute::CommandList& cmd, compute::BufferView<float> logits, compute::BufferView<uint32_t> indices, uint32_t M, uint32_t vocab) noexcept;
+    // PR-3B Stage 1: checked argmax. Writes indices[M] and nan_flags[M] (0 ==
+    // row has no NaN; nonzero == NaN present -> caller must fail closed).
+    [[nodiscard]] Status argmax_checked_f32(compute::CommandList& cmd, compute::BufferView<float> logits, compute::BufferView<uint32_t> indices, compute::BufferView<uint32_t> nan_flags, uint32_t M, uint32_t vocab) noexcept;
+    // PR-3B Stage 2: split-vocab fused LM-head + argmax. One partial kernel
+    // (same dot-product order as packed_gemv) + one finish kernel. When
+    // `write_logits` is true the full [M, N] logits are written to logits_out
+    // exactly as packed_gemv; when false logits_out may be an empty view and
+    // only candidates + the final 8-byte (id, flag) are produced.
+    [[nodiscard]] Status lm_head_argmax_fused(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> logits_out, compute::BufferView<float> cand_values, compute::BufferView<uint32_t> cand_indices, compute::BufferView<uint32_t> cand_nan, compute::BufferView<uint32_t> indices, compute::BufferView<uint32_t> nan_flags, uint32_t M, uint32_t N, uint32_t K, uint32_t tile_n, bool write_logits) noexcept;
 
 private:
     Qwen4DslOps() noexcept = default;
@@ -707,21 +1267,30 @@ private:
     uint32_t _group{0};
     // 1-element dummy float buffer bound for absent optional views (residual).
     compute::Buffer<float> _dummy{};
+    // 1-element dummy uint32 buffer bound for an absent grouped-MoE wave filter.
+    compute::Buffer<uint32_t> _dummy_u32{};
 
     // Shader members (compiled once in create()).
     using EmbedShader        = compute::Shader2D<compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
-    using GemvShader         = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
-    using GemmShader         = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using GemvShader         = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using GemvVecShader      = compute::Shader2D<compute::Buffer<float4>, compute::Buffer<uint4>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+using GemmShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+      using GemvHcInjectShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+      using GemmHcInjectShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
     using HcNormShader       = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float, uint32_t>;
     using HcSiluShader       = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float>;
     using HcMixShader        = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>;
     using HcSig2Shader       = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float>;
     using HcInjectShader     = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>;
+    using HcDownSiluShader   = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using HcUpMixInjectShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using HcNormDownSiluShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t>;
     using PleGateShader      = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t>;
     using PleConvShader      = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t>;
     using GdnConvShader      = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float>;
     using GdnRingShader      = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>;
     using GdnGatesShader     = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t>;
+    using GdnConvRingGatesFusedShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t>;
     using GdnRecurrentShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>;
     using GdnChunkShader     = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>;
     using GdnOutNormShader   = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, float>;
@@ -738,6 +1307,11 @@ private:
     using QsaScoreShader       = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
     using QsaTopkShader        = compute::Shader2D<compute::Buffer<float>, compute::Buffer<int>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
     using QsaAttnShader        = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<int>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using QsaPrepareAppendShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t>;
+    using QsaPrepareAppendFp8Shader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t>;
+    using QsaScoreTailShader   = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using QsaAttnSplitPartialShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<int>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using QsaAttnSplitMergeShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>;
     using RouterTopkShader     = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>;
     using GatherShader         = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>;
     using SwigluShader         = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t>;
@@ -746,16 +1320,36 @@ private:
     using MtpFlatRmsNormShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, float, uint32_t>;
     using ScatterShader        = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>;
     using ReduceSharedShader   = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using ReduceInjectFusedShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using MoeGroupedGateUpShader = compute::Shader2D<compute::BindlessArray, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using MoeGroupedDownShader = compute::Shader2D<compute::BindlessArray, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using SharedGateUpSwigluShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using SharedDownAndGateShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
     using ArgmaxShader         = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, uint32_t, uint32_t>;
+    using ArgmaxCheckedShader  = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, uint32_t, uint32_t>;
+    using LmHeadArgmaxPartialShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using LmHeadArgmaxFinishShader  = compute::Shader2D<compute::Buffer<float>, compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, compute::Buffer<uint32_t>, uint32_t, uint32_t>;
+    using MirrorAdvanceShader       = compute::Shader2D<compute::Buffer<uint32_t>, uint32_t>;
+    using QsaPrepareAppendDynShader = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t>;
+    using QsaCompressDynShader      = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t>;
+    using QsaScoreTailDynShader     = compute::Shader2D<compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<float>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+    using QsaTopkDynShader          = compute::Shader2D<compute::Buffer<float>, compute::Buffer<int>, compute::Buffer<uint32_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 
-    EmbedShader _embed{};
-    GemvShader _gemv{};
-    GemmShader _gemm{};
+EmbedShader _embed{};
+      GemvShader _gemv{};
+      GemvShader _gemv_cached{};
+      GemvVecShader _gemv_vec{};
+      GemmShader _gemm{};
+      GemvHcInjectShader _gemv_hc_inject{};
+      GemmHcInjectShader _gemm_hc_inject{};
     HcNormShader _hc_norm{};
     HcSiluShader _hc_silu{};
     HcMixShader _hc_mix{};
     HcSig2Shader _hc_sig2{};
     HcInjectShader _hc_inject{};
+    HcDownSiluShader _hc_down_silu{};
+    HcUpMixInjectShader _hc_up_mix_inject{};
+    HcNormDownSiluShader _hc_norm_down_silu{};
     MtpFcCombineShader   _mtp_fc_combine{};
     MtpFlatRmsNormShader _mtp_flat_norm{};
     PleGateShader _ple_gate{};
@@ -763,6 +1357,7 @@ private:
     GdnConvShader _gdn_conv{};
     GdnRingShader _gdn_ring{};
     GdnGatesShader _gdn_gates{};
+    GdnConvRingGatesFusedShader _gdn_fused{};
     GdnRecurrentShader _gdn_recurrent{};
     GdnChunkShader _gdn_chunk{};
     GdnOutNormShader _gdn_out_norm{};
@@ -774,13 +1369,31 @@ private:
     QsaScoreShader _qsa_score{};
     QsaTopkShader _qsa_topk{};
     QsaAttnShader _qsa_attn{};
+    QsaPrepareAppendShader _qsa_prepare_append{};
+    QsaPrepareAppendFp8Shader _qsa_prepare_append_fp8{};
+    QsaScoreTailShader _qsa_score_tail{};
+    QsaAttnSplitPartialShader _qsa_attn_split_partial{};
+    QsaAttnSplitMergeShader _qsa_attn_split_merge{};
     RouterTopkShader _router_topk{};
     GatherShader _gather{};
     SwigluShader _swiglu{};
     SwigluSplitShader _swiglu_split{};
     ScatterShader _scatter{};
     ReduceSharedShader _reduce_shared{};
+    ReduceInjectFusedShader _reduce_inject_fused{};
+    MoeGroupedGateUpShader _moe_grouped_gate_up{};
+    MoeGroupedDownShader _moe_grouped_down{};
+    SharedGateUpSwigluShader _shared_gate_up_swiglu{};
+    SharedDownAndGateShader _shared_down_and_gate{};
     ArgmaxShader _argmax{};
+    ArgmaxCheckedShader _argmax_checked{};
+    LmHeadArgmaxPartialShader _lm_head_argmax_partial{};
+    LmHeadArgmaxFinishShader _lm_head_argmax_finish{};
+    MirrorAdvanceShader _mirror_advance{};
+    QsaPrepareAppendDynShader _qsa_prepare_append_dyn{};
+    QsaCompressDynShader _qsa_compress_dyn{};
+    QsaScoreTailDynShader _qsa_score_tail_dyn{};
+    QsaTopkDynShader _qsa_topk_dyn{};
 };
 
 }// namespace luisa::qwen4

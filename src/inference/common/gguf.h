@@ -41,6 +41,11 @@
 
 #include "inference/common/host_core.h"
 
+namespace luisa::platform
+{
+struct ConcurrentFileReader;
+}
+
 namespace luisa::inference
 {
 
@@ -225,6 +230,10 @@ private:
     // _file instead). The OS handles stay private so this header never includes
     // <windows.h>; gguf.cpp owns their creation and destruction.
     const std::byte *_mapped{nullptr};
+    // Optional lock-free concurrent positional reader wrapping the open file
+    // handle; multi-page payload reads route through it instead of faulting
+    // mapping pages into the process working set.
+    luisa::platform::ConcurrentFileReader *_concurrent_reader{nullptr};
 #ifdef _WIN32
     void *_win_file{nullptr};   // HANDLE of the open file
     void *_win_mapping{nullptr};// HANDLE of the file mapping object

@@ -509,9 +509,10 @@ void reg_export_all_and_json() {
         metadata.emplace("backend", "mock");
         metadata.emplace("kernel_mode", "dsl");
         metadata.emplace("ngram_mode", "host_fiber");
-        metadata.emplace("weight_format", "bf16");
-        metadata.emplace("enable_mtp", "true");
-        const Status status = ctx.export_all(out_dir, metadata);
+metadata.emplace("weight_format", "bf16");
+      metadata.emplace("enable_mtp", "true");
+      metadata.emplace("offload_logical_pool_mib", "43520.5");
+      const Status status = ctx.export_all(out_dir, metadata);
         expect(status.ok());
 
         const auto steps_path   = out_dir / "steps.csv";
@@ -550,9 +551,17 @@ void reg_export_all_and_json() {
             expect(luisa::string_view{yyjson_get_str(timing_mode)} == "async_phase");
             yyjson_val *meta = yyjson_obj_get(root, "metadata");
             expect(meta != nullptr);
-            yyjson_val *backend = yyjson_obj_get(meta, "backend");
+yyjson_val *backend = yyjson_obj_get(meta, "backend");
             expect(backend != nullptr);
             expect(luisa::string_view{yyjson_get_str(backend)} == "mock");
+            // PR-1B: the logical virtual offload pool size is metadata only (no
+            // 21st Qwen4MemSnapshot field); host_offload_weights stays a 20-field
+            // POD member.
+            yyjson_val *pool_meta = yyjson_obj_get(meta, "offload_logical_pool_mib");
+            expect(pool_meta != nullptr && luisa::string_view{yyjson_get_str(pool_meta)} == "43520.5");
+            yyjson_val *memory0 = yyjson_obj_get(root, "memory");
+            yyjson_val *host_weights0 = memory0 != nullptr ? yyjson_obj_get(memory0, "host_offload_weights") : nullptr;
+            expect(host_weights0 != nullptr && yyjson_get_uint(host_weights0) == (512u << 20));
             yyjson_val *counts = yyjson_obj_get(root, "counts");
             expect(counts != nullptr);
             expect(yyjson_get_uint(yyjson_obj_get(counts, "kernels")) == 4u);

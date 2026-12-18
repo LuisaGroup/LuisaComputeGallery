@@ -1237,9 +1237,14 @@ namespace
     constexpr uint64_t kMaxGroups = 65535u;
     const uint64_t gx = std::min(groups, kMaxGroups);
     const uint64_t gy = (groups + gx - 1u) / gx;
-    if (gy > kMaxGroups)
+    // The linear thread id (dispatch_y * dispatch_size.x + dispatch_x) is a
+    // 32-bit uint in every Qwen4 kernel, so the flattened total thread count
+    // must stay inside the u32 envelope. Also fails closed if either grid
+    // dimension exceeds the 65,535-group cap.
+    const uint64_t total_threads = gx * gy * static_cast<uint64_t>(block);
+    if (gy > kMaxGroups || gx > kMaxGroups || total_threads > 0xFFFFFFFFull)
     {
-        return Result<Qwen4Launch>::failure(Status::error(StatusCode::invalid_argument, "qwen4 dispatch exceeds the 65535-groups-per-dimension envelope", "work_items"));
+        return Result<Qwen4Launch>::failure(Status::error(StatusCode::invalid_argument, "qwen4 dispatch exceeds the 65535-groups-per-dimension or 32-bit thread envelope", "work_items"));
     }
     plan.threads_x = static_cast<uint32_t>(gx * block);
     plan.threads_y = static_cast<uint32_t>(gy);
@@ -1266,6 +1271,86 @@ Result<Qwen4Launch> qwen4_plan_warp_launch(uint64_t warp_count) noexcept
     constexpr uint64_t kWarpsPerBlock = 4u;
     if (warp_count == 0u) { return Result<Qwen4Launch>::success(Qwen4Launch{}); }
     return qwen4_plan_groups((warp_count + kWarpsPerBlock - 1u) / kWarpsPerBlock, 128u, warp_count);
+}
+
+namespace
+{
+[[nodiscard]] constexpr uint32_t qwen4_gemv_pack_of_host(Qwen4WeightFormat format) noexcept
+{
+    return format == Qwen4WeightFormat::bf16 ? 2u : format == Qwen4WeightFormat::w4_a16 ? 8u :
+                                                                                          4u;
+}
+}// namespace
+
+Result<uint32_t> qwen4_gemv_group_shift_host(Qwen4WeightFormat format, uint32_t group) noexcept
+{
+    if (format == Qwen4WeightFormat::bf16) { return Result<uint32_t>::success(0u); }
+    if (group == 0u)
+    {
+        return Result<uint32_t>::failure(err_invalid_ops("gemv scale group must be nonzero", "group"));
+    }
+    const uint32_t pack = qwen4_gemv_pack_of_host(format);
+    if (group % pack != 0u)
+    {
+        return Result<uint32_t>::failure(err_invalid_ops("gemv scale group must be a multiple of the packed word width", "group"));
+    }
+    uint32_t gw = group / pack;
+    if (gw == 0u || (gw & (gw - 1u)) != 0u)
+    {
+        return Result<uint32_t>::failure(err_invalid_ops("gemv group_words must be a nonzero power of two", "group"));
+    }
+    uint32_t shift = 0u;
+    while (gw > 1u)
+    {
+        gw >>= 1u;
+        ++shift;
+    }
+    return Result<uint32_t>::success(shift);
+}
+
+Result<Qwen4GemvDispatchPlan> qwen4_plan_packed_gemv(
+    Qwen4WeightFormat format, uint32_t group, uint32_t K, uint64_t x_offset_bytes,
+    uint64_t w_offset_bytes) noexcept
+{
+    Qwen4GemvDispatchPlan plan{};
+    const uint32_t pack = qwen4_gemv_pack_of_host(format);
+    if (K == 0u)
+    {
+        return Result<Qwen4GemvDispatchPlan>::failure(err_invalid_ops("gemv requires nonzero K", "K"));
+    }
+    auto shift = qwen4_gemv_group_shift_host(format, group);
+    if (!shift.ok()) { return Result<Qwen4GemvDispatchPlan>::failure(shift.status); }
+    plan.group_shift = *shift.value;
+    if (K % pack != 0u)
+    {
+        return Result<Qwen4GemvDispatchPlan>::failure(err_invalid_ops("gemv K must be word aligned", "K"));
+    }
+    if (format == Qwen4WeightFormat::q8_0 && K % 32u != 0u)
+    {
+        return Result<Qwen4GemvDispatchPlan>::failure(err_invalid_ops("q8_0 gemv requires K % 32 == 0", "K"));
+    }
+    if (format == Qwen4WeightFormat::w4_a16 && K % group != 0u)
+    {
+        return Result<Qwen4GemvDispatchPlan>::failure(err_invalid_ops("w4 gemv requires K % group == 0", "K"));
+    }
+    if (format != Qwen4WeightFormat::bf16)
+    {
+        const uint64_t gpr = (static_cast<uint64_t>(K) + group - 1u) / group;
+        plan.scale_cache = gpr <= kQwen4GemvScaleCachePerWarp;
+        const uint32_t words = K / pack;
+        const uint32_t group_words = group / pack;
+        // Vector specialization: a uint4 (4 packed words) must never cross a
+        // row end or a subview end, activations must be float4-addressable per
+        // row (K % 4 == 0), and a scale group must cover whole uint4s so the
+        // per-vector scale handling is unambiguous. Both buffer view offsets
+        // must also satisfy 16-byte alignment.
+        const bool shape_ok = plan.scale_cache && (K % 4u == 0u) && (words % 4u == 0u) &&
+                              (group_words % 4u == 0u);
+        plan.vectorized = shape_ok && (x_offset_bytes % 16u == 0u) && (w_offset_bytes % 16u == 0u);
+    }
+    // BF16 bypasses scales entirely: no scale cache and no vectorized variant,
+    // it stays on the legacy kernel.
+    return Result<Qwen4GemvDispatchPlan>::success(plan);
 }
 
 namespace
@@ -1326,6 +1411,21 @@ using namespace luisa::compute;
 // scale applied for the scaled formats). `format` is a HOST value: the branches
 // fold when the kernel AST is built (the same construction qwen_read_weight
 // uses). out must have room for qwen4_pack_of(format) values.
+// Device-side log2 for the fused kernels that still take the raw scale group
+// uniform (packed_gemm, hc_down_silu, grouped MoE, ...). The packed GEMV
+// kernels use the host-checked `group_shift` uniform above instead.
+inline auto qwen4_group_shift(Var<uint> group_words) noexcept
+{
+    Var<uint> gw = group_words;
+    Var<uint> shift = def(0u);
+    $while(gw > 1u)
+    {
+        gw = gw >> 1u;
+        shift = shift + 1u;
+    };
+    return shift;
+}
+
 inline void qwen4_decode_word(Qwen4WeightFormat format, Var<uint32_t> word, Var<float> scale, Var<float>* out) noexcept
 {
     if (format == Qwen4WeightFormat::bf16)
@@ -1543,11 +1643,23 @@ Qwen4EmbedReplicate4Kernel make_qwen4_embed_replicate4_kernel(Qwen4WeightFormat 
 
 // ---------------------------------------------------------------------------
 // 2. packed_gemv (M in [1, 8])
+//
+// Three realizations share the same per-output arithmetic:
+//  * legacy: scalar word walk, scale loaded per word from global memory; the
+//    geometry/parity fallback for every shape/alignment;
+//  * cached: identical walk, but each warp caches its column's gpr group
+//    scales once into 4 warps x kQwen4GemvScaleCachePerWarp floats of TGSM;
+//  * vec: identical per-lane word/word/lane partition derived from (u, l, j)
+//    (so words 4u,4u+1,4u+2,4u+3 are processed by the same lane as the legacy
+//    stride-32 walk), reading the aligned uint4 weight and float4 activation
+//    rows; requires 16-byte-aligned x/w views and words % 4 == 0.
+// All three feed the same warp_active_sum fold; the FP32 accumulation and warp
+// reduction order is identical, so outputs are bit-identical (no fast math).
 // ---------------------------------------------------------------------------
 Qwen4PackedGemvKernel make_qwen4_packed_gemv_kernel(Qwen4WeightFormat format) noexcept
 {
     return Qwen4PackedGemvKernel{
-        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales, BufferVar<float> residual, BufferVar<float> y, UInt M, UInt N, UInt K, UInt group, UInt has_residual) noexcept {
+        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales, BufferVar<float> residual, BufferVar<float> y, UInt M, UInt N, UInt K, UInt group, UInt group_shift, UInt has_residual) noexcept {
             set_block_size(128u, 1u, 1u);
             set_warp_size(32u);
             set_name("qwen4_packed_gemv");
@@ -1557,8 +1669,8 @@ Qwen4PackedGemvKernel make_qwen4_packed_gemv_kernel(Qwen4WeightFormat format) no
             $if(warp < N & M > 0u & M <= 8u & K > 0u)
             {
                 const auto words = K / pack;
-                const auto gpr = (K + group - 1u) / group;
-                const auto group_words = group / pack;
+                Var<uint> gpr = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { gpr = (K + group - 1u) / group; }
                 const auto w_base = warp * words;
                 Var<uint> scale_base = def(0u);
                 if (format != Qwen4WeightFormat::bf16) { scale_base = warp * gpr; }
@@ -1580,7 +1692,7 @@ Qwen4PackedGemvKernel make_qwen4_packed_gemv_kernel(Qwen4WeightFormat format) no
                     Var<float> scale = def(1.0f);
                     if (format != Qwen4WeightFormat::bf16)
                     {
-                        scale = scales.read(scale_base + wi / group_words);
+                        scale = scales.read(scale_base + (wi >> group_shift));
                     }
                     Var<float> wv[8];
                     qwen4_decode_word(format, word, scale, wv);
@@ -1592,6 +1704,184 @@ Qwen4PackedGemvKernel make_qwen4_packed_gemv_kernel(Qwen4WeightFormat format) no
                             for (uint32_t j = 0u; j < pack; ++j)
                             {
                                 acc[m] += x.read(x_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t m = 0u; m < 8u; ++m)
+                {
+                    $if(m < M)
+                    {
+                        Var<float> sum = warp_active_sum(acc[m]);
+                        $if(lane == 0u)
+                        {
+                            $if (has_residual != 0u) { sum += residual.read(m * N + warp); };
+                            y.write(m * N + warp, sum);
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+Qwen4PackedGemvKernel make_qwen4_packed_gemv_cached_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4PackedGemvKernel{
+        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales, BufferVar<float> residual, BufferVar<float> y, UInt M, UInt N, UInt K, UInt group, UInt group_shift, UInt has_residual) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_packed_gemv_cached");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            // 4 warps x kQwen4GemvScaleCachePerWarp floats = 4 KiB TGSM. The
+            // host only selects this kernel when gpr <= the per-warp cap.
+            Shared<float> scale_cache{4u * kQwen4GemvScaleCachePerWarp};
+            const auto btid = thread_x();
+            const auto bwarp = btid / 32u;
+            Var<uint> gpr = def(0u);
+            if (format != Qwen4WeightFormat::bf16) { gpr = (K + group - 1u) / group; }
+            const auto block_warp0 = (qwen4_linear_id() / 128u) * 4u;
+            $if(gpr > 0u & gpr <= kQwen4GemvScaleCachePerWarp)
+            {
+                const auto cache_base = bwarp * kQwen4GemvScaleCachePerWarp;
+                $for(s, lane, gpr, 32u)
+                {
+                    const auto col = block_warp0 + bwarp;
+                    $if(col < N) { scale_cache.write(cache_base + s, scales.read(col * gpr + s)); };
+                };
+            };
+            sync_block();
+            $if(warp < N & M > 0u & M <= 8u & K > 0u & gpr <= kQwen4GemvScaleCachePerWarp)
+            {
+                const auto words = K / pack;
+                const auto w_base = warp * words;
+                const auto cache_base = bwarp * kQwen4GemvScaleCachePerWarp;
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scale_cache.read(cache_base + (wi >> group_shift));
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t m = 0u; m < 8u; ++m)
+                    {
+                        $if(m < M)
+                        {
+                            const auto x_base = m * K + ki;
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                acc[m] += x.read(x_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t m = 0u; m < 8u; ++m)
+                {
+                    $if(m < M)
+                    {
+                        Var<float> sum = warp_active_sum(acc[m]);
+                        $if(lane == 0u)
+                        {
+                            $if (has_residual != 0u) { sum += residual.read(m * N + warp); };
+                            y.write(m * N + warp, sum);
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+Qwen4PackedGemvVecKernel make_qwen4_packed_gemv_vec_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4PackedGemvVecKernel{
+        [format](BufferVar<float4> x4, BufferVar<uint4> w4, BufferVar<float> scales, BufferVar<float> residual, BufferVar<float> y, UInt M, UInt N, UInt K, UInt group, UInt group_shift, UInt has_residual) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_packed_gemv_vec");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            Shared<float> scale_cache{4u * kQwen4GemvScaleCachePerWarp};
+            const auto bwarp = thread_x() / 32u;
+            Var<uint> gpr = def(0u);
+            if (format != Qwen4WeightFormat::bf16) { gpr = (K + group - 1u) / group; }
+            const auto block_warp0 = (qwen4_linear_id() / 128u) * 4u;
+            $if(gpr > 0u & gpr <= kQwen4GemvScaleCachePerWarp)
+            {
+                const auto cache_base = bwarp * kQwen4GemvScaleCachePerWarp;
+                $for(s, lane, gpr, 32u)
+                {
+                    const auto col = block_warp0 + bwarp;
+                    $if(col < N) { scale_cache.write(cache_base + s, scales.read(col * gpr + s)); };
+                };
+            };
+            sync_block();
+            $if(warp < N & M > 0u & M <= 8u & K > 0u & gpr <= kQwen4GemvScaleCachePerWarp)
+            {
+                const auto words = K / pack;
+                const auto vecs = words / 4u;
+                const auto w_vec_base = warp * vecs;
+                const auto x_vec_stride = K / 4u;
+                const auto cache_base = bwarp * kQwen4GemvScaleCachePerWarp;
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                // EXACT legacy lane/word walk: lane l processes words
+                // l, l+32, l+64, ... in ascending order (four words unrolled
+                // per outer step); within a word the pack products are added
+                // in element order. Word wi sits in uint4 (wi >> 2), component
+                // (wi & 3): four lanes share the same aligned uint4 (coalesced
+                // warp load), and the selected word is decoded exactly as the
+                // scalar kernel does. Activations use aligned float4 reads
+                // (one for FP8/Q8 pack=4, two for W4 pack=8). The per-output
+                // FP32 accumulation order and the final warp_active_sum fold
+                // are bit-identical to the legacy kernel.
+                $for(step, 0u, (words + 127u) / 128u, 1u)
+                {
+                    for (uint32_t t = 0u; t < 4u; ++t)
+                    {
+                        const auto wi = step * 128u + t * 32u + lane;
+                        $if(wi < words)
+                        {
+                            const auto wv4 = w4.read(w_vec_base + (wi >> 2u));
+                            const auto sel = wi & 3u;
+                            const auto word = ite(sel == 0u, wv4.x,
+                                                  ite(sel == 1u, wv4.y,
+                                                      ite(sel == 2u, wv4.z, wv4.w)));
+                            const auto ki = wi * pack;
+                            Var<float> scale = def(1.0f);
+                            if (format != Qwen4WeightFormat::bf16)
+                            {
+                                scale = scale_cache.read(cache_base + (wi >> group_shift));
+                            }
+                            Var<float> wv[8];
+                            qwen4_decode_word(format, word, scale, wv);
+                            for (uint32_t m = 0u; m < 8u; ++m)
+                            {
+                                $if(m < M)
+                                {
+                                    const auto xv = x4.read(m * x_vec_stride + (ki / 4u));
+                                    acc[m] += xv.x * wv[0];
+                                    acc[m] += xv.y * wv[1];
+                                    acc[m] += xv.z * wv[2];
+                                    acc[m] += xv.w * wv[3];
+                                    if (pack == 8u)
+                                    {
+                                        const auto xv2 = x4.read(m * x_vec_stride + (ki / 4u) + 1u);
+                                        acc[m] += xv2.x * wv[4];
+                                        acc[m] += xv2.y * wv[5];
+                                        acc[m] += xv2.z * wv[6];
+                                        acc[m] += xv2.w * wv[7];
+                                    }
+                                };
                             }
                         };
                     }
@@ -1639,7 +1929,7 @@ Qwen4PackedGemmKernel make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) no
             {
                 const auto words = K / pack;
                 const auto gpr = (K + group - 1u) / group;
-                const auto group_words = group / pack;
+                const auto group_shift = qwen4_group_shift(group / pack);
                 const auto w_base = n * words;
                 Var<uint> scale_base = def(0u);
                 if (format != Qwen4WeightFormat::bf16) { scale_base = n * gpr; }
@@ -1652,7 +1942,7 @@ Qwen4PackedGemmKernel make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) no
                     Var<float> scale = def(1.0f);
                     if (format != Qwen4WeightFormat::bf16)
                     {
-                        scale = scales.read(scale_base + wi / group_words);
+                        scale = scales.read(scale_base + (wi >> group_shift));
                     }
                     Var<float> wv[8];
                     qwen4_decode_word(format, word, scale, wv);
@@ -1681,6 +1971,144 @@ Qwen4PackedGemmKernel make_qwen4_packed_gemm_kernel(Qwen4WeightFormat format) no
                             const auto out_index = (m0 + dm) * N + n;
                             $if (has_residual != 0u) { sum += residual.read(out_index); };
                             y.write(out_index, sum);
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 3b. packed_gemv_hc_inject / packed_gemm_hc_inject (PR-4B residual epilogue)
+// ---------------------------------------------------------------------------
+Qwen4PackedGemvHcInjectKernel make_qwen4_packed_gemv_hc_inject_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4PackedGemvHcInjectKernel{
+        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales, BufferVar<float> inj, BufferVar<float> X_inout, BufferVar<float> block_out, UInt M, UInt N, UInt K, UInt group, UInt group_shift, UInt streams, UInt write_block_out) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_packed_gemv_hc_inject");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            $if(warp < N & M > 0u & M <= 8u & K > 0u)
+            {
+                const auto words = K / pack;
+                Var<uint> gpr = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { gpr = (K + group - 1u) / group; }
+                const auto w_base = warp * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = warp * gpr; }
+                // Same dot-product order as packed_gemv (the fixed reference):
+                // 32-lane strided wi walk feeding warp_active_sum per row.
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scales.read(scale_base + (wi >> group_shift));
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t m = 0u; m < 8u; ++m)
+                    {
+                        $if(m < M)
+                        {
+                            const auto x_base = m * K + ki;
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                acc[m] += x.read(x_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t m = 0u; m < 8u; ++m)
+                {
+                    $if(m < M)
+                    {
+                        Var<float> sum = warp_active_sum(acc[m]);
+                        $if(lane == 0u)
+                        {
+                            $if (write_block_out != 0u) { block_out.write(m * N + warp, sum); };
+                            // Fixed c = 0..C-1 order; warp == d (N == H).
+                            $for(c, 0u, streams, 1u)
+                            {
+                                const auto idx = m * (streams * N) + c * N + warp;
+                                X_inout.write(idx, X_inout.read(idx) + inj.read(m * streams + c) * sum);
+                            };
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+Qwen4PackedGemmHcInjectKernel make_qwen4_packed_gemm_hc_inject_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4PackedGemmHcInjectKernel{
+        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales, BufferVar<float> inj, BufferVar<float> X_inout, BufferVar<float> block_out, UInt M, UInt N, UInt K, UInt group, UInt streams, UInt write_block_out, UInt padded_cols) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_packed_gemm_hc_inject");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto m_tile = warp / padded_cols;
+            const auto n = warp % padded_cols;
+            const auto m0 = m_tile * 8u;
+            $if(m0 < M & n < N & K > 0u)
+            {
+                const auto words = K / pack;
+                const auto gpr = (K + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                const auto w_base = n * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = n * gpr; }
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scales.read(scale_base + (wi >> group_shift));
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t dm = 0u; dm < 8u; ++dm)
+                    {
+                        $if(m0 + dm < M)
+                        {
+                            const auto x_base = (m0 + dm) * K + ki;
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                acc[dm] += x.read(x_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t dm = 0u; dm < 8u; ++dm)
+                {
+                    $if(m0 + dm < M)
+                    {
+                        Var<float> sum = warp_active_sum(acc[dm]);
+                        $if(lane == 0u)
+                        {
+                            const auto t = m0 + dm;
+                            $if (write_block_out != 0u) { block_out.write(t * N + n, sum); };
+                            $for(c, 0u, streams, 1u)
+                            {
+                                const auto idx = t * (streams * N) + c * N + n;
+                                X_inout.write(idx, X_inout.read(idx) + inj.read(t * streams + c) * sum);
+                            };
                         };
                     };
                 };
@@ -1811,6 +2239,283 @@ Qwen4HcPostInjectKernel make_qwen4_hc_post_inject_kernel() noexcept
                 {
                     const auto idx = t * (streams * hidden) + c * hidden + d;
                     X_inout.write(idx, X_inout.read(idx) + inj.read(t * streams + c) * y.read(i));
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 5g. PR-5A fused HC pre-mix kernels
+// ---------------------------------------------------------------------------
+Qwen4HcDownSiluKernel make_qwen4_hc_down_silu_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4HcDownSiluKernel{
+        [format](BufferVar<float> norm_X, BufferVar<uint32_t> w_down, BufferVar<float> scales_down,
+                 BufferVar<float> r_out, UInt tokens, UInt streams, UInt hidden, UInt bottleneck,
+                 UInt group) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_hc_down_silu");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto sw = streams * hidden;
+            $if (warp < tokens * bottleneck & sw > 0u & hidden > 0u)
+            {
+                const auto t = warp / bottleneck;
+                const auto b = warp % bottleneck;
+                const auto words = sw / pack;
+                const auto gpr = (sw + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                const auto x_base = t * sw;
+                const auto w_base = b * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = b * gpr; }
+                // Same 32-lane strided word walk + warp_active_sum as packed_gemv.
+                Var<float> acc = def(0.0f);
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w_down.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scales_down.read(scale_base + (wi >> group_shift));
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t j = 0u; j < pack; ++j)
+                    {
+                        acc += norm_X.read(x_base + ki + j) * wv[j];
+                    }
+                };
+                const auto sum = warp_active_sum(acc);
+                $if(lane == 0u)
+                {
+                    r_out.write(t * bottleneck + b, qwen4_silu(sum * (1.0f / cast<float>(streams))));
+                };
+            };
+        }
+    };
+}
+
+Qwen4HcUpMixInjectKernel make_qwen4_hc_up_mix_inject_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4HcUpMixInjectKernel{
+        [format](BufferVar<float> r, BufferVar<float> norm_X, BufferVar<uint32_t> w_up,
+                 BufferVar<float> scales_up, BufferVar<uint32_t> w_inject,
+                 BufferVar<float> scales_inject, BufferVar<float> block_in,
+                 BufferVar<float> inj_out, UInt tokens, UInt streams, UInt hidden,
+                 UInt bottleneck, UInt group, UInt has_inject) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_hc_up_mix_inject");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto up_warps = tokens * hidden;
+            const auto sw = streams * hidden;
+            $if (warp < up_warps & hidden > 0u & streams > 0u & bottleneck > 0u)
+            {
+                // ---- up/mix: work item (t, d) ----
+                const auto t = warp / hidden;
+                const auto d = warp % hidden;
+                const auto up_words = bottleneck / pack;
+                const auto up_gpr = (bottleneck + group - 1u) / group;
+                const auto up_shift = qwen4_group_shift(group / pack);
+                const auto r_base = t * bottleneck;
+                const auto inv_c = 1.0f / cast<float>(streams);
+                // Fixed c = 0..C-1 order; warp reads norm_X[t, c*H+d] and up
+                // row (c*H+d) once each. warp_active_sum broadcasts `dot` to
+                // every lane, so `mix` is lane-uniform; no trailing reduction.
+                Var<float> mix = def(0.0f);
+                $for(c, 0u, streams, 1u)
+                {
+                    const auto row_n = c * hidden + d;
+                    const auto words = up_words;
+                    const auto w_base = row_n * words;
+                    Var<uint> scale_base = def(0u);
+                    if (format != Qwen4WeightFormat::bf16) { scale_base = row_n * up_gpr; }
+                    Var<float> dot = def(0.0f);
+                    $for(wi, lane, words, 32u)
+                    {
+                        const auto word = w_up.read(w_base + wi);
+                        const auto ki = wi * pack;
+                        Var<float> scale = def(1.0f);
+                        if (format != Qwen4WeightFormat::bf16)
+                        {
+                            scale = scales_up.read(scale_base + (wi >> up_shift));
+                        }
+                        Var<float> wv[8];
+                        qwen4_decode_word(format, word, scale, wv);
+                        for (uint32_t j = 0u; j < pack; ++j)
+                        {
+                            dot += r.read(r_base + ki + j) * wv[j];
+                        }
+                    };
+                    dot = warp_active_sum(dot);
+                    const auto nx = norm_X.read(t * sw + c * hidden + d);
+                    mix += qwen4_sigmoid(dot) * nx;
+                };
+                $if(lane == 0u)
+                {
+                    block_in.write(t * hidden + d, mix * inv_c);
+                };
+            };
+            // Independent inject work items (t, c), disjoint warp range; same
+            // launch, no barrier needed because they write only inj_out.
+            $if (has_inject != 0u & warp >= up_warps & warp < up_warps + tokens * streams & sw > 0u)
+            {
+                const auto j = warp - up_warps;
+                const auto t = j / streams;
+                const auto c = j % streams;
+                const auto words = sw / pack;
+                const auto gpr = (sw + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                const auto x_base = t * sw;
+                const auto w_base = c * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = c * gpr; }
+                Var<float> acc = def(0.0f);
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w_inject.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scales_inject.read(scale_base + (wi >> group_shift));
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t q = 0u; q < pack; ++q)
+                    {
+                        acc += norm_X.read(x_base + ki + q) * wv[q];
+                    }
+                };
+                const auto sum = warp_active_sum(acc);
+                $if(lane == 0u)
+                {
+                    inj_out.write(t * streams + c, 2.0f * qwen4_sigmoid(sum * (1.0f / cast<float>(streams))));
+                };
+            };
+        }
+    };
+}
+
+Qwen4HcNormDownSiluKernel make_qwen4_hc_norm_down_silu_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4HcNormDownSiluKernel{
+        [format](BufferVar<float> X, BufferVar<float> w_norm, BufferVar<float> norm_X_out,
+                 BufferVar<uint32_t> w_down, BufferVar<float> scales_down, BufferVar<float> r_out,
+                 UInt tokens, UInt streams, UInt hidden, UInt bottleneck, UInt group, Float eps,
+                 UInt one_plus_w) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_hc_norm_down_silu");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto block = qwen4_linear_id() / 128u;
+            const auto tid = thread_x();
+            const auto lane = warp_lane_id();
+            const auto wid = tid / 32u;
+            const auto sw = streams * hidden;
+            const auto b_tiles = (bottleneck + 3u) / 4u;
+            // CTA index: per token one norm-writer CTA (sub == 0) followed by
+            // b_tiles down CTAs (sub 1..b_tiles). The norm writer is DISJOINT
+            // from every down CTA, so norm_X_out writes never race down work.
+            const auto per_t = b_tiles + 1u;
+            const auto ctas = tokens * per_t;
+            // Per-stream inverse RMS scales (up to 4 streams, one per warp).
+            Shared<float> s_inv{4u};
+            $if (block < ctas & streams > 0u & streams <= 4u & hidden > 0u & bottleneck > 0u)
+            {
+                const auto t = block / per_t;
+                const auto sub = block % per_t;
+                const auto x_row = t * sw;
+                // Per-stream sum of squares (warp wide reduction over H).
+                Var<float> ss = def(0.0f);
+                $if(wid < streams)
+                {
+                    const auto base = x_row + wid * hidden;
+                    $for(i, lane, hidden, 32u)
+                    {
+                        const auto v = X.read(base + i);
+                        ss += v * v;
+                    };
+                    ss = warp_active_sum(ss);
+                    $if(lane == 0u)
+                    {
+                        s_inv[wid] = rsqrt(ss / cast<float>(hidden) + eps);
+                    };
+                };
+                sync_block();
+                $if(sub == 0u)
+                {
+                    // Norm-writer CTA: store norm_X_out for the up kernel.
+                    $if(wid < streams)
+                    {
+                        const auto base = x_row + wid * hidden;
+                        const auto inv = s_inv[wid];
+                        $for(i, lane, hidden, 32u)
+                        {
+                            Var<float> we = w_norm.read(wid * hidden + i);
+                            $if (one_plus_w != 0u) { we += 1.0f; };
+                            norm_X_out.write(base + i, X.read(base + i) * inv * we);
+                        };
+                    };
+                }
+                $else
+                {
+                    // Down CTA: each warp computes one column b = (sub-1)*4 + wid
+                    // over the on-the-fly normalized X (no norm_X_out read/write).
+                    const auto b = (sub - 1u) * 4u + wid;
+                    $if(b < bottleneck)
+                    {
+                        const auto words = sw / pack;
+                        const auto gpr = (sw + group - 1u) / group;
+                        const auto group_shift = qwen4_group_shift(group / pack);
+                        const auto w_base = b * words;
+                        Var<uint> scale_base = def(0u);
+                        if (format != Qwen4WeightFormat::bf16) { scale_base = b * gpr; }
+                        // The normalized X value is recomputed per (stream,
+                        // index) on the fly; the weight decode order and the
+                        // 32-lane strided walk match packed_gemv and
+                        // hc_down_silu so the accumulation order is identical.
+                        const auto inv_c = 1.0f / cast<float>(streams);
+                        Var<float> acc = def(0.0f);
+                        // hidden % pack == 0 host-validated: every word lies
+                        // inside one stream c (C = lines below), so c/i0 are
+                        // computed once per word.
+                        $for(wi, lane, words, 32u)
+                        {
+                            const auto word = w_down.read(w_base + wi);
+                            const auto ki = wi * pack;
+                            const auto cw = ki / hidden;
+                            const auto i0 = ki - cw * hidden;
+                            const auto cbase = x_row + cw * hidden + i0;
+                            const auto invc = s_inv[cw];
+                            Var<float> scale = def(1.0f);
+                            if (format != Qwen4WeightFormat::bf16)
+                            {
+                                scale = scales_down.read(scale_base + (wi >> group_shift));
+                            }
+                            Var<float> wv[8];
+                            qwen4_decode_word(format, word, scale, wv);
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                Var<float> we = w_norm.read(cw * hidden + i0 + j);
+                                $if(one_plus_w != 0u) { we += 1.0f; };
+                                const auto nx = X.read(cbase + j) * invc * we;
+                                acc += nx * wv[j];
+                            }
+                        };
+                        const auto sum = warp_active_sum(acc);
+                        $if(lane == 0u)
+                        {
+                            r_out.write(t * bottleneck + b, qwen4_silu(sum * inv_c));
+                        };
+                    };
                 };
             };
         }
@@ -2042,6 +2747,239 @@ Qwen4GdnGatesKernel make_qwen4_gdn_gates_kernel() noexcept
                 const auto x = a.read(i) + dt_bias.read(h);
                 const auto sp = ite(x > 20.0f, x, log(1.0f + exp(x)));
                 g_out.write(i, -exp(a_log.read(h)) * sp);
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 8b. gdn_conv_ring_gates_fused (PR-4A)
+// Work items 0 .. T*(qk_heads+v_heads)-1: identical per-head conv+SiLU(+L2
+// norm / Q scale) math as gdn_conv4_silu_l2norm. Items
+// T*(qk_heads+v_heads) .. +T*v_heads-1: the beta/g gates (one lane-0 thread
+// per item, warp-uniform branch). For T == 1 with in_place_history != 0 each
+// warp also writes its own channel slice of the shifted history IN-PLACE
+// (carrying history_out == history_in): for its channels, the ascending j
+// loop reads history_in[j + 1] BEFORE that slot is overwritten, and the final
+// slot is written from qkv_in[t=last]. Distinct warps own disjoint channels so
+// there is no cross-warp race. For T > 1 history_out is a separate buffer and
+// every token item reads the same initial history.
+// ---------------------------------------------------------------------------
+Qwen4GdnConvRingGatesFusedKernel make_qwen4_gdn_conv_ring_gates_fused_kernel() noexcept
+{
+    return Qwen4GdnConvRingGatesFusedKernel{
+        [](BufferVar<float> qkv_in, BufferVar<float> conv_w, BufferVar<float> a, BufferVar<float> b,
+           BufferVar<float> a_log, BufferVar<float> dt_bias, BufferVar<float> history_in,
+           BufferVar<float> history_out, BufferVar<float> q_out, BufferVar<float> k_out,
+           BufferVar<float> v_out, BufferVar<float> beta_out, BufferVar<float> g_out,
+           UInt tokens, UInt qk_heads, UInt v_heads, UInt head_dim, UInt kernel, Float eps,
+           UInt in_place_history) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_gdn_conv_ring_gates_fused");
+            const auto item = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto q_dim = qk_heads * head_dim;
+            const auto qkv = 2u * q_dim + v_heads * head_dim;
+            const auto hist = kernel - 1u;
+            const auto n_head_items = tokens * (qk_heads + v_heads);
+            const auto n_items = n_head_items + tokens * v_heads;
+            $if(item < n_items & head_dim > 0u & (head_dim % 32u) == 0u & head_dim <= 128u &
+                tokens > 0u & kernel > 0u & kernel <= 8u)
+            {
+                $if(item < n_head_items)
+                {
+                    $if(item < tokens * qk_heads)
+                    {
+                        // Q/K item: conv + SiLU + per-head L2 norm + Q scale.
+                        const auto t = item / qk_heads;
+                        const auto h = item % qk_heads;
+                        const auto q_base = h * head_dim;
+                        const auto k_base = q_dim + h * head_dim;
+                        Local<float> qv{4u};
+                        Local<float> kv{4u};
+                        Var<float> ssq = def(0.0f);
+                        Var<float> ssk = def(0.0f);
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            const auto ch_q = q_base + i;
+                            const auto ch_k = k_base + i;
+                            Var<float> accq = def(0.0f);
+                            Var<float> acck = def(0.0f);
+                            $for(k, 0u, kernel, 1u)
+                            {
+                                const Int tau = cast<int>(t) - cast<int>(kernel - 1u - k);
+                                Var<float> sq = def(0.0f);
+                                Var<float> sk = def(0.0f);
+                                $if(tau >= 0)
+                                {
+                                    sq = qkv_in.read(cast<uint>(tau) * qkv + ch_q);
+                                    sk = qkv_in.read(cast<uint>(tau) * qkv + ch_k);
+                                }
+                                $else
+                                {
+                                    const auto hidx = cast<uint>(cast<int>(hist) + tau);
+                                    sq = history_in.read(hidx * qkv + ch_q);
+                                    sk = history_in.read(hidx * qkv + ch_k);
+                                };
+                                accq += conv_w.read(ch_q * kernel + k) * sq;
+                                acck += conv_w.read(ch_k * kernel + k) * sk;
+                            };
+                            const auto j = i / 32u;
+                            qv[j] = qwen4_silu(accq);
+                            kv[j] = qwen4_silu(acck);
+                            ssq += qv[j] * qv[j];
+                            ssk += kv[j] * kv[j];
+                        };
+                        ssq = warp_active_sum(ssq);
+                        ssk = warp_active_sum(ssk);
+                        const auto invq = rsqrt(ssq + eps);
+                        const auto invk = rsqrt(ssk + eps);
+                        const auto q_scale = rsqrt(cast<float>(head_dim));
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            const auto j = i / 32u;
+                            const auto dst = (t * qk_heads + h) * head_dim + i;
+                            q_out.write(dst, qv[j] * invq * q_scale);
+                            k_out.write(dst, kv[j] * invk);
+                        };
+                        // Separate-history update (T > 1, or an explicit out-of-place
+                        // T == 1 call): only the t == 0 work item for each head
+                        // writes this warp's disjoint channels. All token work
+                        // items continue to read the same initial history.
+                        $if(in_place_history == 0u & t == 0u & hist > 0u)
+                        {
+                            $for(i, lane, head_dim, 32u)
+                            {
+                                const auto ch_q = q_base + i;
+                                const auto ch_k = k_base + i;
+                                $for(j, 0u, hist, 1u)
+                                {
+                                    const Int tau = cast<int>(tokens) - cast<int>(hist) + cast<int>(j);
+                                    Var<float> vq = def(0.0f);
+                                    Var<float> vk = def(0.0f);
+                                    $if(tau >= 0)
+                                    {
+                                        vq = qkv_in.read(cast<uint>(tau) * qkv + ch_q);
+                                        vk = qkv_in.read(cast<uint>(tau) * qkv + ch_k);
+                                    }
+                                    $else
+                                    {
+                                        const auto hidx = cast<uint>(cast<int>(hist) + tau);
+                                        vq = history_in.read(hidx * qkv + ch_q);
+                                        vk = history_in.read(hidx * qkv + ch_k);
+                                    };
+                                    history_out.write(j * qkv + ch_q, vq);
+                                    history_out.write(j * qkv + ch_k, vk);
+                                };
+                            };
+                        };
+                        // In-place history update for this warp's Q/K channels
+                        // when T == 1 (decode): shift history left by one and
+                        // append qkv_in[t=0]. Every tap read above already
+                        // completed for these channels.
+                        $if(in_place_history != 0u & tokens == 1u & hist > 0u)
+                        {
+                            $for(i, lane, head_dim, 32u)
+                            {
+                                const auto ch_q = q_base + i;
+                                const auto ch_k = k_base + i;
+                                $for(j, 0u, hist - 1u, 1u)
+                                {
+                                    history_out.write(j * qkv + ch_q,
+                                                      history_in.read((j + 1u) * qkv + ch_q));
+                                    history_out.write(j * qkv + ch_k,
+                                                      history_in.read((j + 1u) * qkv + ch_k));
+                                };
+                                history_out.write((hist - 1u) * qkv + ch_q,
+                                                  qkv_in.read(ch_q));
+                                history_out.write((hist - 1u) * qkv + ch_k,
+                                                  qkv_in.read(ch_k));
+                            };
+                        };
+                    }
+                    $else
+                    {
+                        // V item: conv + SiLU only.
+                        const auto vi = item - tokens * qk_heads;
+                        const auto t = vi / v_heads;
+                        const auto h = vi % v_heads;
+                        const auto v_base = 2u * q_dim + h * head_dim;
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            const auto ch = v_base + i;
+                            Var<float> acc = def(0.0f);
+                            $for(k, 0u, kernel, 1u)
+                            {
+                                const Int tau = cast<int>(t) - cast<int>(kernel - 1u - k);
+                                Var<float> s = def(0.0f);
+                                $if(tau >= 0)
+                                {
+                                    s = qkv_in.read(cast<uint>(tau) * qkv + ch);
+                                }
+                                $else
+                                {
+                                    const auto hidx = cast<uint>(cast<int>(hist) + tau);
+                                    s = history_in.read(hidx * qkv + ch);
+                                };
+                                acc += conv_w.read(ch * kernel + k) * s;
+                            };
+                            v_out.write((t * v_heads + h) * head_dim + i, qwen4_silu(acc));
+                        };
+                        // Out-of-place history update for this warp's V channels.
+                        $if(in_place_history == 0u & t == 0u & hist > 0u)
+                        {
+                            $for(i, lane, head_dim, 32u)
+                            {
+                                const auto ch = v_base + i;
+                                $for(j, 0u, hist, 1u)
+                                {
+                                    const Int tau = cast<int>(tokens) - cast<int>(hist) + cast<int>(j);
+                                    Var<float> value = def(0.0f);
+                                    $if(tau >= 0)
+                                    {
+                                        value = qkv_in.read(cast<uint>(tau) * qkv + ch);
+                                    }
+                                    $else
+                                    {
+                                        value = history_in.read(
+                                            cast<uint>(cast<int>(hist) + tau) * qkv + ch);
+                                    };
+                                    history_out.write(j * qkv + ch, value);
+                                };
+                            };
+                        };
+                        // In-place history update for this warp's V channels.
+                        $if(in_place_history != 0u & tokens == 1u & hist > 0u)
+                        {
+                            $for(i, lane, head_dim, 32u)
+                            {
+                                const auto ch = v_base + i;
+                                $for(j, 0u, hist - 1u, 1u)
+                                {
+                                    history_out.write(j * qkv + ch,
+                                                      history_in.read((j + 1u) * qkv + ch));
+                                };
+                                history_out.write((hist - 1u) * qkv + ch, qkv_in.read(ch));
+                            };
+                        };
+                    };
+                }
+                $else
+                {
+                    // Gate item (t, h): beta = sigmoid(b), g = -exp(a_log) *
+                    // softplus(a + dt_bias). One thread (lane 0) per item.
+                    const auto gi = item - n_head_items;
+                    $if(lane == 0u)
+                    {
+                        const auto h = gi % v_heads;
+                        const auto idx = gi;
+                        beta_out.write(idx, qwen4_sigmoid(b.read(idx)));
+                        const auto x = a.read(idx) + dt_bias.read(h);
+                        const auto sp = ite(x > 20.0f, x, log(1.0f + exp(x)));
+                        g_out.write(idx, -exp(a_log.read(h)) * sp);
+                    };
+                };
             };
         }
     };
@@ -2458,6 +3396,422 @@ Qwen4QsaPrepareKernel make_qwen4_qsa_prepare_qkv_idx_kernel() noexcept
 }
 
 // ---------------------------------------------------------------------------
+// 12b. PR-5B qsa_prepare_append (f32/bf16 cache): normalized+rotated K goes
+//      straight into the KV cache, Q/gate/index query/raw index key are
+//      prepared in the same launch. Requires head_dim % 32 == 0 and
+//      head_dim <= 256 (the host wrapper falls back to the legacy pair when
+//      not covered). Shared staging (4 warps x 2 x 256 floats = 8 KiB) is
+//      used ONLY to exchange the rotated K (and raw V) across lanes before the
+//      bf16 pairing writes; sync_block is executed by every thread.
+// ---------------------------------------------------------------------------
+Qwen4QsaPrepareAppendKernel make_qwen4_qsa_prepare_append_kernel() noexcept
+{
+    return Qwen4QsaPrepareAppendKernel{
+        [](BufferVar<float> q_gate, BufferVar<float> k_in, BufferVar<float> v_in,
+           BufferVar<float> idx_qk, BufferVar<float> q_norm_w, BufferVar<float> k_norm_w,
+           BufferVar<float> idx_q_norm_w, BufferVar<float> q_out, BufferVar<float> gate_out,
+           BufferVar<float> idx_q_out, BufferVar<float> idx_raw_k_out, BufferVar<float> k_cache,
+           BufferVar<float> v_cache, UInt tokens, UInt pos0, UInt q_heads, UInt kv_heads,
+           UInt head_dim, UInt idx_q_heads, UInt idx_head_dim, UInt rope_dims, Float rope_theta,
+           Float eps, UInt one_plus_w, UInt capacity, UInt kv_dtype) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_prepare_append");
+            Shared<float> stage{4u * 2u * 256u};
+            const auto item = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto wid = thread_x() / 32u;
+            const auto slots = q_heads + kv_heads + idx_q_heads + 1u;
+            const auto q_dim = q_heads * head_dim;
+            const auto idx_total = (idx_q_heads + 1u) * idx_head_dim;
+            const auto kregion = wid * 512u;
+            const auto vregion = wid * 512u + 256u;
+            // Phase 1: compute. K/V slots stage into shared; the others write
+            // their outputs directly.
+            $if(item < tokens * slots)
+            {
+                const auto t = item / slots;
+                const auto slot = item % slots;
+                const auto pos = cast<float>(pos0 + t);
+                $if(slot < q_heads)
+                {
+                    const auto h = slot;
+                    const auto src_base = t * (2u * q_dim) + h * (2u * head_dim);
+                    qwen4_qsa_norm_rope_row(q_gate, src_base, q_norm_w, q_out, (t * q_heads + h) * head_dim, head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                    $for(i, lane, head_dim, 32u)
+                    {
+                        gate_out.write((t * q_heads + h) * head_dim + i, q_gate.read(src_base + head_dim + i));
+                    };
+                }
+                $elif(slot < q_heads + kv_heads)
+                {
+                    const auto h = slot - q_heads;
+                    const auto src_base = (t * kv_heads + h) * head_dim;
+                    Var<float> ss = def(0.0f);
+                    $for(i, lane, head_dim, 32u)
+                    {
+                        const auto v = k_in.read(src_base + i);
+                        ss += v * v;
+                    };
+                    ss = warp_active_sum(ss);
+                    const auto inv = rsqrt(ss / cast<float>(head_dim) + eps);
+                    const auto half = rope_dims / 2u;
+                    $for(p, lane, half, 32u)
+                    {
+                        Var<float> w0 = k_norm_w.read(p);
+                        Var<float> w1 = k_norm_w.read(p + half);
+                        $if(one_plus_w != 0u)
+                        {
+                            w0 += 1.0f;
+                            w1 += 1.0f;
+                        };
+                        const auto x0 = k_in.read(src_base + p) * inv * w0;
+                        const auto x1 = k_in.read(src_base + p + half) * inv * w1;
+                        const auto angle = qwen4_rope_angle(pos, p, rope_dims, rope_theta);
+                        const auto c = cos(angle);
+                        const auto s = sin(angle);
+                        stage.write(kregion + p, x0 * c - x1 * s);
+                        stage.write(kregion + p + half, x0 * s + x1 * c);
+                    };
+                    $for(i, rope_dims + lane, head_dim, 32u)
+                    {
+                        Var<float> we = k_norm_w.read(i);
+                        $if (one_plus_w != 0u) { we += 1.0f; };
+                        stage.write(kregion + i, k_in.read(src_base + i) * inv * we);
+                    };
+                    $for(i, lane, head_dim, 32u)
+                    {
+                        stage.write(vregion + i, v_in.read(src_base + i));
+                    };
+                }
+                $elif(slot < q_heads + kv_heads + idx_q_heads)
+                {
+                    const auto h = slot - q_heads - kv_heads;
+                    qwen4_qsa_norm_rope_row(idx_qk, t * idx_total + h * idx_head_dim, idx_q_norm_w, idx_q_out, (t * idx_q_heads + h) * idx_head_dim, idx_head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                }
+                $else
+                {
+                    $for(i, lane, idx_head_dim, 32u)
+                    {
+                        idx_raw_k_out.write(t * idx_head_dim + i, idx_qk.read(t * idx_total + idx_q_heads * idx_head_dim + i));
+                    };
+                };
+            };
+            sync_block();
+            // Phase 2: K/V cache append for the K slots (all lanes read the
+            // staged values; no cross-warp exchange needed, the barrier only
+            // makes every lane's staging writes visible).
+            $if(item < tokens * slots)
+            {
+                const auto t = item / slots;
+                const auto slot = item % slots;
+                $if(slot >= q_heads & slot < q_heads + kv_heads & head_dim > 0u & head_dim <= 256u)
+                {
+                    const auto h = slot - q_heads;
+                    const auto pos = pos0 + t;
+                    $if(kv_dtype == 0u)
+                    {
+                        const auto dst = pos * (kv_heads * head_dim) + h * head_dim;
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            k_cache.write(dst + i, stage.read(kregion + i));
+                            v_cache.write(dst + i, stage.read(vregion + i));
+                        };
+                    }
+                    $else
+                    {
+                        $for(w, lane, head_dim / 2u, 32u)
+                        {
+                            const auto c0 = w * 2u;
+                            const auto code = qwen4_kv_blocked_code(h, pos, c0, head_dim, capacity);
+                            const auto kw = qwen4_bf16_from_f32(stage.read(kregion + c0)) |
+                                            (qwen4_bf16_from_f32(stage.read(kregion + c0 + 1u)) << 16u);
+                            const auto vw = qwen4_bf16_from_f32(stage.read(vregion + c0)) |
+                                            (qwen4_bf16_from_f32(stage.read(vregion + c0 + 1u)) << 16u);
+                            k_cache.write(code / 2u, as<float>(kw));
+                            v_cache.write(code / 2u, as<float>(vw));
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 12c. PR-5B qsa_prepare_append_fp8: online fp8_e4m3 blocked64 append of
+//      NORMALIZED+ROTATED K and raw V (one CTA per (touched 64-position
+//      block, kv_head)), PLUS a disjoint CTA range preparing q/gate/idx_q/
+//      raw idx_k (one warp per (t, slot), slots = q_heads + idx_q_heads + 1).
+//      The K rotation is computed once for the block maximum and again for the
+//      quantized write (no >32 KiB staging); V is read directly from v_in.
+// ---------------------------------------------------------------------------
+Qwen4QsaPrepareAppendFp8Kernel make_qwen4_qsa_prepare_append_fp8_kernel() noexcept
+{
+    return Qwen4QsaPrepareAppendFp8Kernel{
+        [](BufferVar<float> q_gate, BufferVar<float> k_in, BufferVar<float> v_in,
+           BufferVar<float> idx_qk, BufferVar<float> q_norm_w, BufferVar<float> k_norm_w,
+           BufferVar<float> idx_q_norm_w, BufferVar<float> q_out, BufferVar<float> gate_out,
+           BufferVar<float> idx_q_out, BufferVar<float> idx_raw_k_out, BufferVar<float> k_cache,
+           BufferVar<float> v_cache, BufferVar<float> k_scale, BufferVar<float> v_scale,
+           UInt tokens, UInt pos0, UInt q_heads, UInt kv_heads, UInt head_dim,
+           UInt idx_q_heads, UInt idx_head_dim, UInt rope_dims, Float rope_theta, Float eps,
+           UInt one_plus_w, UInt capacity) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_prepare_append_fp8");
+            Shared<float> stage{4u * 256u};
+            Shared<float> warp_max_k{4u};
+            Shared<float> warp_max_v{4u};
+            Shared<float> ctl{8u};// [0..2] K (new, old, grows), [4..6] V
+            const auto block = qwen4_linear_id() / 128u;
+            const auto tid = thread_x();
+            const auto lane = warp_lane_id();
+            const auto wid = tid / 32u;
+            const auto block_count = (capacity + (kQwen4KvPositionBlock - 1u)) / kQwen4KvPositionBlock;
+            const auto touched = (pos0 % kQwen4KvPositionBlock + tokens + (kQwen4KvPositionBlock - 1u)) / kQwen4KvPositionBlock;
+            const auto append_ctas = touched * kv_heads;
+            const auto pslots = q_heads + idx_q_heads + 1u;
+            $if(block < append_ctas)
+            {
+                // ---- append CTA: (touched block, kv_head) -------------------
+                const auto head = block % kv_heads;
+                const auto blk = pos0 / kQwen4KvPositionBlock + block / kv_heads;
+                const auto block_start = blk * kQwen4KvPositionBlock;
+                const auto new_begin = ite(pos0 > block_start, pos0, block_start) - block_start;
+                const auto end_pos = ite(pos0 + tokens < block_start + kQwen4KvPositionBlock, pos0 + tokens, block_start + kQwen4KvPositionBlock);
+                const auto new_end = end_pos - block_start;
+                $if(new_end > new_begin & head_dim > 0u & head_dim <= 256u & (head_dim % 32u) == 0u)
+                {
+                    const auto half = rope_dims / 2u;
+                    const auto scale_slot = head * block_count + blk;
+                    // Phase 1: block maxima over the new rows (rotated K, raw V).
+                    Var<float> local_max_k = def(0.0f);
+                    Var<float> local_max_v = def(0.0f);
+                    $for(p, new_begin + wid, new_end, 4u)
+                    {
+                        const auto t = block_start + p - pos0;
+                        const auto src_base = (t * kv_heads + head) * head_dim;
+                        Var<float> ss = def(0.0f);
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            const auto v = k_in.read(src_base + i);
+                            ss += v * v;
+                            const auto vv = v_in.read(src_base + i);
+                            const auto vmag = ite(vv < 0.0f, -vv, vv);
+                            local_max_v = max(local_max_v, ite(qwen4_kv_counts_for_max(vv), vmag, 448.0f));
+                        };
+                        ss = warp_active_sum(ss);
+                        const auto inv = rsqrt(ss / cast<float>(head_dim) + eps);
+                        $for(q, lane, half, 32u)
+                        {
+                            Var<float> w0 = k_norm_w.read(q);
+                            Var<float> w1 = k_norm_w.read(q + half);
+                            $if(one_plus_w != 0u)
+                            {
+                                w0 += 1.0f;
+                                w1 += 1.0f;
+                            };
+                            const auto x0 = k_in.read(src_base + q) * inv * w0;
+                            const auto x1 = k_in.read(src_base + q + half) * inv * w1;
+                            const auto angle = qwen4_rope_angle(cast<float>(block_start + p), q, rope_dims, rope_theta);
+                            const auto c = cos(angle);
+                            const auto s = sin(angle);
+                            const auto y0 = x0 * c - x1 * s;
+                            const auto y1 = x0 * s + x1 * c;
+                            const auto m0 = ite(y0 < 0.0f, -y0, y0);
+                            const auto m1 = ite(y1 < 0.0f, -y1, y1);
+                            local_max_k = max(local_max_k, ite(qwen4_kv_counts_for_max(y0), m0, 448.0f));
+                            local_max_k = max(local_max_k, ite(qwen4_kv_counts_for_max(y1), m1, 448.0f));
+                        };
+                        $for(i, rope_dims + lane, head_dim, 32u)
+                        {
+                            Var<float> we = k_norm_w.read(i);
+                            $if (one_plus_w != 0u) { we += 1.0f; };
+                            const auto y = k_in.read(src_base + i) * inv * we;
+                            const auto my = ite(y < 0.0f, -y, y);
+                            local_max_k = max(local_max_k, ite(qwen4_kv_counts_for_max(y), my, 448.0f));
+                        };
+                    };
+                    const auto wk = warp_active_max(local_max_k);
+                    const auto wv = warp_active_max(local_max_v);
+                    $if(lane == 0u)
+                    {
+                        warp_max_k.write(wid, wk);
+                        warp_max_v.write(wid, wv);
+                    };
+                    sync_block();
+                    $if(tid == 0u)
+                    {
+                        Var<float> bmk = def(0.0f);
+                        Var<float> bmv = def(0.0f);
+                        for (uint32_t w = 0u; w < 4u; ++w)
+                        {
+                            bmk = max(bmk, warp_max_k.read(w));
+                            bmv = max(bmv, warp_max_v.read(w));
+                        };
+                        const auto old_k = k_scale.read(scale_slot);
+                        const auto new_k = max(old_k, qwen4_kv_block_scale_from_max(bmk));
+                        k_scale.write(scale_slot, new_k);
+                        ctl.write(0u, new_k);
+                        ctl.write(1u, old_k);
+                        ctl.write(2u, ite(new_k > old_k, 1.0f, 0.0f));
+                        const auto old_v = v_scale.read(scale_slot);
+                        const auto new_v = max(old_v, qwen4_kv_block_scale_from_max(bmv));
+                        v_scale.write(scale_slot, new_v);
+                        ctl.write(4u, new_v);
+                        ctl.write(5u, old_v);
+                        ctl.write(6u, ite(new_v > old_v, 1.0f, 0.0f));
+                    };
+                    sync_block();
+                    const auto k_new = ctl.read(0u);
+                    const auto k_old = ctl.read(1u);
+                    const auto k_grows = ctl.read(2u) > 0.5f;
+                    const auto v_new = ctl.read(4u);
+                    const auto v_old = ctl.read(5u);
+                    const auto v_grows = ctl.read(6u) > 0.5f;
+                    const auto row_words = head_dim / 4u;
+                    // Phase 2a: prefix rewrite when a scale grew (word granular,
+                    // identical to the legacy online-append rule).
+                    $if(k_grows | v_grows)
+                    {
+                        $for(i, tid, new_begin * row_words, 128u)
+                        {
+                            const auto pos_in_block = i / row_words;
+                            const auto c0 = (i % row_words) * 4u;
+                            const auto code = (head * block_count + blk) * (kQwen4KvPositionBlock * head_dim) + pos_in_block * head_dim + c0;
+                            $if(k_grows)
+                            {
+                                const auto old_word = as<uint>(k_cache.read(code / 4u));
+                                Var<uint> word = def(0u);
+                                for (uint32_t j = 0u; j < 4u; ++j)
+                                {
+                                    const auto value = qwen4_fp8_e4m3_to_f32((old_word >> (8u * j)) & 0xFFu) * k_old;
+                                    word = word | (qwen4_fp8_code_scaled(value, k_new) << (8u * j));
+                                };
+                                k_cache.write(code / 4u, as<float>(word));
+                            };
+                            $if(v_grows)
+                            {
+                                const auto old_word = as<uint>(v_cache.read(code / 4u));
+                                Var<uint> word = def(0u);
+                                for (uint32_t j = 0u; j < 4u; ++j)
+                                {
+                                    const auto value = qwen4_fp8_e4m3_to_f32((old_word >> (8u * j)) & 0xFFu) * v_old;
+                                    word = word | (qwen4_fp8_code_scaled(value, v_new) << (8u * j));
+                                };
+                                v_cache.write(code / 4u, as<float>(word));
+                            };
+                        };
+                    };
+                    // Phase 2b: the new rows. The loop trip count is CTA-uniform;
+                    // sync_block is outside every per-warp branch.
+                    const auto iters = (new_end - new_begin + 3u) / 4u;
+                    $for(it, 0u, iters, 1u)
+                    {
+                        const auto p = new_begin + wid + 4u * it;
+                        $if(p < new_end)
+                        {
+                            const auto t = block_start + p - pos0;
+                            const auto src_base = (t * kv_heads + head) * head_dim;
+                            Var<float> ss = def(0.0f);
+                            $for(i, lane, head_dim, 32u)
+                            {
+                                const auto v = k_in.read(src_base + i);
+                                ss += v * v;
+                            };
+                            ss = warp_active_sum(ss);
+                            const auto inv = rsqrt(ss / cast<float>(head_dim) + eps);
+                            const auto sregion = wid * 256u;
+                            $for(q, lane, half, 32u)
+                            {
+                                Var<float> w0 = k_norm_w.read(q);
+                                Var<float> w1 = k_norm_w.read(q + half);
+                                $if(one_plus_w != 0u)
+                                {
+                                    w0 += 1.0f;
+                                    w1 += 1.0f;
+                                };
+                                const auto x0 = k_in.read(src_base + q) * inv * w0;
+                                const auto x1 = k_in.read(src_base + q + half) * inv * w1;
+                                const auto angle = qwen4_rope_angle(cast<float>(block_start + p), q, rope_dims, rope_theta);
+                                const auto c = cos(angle);
+                                const auto s = sin(angle);
+                                stage.write(sregion + q, x0 * c - x1 * s);
+                                stage.write(sregion + q + half, x0 * s + x1 * c);
+                            };
+                            $for(i, rope_dims + lane, head_dim, 32u)
+                            {
+                                Var<float> we = k_norm_w.read(i);
+                                $if (one_plus_w != 0u) { we += 1.0f; };
+                                stage.write(sregion + i, k_in.read(src_base + i) * inv * we);
+                            };
+                        };
+                        sync_block();
+                        $if(p < new_end)
+                        {
+                            const auto t = block_start + p - pos0;
+                            const auto src_base = (t * kv_heads + head) * head_dim;
+                            const auto sregion = wid * 256u;
+                            $for(w, lane, row_words, 32u)
+                            {
+                                const auto c0 = w * 4u;
+                                const auto code = (head * block_count + blk) * (kQwen4KvPositionBlock * head_dim) + p * head_dim + c0;
+                                Var<uint> kw = def(0u);
+                                Var<uint> vw = def(0u);
+                                for (uint32_t j = 0u; j < 4u; ++j)
+                                {
+                                    kw = kw | (qwen4_fp8_code_scaled(stage.read(sregion + c0 + j), k_new) << (8u * j));
+                                    vw = vw | (qwen4_fp8_code_scaled(v_in.read(src_base + c0 + j), v_new) << (8u * j));
+                                };
+                                k_cache.write(code / 4u, as<float>(kw));
+                                v_cache.write(code / 4u, as<float>(vw));
+                            };
+                        };
+                        sync_block();
+                    };
+                };
+            }
+            $else
+            {
+                // ---- prepare CTA: q/gate, idx_q, raw idx_k -------------------
+                const auto item = (block - append_ctas) * 4u + wid;
+                $if(item < tokens * pslots)
+                {
+                    const auto t = item / pslots;
+                    const auto slot = item % pslots;
+                    const auto pos = cast<float>(pos0 + t);
+                    const auto q_dim = q_heads * head_dim;
+                    const auto idx_total = (idx_q_heads + 1u) * idx_head_dim;
+                    $if(slot < q_heads)
+                    {
+                        const auto h = slot;
+                        const auto src_base = t * (2u * q_dim) + h * (2u * head_dim);
+                        qwen4_qsa_norm_rope_row(q_gate, src_base, q_norm_w, q_out, (t * q_heads + h) * head_dim, head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            gate_out.write((t * q_heads + h) * head_dim + i, q_gate.read(src_base + head_dim + i));
+                        };
+                    }
+                    $elif(slot < q_heads + idx_q_heads)
+                    {
+                        const auto h = slot - q_heads;
+                        qwen4_qsa_norm_rope_row(idx_qk, t * idx_total + h * idx_head_dim, idx_q_norm_w, idx_q_out, (t * idx_q_heads + h) * idx_head_dim, idx_head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                    }
+                    $else
+                    {
+                        $for(i, lane, idx_head_dim, 32u)
+                        {
+                            idx_raw_k_out.write(t * idx_head_dim + i, idx_qk.read(t * idx_total + idx_q_heads * idx_head_dim + i));
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // 13. qsa_kv_append (f32 position_major + bf16 blocked64)
 // ---------------------------------------------------------------------------
 Qwen4QsaKvAppendKernel make_qwen4_qsa_kv_append_kernel() noexcept
@@ -2818,6 +4172,91 @@ Qwen4QsaIdxScoreKernel make_qwen4_qsa_idx_score_blocks_kernel() noexcept
 }
 
 // ---------------------------------------------------------------------------
+// 15a2. PR-5B qsa_idx_score_tail: the score work items plus ONE extra warp
+//       (item == tokens * blocks_per_query) that rewrites raw_k_tail with the
+//       leftover 0..block_size-1 raw keys of the concatenated stream. The
+//       sequential j loop keeps the in-place raw_k_tail rewrite race-free
+//       (num_groups >= 1: sources are all new tokens; num_groups == 0: source
+//       slot == destination slot). The launch is ordered AFTER the compress
+//       launch, so tail writes never race compression reads.
+// ---------------------------------------------------------------------------
+Qwen4QsaIdxScoreTailKernel make_qwen4_qsa_idx_score_tail_kernel() noexcept
+{
+    return Qwen4QsaIdxScoreTailKernel{
+        [](BufferVar<float> idx_q, BufferVar<float> compressed_k, BufferVar<float> scores,
+           BufferVar<float> idx_raw_k, BufferVar<float> raw_k_tail, UInt tokens, UInt pos0,
+           UInt block_size, UInt idx_q_heads, UInt idx_head_dim, UInt score_stride,
+           UInt blocks_per_query, UInt tail_len) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_idx_score_tail");
+            const auto item = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto score_warps = tokens * blocks_per_query;
+            $if(item < score_warps & idx_q_heads <= 4u)
+            {
+                const auto t = item / blocks_per_query;
+                const auto b = item % blocks_per_query;
+                const auto num_complete = (pos0 + t) / block_size;
+                $if(b < num_complete)
+                {
+                    Local<float> dots{4u};
+                    $for (h, 0u, idx_q_heads, 1u) { dots[h] = 0.0f; };
+                    $for(d, lane, idx_head_dim, 32u)
+                    {
+                        $for(h, 0u, idx_q_heads, 1u)
+                        {
+                            dots[h] += idx_q.read((t * idx_q_heads + h) * idx_head_dim + d) *
+                                       compressed_k.read(b * idx_head_dim + d);
+                        };
+                    };
+                    Var<float> score = def(0.0f);
+                    $for(h, 0u, idx_q_heads, 1u)
+                    {
+                        dots[h] = warp_active_sum(dots[h]);
+                        score += max(dots[h], 0.0f);
+                    };
+                    $if(lane == 0u)
+                    {
+                        scores.write(t * score_stride + b, score * rsqrt(cast<float>(idx_head_dim)));
+                    };
+                };
+            };
+            $if(item == score_warps)
+            {
+                const auto total = tail_len + tokens;
+                const auto num_groups = total / block_size;
+                const auto new_tail_len = total % block_size;
+                $for(j, 0u, new_tail_len, 1u)
+                {
+                    const auto s = num_groups * block_size + j;
+                    $for(d, lane, idx_head_dim, 32u)
+                    {
+                        Var<float> v = def(0.0f);
+                        $if(s < tail_len)
+                        {
+                            v = raw_k_tail.read(s * idx_head_dim + d);
+                        }
+                        $else
+                        {
+                            v = idx_raw_k.read((s - tail_len) * idx_head_dim + d);
+                        };
+                        raw_k_tail.write(j * idx_head_dim + d, v);
+                    };
+                };
+                $for(j, new_tail_len, block_size - 1u, 1u)
+                {
+                    $for(d, lane, idx_head_dim, 32u)
+                    {
+                        raw_k_tail.write(j * idx_head_dim + d, 0.0f);
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // 15b. qsa_idx_topk_select (one 128-thread block per query; deterministic
 //     top-K with lower-index tie-break, ascending emission)
 // ---------------------------------------------------------------------------
@@ -3049,6 +4488,596 @@ Qwen4QsaSparseAttnKernel make_qwen4_qsa_sparse_attn_kernel() noexcept
                 {
                     const auto o = ite(l > 0.0f, acc[d / 32u] / l, 0.0f);
                     out.write((t * q_heads + qh) * head_dim + d, o * qwen4_sigmoid(gate.read((t * q_heads + qh) * head_dim + d)));
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 16b. PR-5B split-selected-key sparse attention: fixed chunks of the selected
+//      indices produce (m, l, acc) partials (one warp per (row, chunk)); a
+//      deterministic merge (one warp per row, chunk order) combines them and
+//      applies the sigmoid(gate) epilogue. No atomic softmax updates.
+// ---------------------------------------------------------------------------
+Qwen4QsaSparseAttnSplitPartialKernel make_qwen4_qsa_sparse_attn_split_partial_kernel() noexcept
+{
+    return Qwen4QsaSparseAttnSplitPartialKernel{
+        [](BufferVar<float> q, BufferVar<float> k_cache, BufferVar<float> v_cache,
+           BufferVar<float> k_scale, BufferVar<float> v_scale, BufferVar<int> selected_indices,
+           BufferVar<float> partial_m, BufferVar<float> partial_l, BufferVar<float> partial_acc,
+           UInt tokens, UInt q_heads, UInt kv_heads, UInt head_dim, UInt capacity,
+           UInt kv_dtype, UInt max_selected, UInt row_stride, UInt chunk_keys,
+           UInt chunks) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_sparse_attn_split_partial");
+            const auto item = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto rows_chunks = tokens * q_heads * chunks;
+            $if (item < rows_chunks & head_dim > 0u & head_dim <= 256u &
+                (head_dim % 32u) == 0u & q_heads % kv_heads == 0u & chunk_keys > 0u)
+            {
+                const auto row = item / chunks;
+                const auto c = item % chunks;
+                const auto t = row / q_heads;
+                const auto qh = row % q_heads;
+                const auto kvh = qh / (q_heads / kv_heads);
+                const auto valid = cast<uint>(selected_indices.read(t * row_stride + max_selected));
+                const auto begin = c * chunk_keys;
+                const auto end = min(begin + chunk_keys, valid);
+                Local<float> qreg{8u};
+                Local<float> acc{8u};
+                $for(j, 0u, 8u, 1u)
+                {
+                    qreg[j] = 0.0f;
+                    acc[j] = 0.0f;
+                };
+                $for(d, lane, head_dim, 32u)
+                {
+                    qreg[d / 32u] = q.read((t * q_heads + qh) * head_dim + d);
+                };
+                Var<float> m = def(-3.402823466e38f);
+                Var<float> l = def(0.0f);
+                $for(j, begin, end, 1u)
+                {
+                    const auto p = cast<uint>(selected_indices.read(t * row_stride + j));
+                    Var<float> dot = def(0.0f);
+                    $for(d, lane, head_dim, 32u)
+                    {
+                        dot += qreg[d / 32u] * qwen4_kv_load(k_cache, k_scale, p, kvh, d, kv_heads, head_dim, capacity, kv_dtype);
+                    };
+                    dot = warp_active_sum(dot);
+                    const auto score = dot * rsqrt(cast<float>(head_dim));
+                    const auto m_new = max(m, score);
+                    const auto corr = exp(m - m_new);
+                    const auto p_exp = exp(score - m_new);
+                    l = l * corr + p_exp;
+                    $for(d, lane, head_dim, 32u)
+                    {
+                        acc[d / 32u] = acc[d / 32u] * corr +
+                                       p_exp * qwen4_kv_load(v_cache, v_scale, p, kvh, d, kv_heads, head_dim, capacity, kv_dtype);
+                    };
+                    m = m_new;
+                };
+                $if(lane == 0u)
+                {
+                    partial_m.write((t * q_heads + qh) * chunks + c, m);
+                    partial_l.write((t * q_heads + qh) * chunks + c, l);
+                };
+                $for(d, lane, head_dim, 32u)
+                {
+                    partial_acc.write(((t * q_heads + qh) * chunks + c) * head_dim + d, acc[d / 32u]);
+                };
+            };
+        }
+    };
+}
+
+Qwen4QsaSparseAttnSplitMergeKernel make_qwen4_qsa_sparse_attn_split_merge_kernel() noexcept
+{
+    return Qwen4QsaSparseAttnSplitMergeKernel{
+        [](BufferVar<float> partial_m, BufferVar<float> partial_l, BufferVar<float> partial_acc,
+           BufferVar<float> gate, BufferVar<float> out, UInt tokens, UInt q_heads, UInt head_dim,
+           UInt chunks) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_sparse_attn_split_merge");
+            const auto row = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            $if (row < tokens * q_heads & head_dim > 0u & head_dim <= 256u & (head_dim % 32u) == 0u)
+            {
+                const auto t = row / q_heads;
+                const auto qh = row % q_heads;
+                Local<float> acc{8u};
+                $for(j, 0u, 8u, 1u) { acc[j] = 0.0f; };
+                Var<float> m = def(-3.402823466e38f);
+                Var<float> l = def(0.0f);
+                $for(c, 0u, chunks, 1u)
+                {
+                    const auto mc = partial_m.read(row * chunks + c);
+                    const auto lc = partial_l.read(row * chunks + c);
+                    $if(lc > 0.0f)
+                    {
+                        const auto m_new = max(m, mc);
+                        const auto corr = exp(m - m_new);
+                        const auto p = exp(mc - m_new);
+                        l = l * corr + lc * p;
+                        $for(d, lane, head_dim, 32u)
+                        {
+                            acc[d / 32u] = acc[d / 32u] * corr +
+                                           p * partial_acc.read((row * chunks + c) * head_dim + d);
+                        };
+                        m = m_new;
+                    };
+                };
+                $for(d, lane, head_dim, 32u)
+                {
+                    const auto o = ite(l > 0.0f, acc[d / 32u] / l, 0.0f);
+                    out.write(row * head_dim + d, o * qwen4_sigmoid(gate.read(row * head_dim + d)));
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// PR-8: device parameter mirror + graph-variant QSA kernels. Each body is the
+// exact legacy body with every position-derived scalar (pos0 / tail_len /
+// group_start) replaced by a read of mirror[0] (logical position == kv_len).
+// ---------------------------------------------------------------------------
+Qwen4MirrorAdvanceKernel make_qwen4_mirror_advance_kernel() noexcept
+{
+    return Qwen4MirrorAdvanceKernel{
+        [](BufferVar<uint32_t> mirror, UInt advance) noexcept {
+            set_block_size(32u, 1u, 1u);
+            set_name("qwen4_mirror_advance");
+            $if(thread_x() == 0u)
+            {
+                mirror.write(0u, mirror.read(0u) + advance);
+            };
+        }
+    };
+}
+
+Qwen4QsaPrepareAppendDynKernel make_qwen4_qsa_prepare_append_dyn_kernel() noexcept
+{
+    return Qwen4QsaPrepareAppendDynKernel{
+        [](BufferVar<float> q_gate, BufferVar<float> k_in, BufferVar<float> v_in,
+           BufferVar<float> idx_qk, BufferVar<float> q_norm_w, BufferVar<float> k_norm_w,
+           BufferVar<float> idx_q_norm_w, BufferVar<float> q_out, BufferVar<float> gate_out,
+           BufferVar<float> idx_q_out, BufferVar<float> idx_raw_k_out, BufferVar<float> k_cache,
+           BufferVar<float> v_cache, BufferVar<uint32_t> mirror, UInt tokens, UInt q_heads,
+           UInt kv_heads, UInt head_dim, UInt idx_q_heads, UInt idx_head_dim, UInt rope_dims,
+           Float rope_theta, Float eps, UInt one_plus_w, UInt capacity, UInt kv_dtype) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_prepare_append_dyn");
+            Shared<float> stage{4u * 2u * 256u};
+            const auto item = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto wid = thread_x() / 32u;
+            const auto pos0 = mirror.read(0u);
+            const auto slots = q_heads + kv_heads + idx_q_heads + 1u;
+            const auto q_dim = q_heads * head_dim;
+            const auto idx_total = (idx_q_heads + 1u) * idx_head_dim;
+            const auto kregion = wid * 512u;
+            const auto vregion = wid * 512u + 256u;
+            $if(item < tokens * slots)
+            {
+                const auto t = item / slots;
+                const auto slot = item % slots;
+                const auto pos = cast<float>(pos0 + t);
+                $if(slot < q_heads)
+                {
+                    const auto h = slot;
+                    const auto src_base = t * (2u * q_dim) + h * (2u * head_dim);
+                    qwen4_qsa_norm_rope_row(q_gate, src_base, q_norm_w, q_out, (t * q_heads + h) * head_dim, head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                    $for(i, lane, head_dim, 32u)
+                    {
+                        gate_out.write((t * q_heads + h) * head_dim + i, q_gate.read(src_base + head_dim + i));
+                    };
+                }
+                $elif(slot < q_heads + kv_heads)
+                {
+                    const auto h = slot - q_heads;
+                    const auto src_base = (t * kv_heads + h) * head_dim;
+                    Var<float> ss = def(0.0f);
+                    $for(i, lane, head_dim, 32u)
+                    {
+                        const auto v = k_in.read(src_base + i);
+                        ss += v * v;
+                    };
+                    ss = warp_active_sum(ss);
+                    const auto inv = rsqrt(ss / cast<float>(head_dim) + eps);
+                    const auto half = rope_dims / 2u;
+                    $for(p, lane, half, 32u)
+                    {
+                        Var<float> w0 = k_norm_w.read(p);
+                        Var<float> w1 = k_norm_w.read(p + half);
+                        $if(one_plus_w != 0u)
+                        {
+                            w0 += 1.0f;
+                            w1 += 1.0f;
+                        };
+                        const auto x0 = k_in.read(src_base + p) * inv * w0;
+                        const auto x1 = k_in.read(src_base + p + half) * inv * w1;
+                        const auto angle = qwen4_rope_angle(pos, p, rope_dims, rope_theta);
+                        const auto c = cos(angle);
+                        const auto s = sin(angle);
+                        stage.write(kregion + p, x0 * c - x1 * s);
+                        stage.write(kregion + p + half, x0 * s + x1 * c);
+                    };
+                    $for(i, rope_dims + lane, head_dim, 32u)
+                    {
+                        Var<float> we = k_norm_w.read(i);
+                        $if (one_plus_w != 0u) { we += 1.0f; };
+                        stage.write(kregion + i, k_in.read(src_base + i) * inv * we);
+                    };
+                    $for(i, lane, head_dim, 32u)
+                    {
+                        stage.write(vregion + i, v_in.read(src_base + i));
+                    };
+                }
+                $elif(slot < q_heads + kv_heads + idx_q_heads)
+                {
+                    const auto h = slot - q_heads - kv_heads;
+                    qwen4_qsa_norm_rope_row(idx_qk, t * idx_total + h * idx_head_dim, idx_q_norm_w, idx_q_out, (t * idx_q_heads + h) * idx_head_dim, idx_head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                }
+                $else
+                {
+                    $for(i, lane, idx_head_dim, 32u)
+                    {
+                        idx_raw_k_out.write(t * idx_head_dim + i, idx_qk.read(t * idx_total + idx_q_heads * idx_head_dim + i));
+                    };
+                };
+            };
+            sync_block();
+            $if(item < tokens * slots)
+            {
+                const auto t = item / slots;
+                const auto slot = item % slots;
+                $if(slot >= q_heads & slot < q_heads + kv_heads & head_dim > 0u & head_dim <= 256u)
+                {
+                    const auto h = slot - q_heads;
+                    const auto pos = pos0 + t;
+                    $if(kv_dtype == 0u)
+                    {
+                        const auto dst = pos * (kv_heads * head_dim) + h * head_dim;
+                        $for(i, lane, head_dim, 32u)
+                        {
+                            k_cache.write(dst + i, stage.read(kregion + i));
+                            v_cache.write(dst + i, stage.read(vregion + i));
+                        };
+                    }
+                    $else
+                    {
+                        $for(w, lane, head_dim / 2u, 32u)
+                        {
+                            const auto c0 = w * 2u;
+                            const auto code = qwen4_kv_blocked_code(h, pos, c0, head_dim, capacity);
+                            const auto kw = qwen4_bf16_from_f32(stage.read(kregion + c0)) |
+                                            (qwen4_bf16_from_f32(stage.read(kregion + c0 + 1u)) << 16u);
+                            const auto vw = qwen4_bf16_from_f32(stage.read(vregion + c0)) |
+                                            (qwen4_bf16_from_f32(stage.read(vregion + c0 + 1u)) << 16u);
+                            k_cache.write(code / 2u, as<float>(kw));
+                            v_cache.write(code / 2u, as<float>(vw));
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+Qwen4QsaIdxCompressDynKernel make_qwen4_qsa_idx_compress_dyn_kernel() noexcept
+{
+    return Qwen4QsaIdxCompressDynKernel{
+        [](BufferVar<float> idx_raw_k, BufferVar<float> raw_k_tail, BufferVar<float> idx_k_norm_w,
+           BufferVar<float> compressed_k, BufferVar<uint32_t> mirror, UInt tokens, UInt block_size,
+           UInt idx_head_dim, UInt rope_dims, Float rope_theta, Float eps,
+           UInt one_plus_w) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_idx_compress_dyn");
+            Shared<float> stage{256u};
+            Shared<float> part{4u};
+            const auto g = qwen4_linear_id() / 128u;
+            const auto tid = thread_x();
+            const auto lane = warp_lane_id();
+            const auto wid = tid / 32u;
+            const auto kv_len = mirror.read(0u);
+            const auto tail_len = kv_len % block_size;
+            const auto group_start_pos = kv_len - tail_len;
+            const auto num_groups = (tail_len + tokens) / block_size;
+            $if(g < num_groups & idx_head_dim > 0u & idx_head_dim <= 256u)
+            {
+                const auto group_pos = group_start_pos + g * block_size;
+                const auto block = group_pos / block_size;
+                $for(d, tid, idx_head_dim, 128u)
+                {
+                    Var<float> acc = def(0.0f);
+                    $for(j, 0u, block_size, 1u)
+                    {
+                        const auto s = g * block_size + j;
+                        Var<float> v = def(0.0f);
+                        $if(s < tail_len)
+                        {
+                            v = raw_k_tail.read(s * idx_head_dim + d);
+                        }
+                        $else
+                        {
+                            v = idx_raw_k.read((s - tail_len) * idx_head_dim + d);
+                        };
+                        acc += v;
+                    };
+                    stage[d] = acc / cast<float>(block_size);
+                };
+                sync_block();
+                Var<float> ss = def(0.0f);
+                $for (d, tid, idx_head_dim, 128u) { ss += stage[d] * stage[d]; };
+                ss = warp_active_sum(ss);
+                $if (lane == 0u) { part[wid] = ss; };
+                sync_block();
+                const auto total = part[0] + part[1] + part[2] + part[3];
+                const auto inv = rsqrt(total / cast<float>(idx_head_dim) + eps);
+                const auto half = rope_dims / 2u;
+                $for(d, tid, idx_head_dim, 128u)
+                {
+                    Var<float> we = idx_k_norm_w.read(d);
+                    $if (one_plus_w != 0u) { we += 1.0f; };
+                    const auto n = stage[d] * inv * we;
+                    stage[d] = n;
+                    $if (d >= 2u * half) { compressed_k.write(block * idx_head_dim + d, n); };
+                };
+                sync_block();
+                $for(p, tid, half, 128u)
+                {
+                    const auto x0 = stage[p];
+                    const auto x1 = stage[p + half];
+                    const auto angle = qwen4_rope_angle(cast<float>(group_pos), p, rope_dims, rope_theta);
+                    const auto c = cos(angle);
+                    const auto s = sin(angle);
+                    compressed_k.write(block * idx_head_dim + p, x0 * c - x1 * s);
+                    compressed_k.write(block * idx_head_dim + p + half, x0 * s + x1 * c);
+                };
+            };
+        }
+    };
+}
+
+Qwen4QsaIdxScoreTailDynKernel make_qwen4_qsa_idx_score_tail_dyn_kernel() noexcept
+{
+    return Qwen4QsaIdxScoreTailDynKernel{
+        [](BufferVar<float> idx_q, BufferVar<float> compressed_k, BufferVar<float> scores,
+           BufferVar<float> idx_raw_k, BufferVar<float> raw_k_tail,
+           BufferVar<uint32_t> mirror, UInt tokens, UInt block_size, UInt idx_q_heads,
+           UInt idx_head_dim, UInt score_stride, UInt blocks_per_query) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_idx_score_tail_dyn");
+            const auto item = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto pos0 = mirror.read(0u);
+            const auto tail_len = pos0 % block_size;
+            const auto score_warps = tokens * blocks_per_query;
+            $if(item < score_warps & idx_q_heads <= 4u)
+            {
+                const auto t = item / blocks_per_query;
+                const auto b = item % blocks_per_query;
+                const auto num_complete = (pos0 + t) / block_size;
+                $if(b < num_complete)
+                {
+                    Local<float> dots{4u};
+                    $for (h, 0u, idx_q_heads, 1u) { dots[h] = 0.0f; };
+                    $for(d, lane, idx_head_dim, 32u)
+                    {
+                        $for(h, 0u, idx_q_heads, 1u)
+                        {
+                            dots[h] += idx_q.read((t * idx_q_heads + h) * idx_head_dim + d) *
+                                       compressed_k.read(b * idx_head_dim + d);
+                        };
+                    };
+                    Var<float> score = def(0.0f);
+                    $for(h, 0u, idx_q_heads, 1u)
+                    {
+                        dots[h] = warp_active_sum(dots[h]);
+                        score += max(dots[h], 0.0f);
+                    };
+                    $if(lane == 0u)
+                    {
+                        scores.write(t * score_stride + b, score * rsqrt(cast<float>(idx_head_dim)));
+                    };
+                };
+            };
+            $if(item == score_warps)
+            {
+                const auto total = tail_len + tokens;
+                const auto num_groups = total / block_size;
+                const auto new_tail_len = total % block_size;
+                $for(j, 0u, new_tail_len, 1u)
+                {
+                    const auto s = num_groups * block_size + j;
+                    $for(d, lane, idx_head_dim, 32u)
+                    {
+                        Var<float> v = def(0.0f);
+                        $if(s < tail_len)
+                        {
+                            v = raw_k_tail.read(s * idx_head_dim + d);
+                        }
+                        $else
+                        {
+                            v = idx_raw_k.read((s - tail_len) * idx_head_dim + d);
+                        };
+                        raw_k_tail.write(j * idx_head_dim + d, v);
+                    };
+                };
+                $for(j, new_tail_len, block_size - 1u, 1u)
+                {
+                    $for(d, lane, idx_head_dim, 32u)
+                    {
+                        raw_k_tail.write(j * idx_head_dim + d, 0.0f);
+                    };
+                };
+            };
+        }
+    };
+}
+
+Qwen4QsaIdxTopkDynKernel make_qwen4_qsa_idx_topk_select_dyn_kernel() noexcept
+{
+    return Qwen4QsaIdxTopkDynKernel{
+        [](BufferVar<float> scores, BufferVar<int> selected_indices,
+           BufferVar<uint32_t> mirror, UInt tokens, UInt block_size, UInt top_k_blocks,
+           UInt score_stride, UInt max_selected) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_qsa_idx_topk_select_dyn");
+            Shared<uint> sel{512u};
+            Shared<float> part_s{4u};
+            Shared<uint> part_i{4u};
+            const auto t = qwen4_linear_id() / 128u;
+            const auto tid = thread_x();
+            const auto lane = warp_lane_id();
+            const auto wid = tid / 32u;
+            const auto pos0 = mirror.read(0u);
+            const auto row_stride = max_selected + 1u;
+            constexpr float kNegInf = -3.402823466e38f;
+            $if(t < tokens & top_k_blocks <= 512u)
+            {
+                const auto pos_t = pos0 + t;
+                const auto num_complete = pos_t / block_size;
+                const auto count = min(num_complete, top_k_blocks);
+                $for(i, 0u, count, 1u)
+                {
+                    Var<float> bs = def(kNegInf);
+                    Var<uint> bi = def(0xFFFFFFFFu);
+                    $for(b, tid, num_complete, 128u)
+                    {
+                        const auto s = scores.read(t * score_stride + b);
+                        $if(s > bs | (s == bs & b < bi))
+                        {
+                            bs = s;
+                            bi = b;
+                        };
+                    };
+                    {
+                        const auto o_s = warp_read_lane(bs, lane ^ 16u);
+                        const auto o_i = warp_read_lane(bi, lane ^ 16u);
+                        $if(o_s > bs | (o_s == bs & o_i < bi))
+                        {
+                            bs = o_s;
+                            bi = o_i;
+                        };
+                    }
+                    {
+                        const auto o_s = warp_read_lane(bs, lane ^ 8u);
+                        const auto o_i = warp_read_lane(bi, lane ^ 8u);
+                        $if(o_s > bs | (o_s == bs & o_i < bi))
+                        {
+                            bs = o_s;
+                            bi = o_i;
+                        };
+                    }
+                    {
+                        const auto o_s = warp_read_lane(bs, lane ^ 4u);
+                        const auto o_i = warp_read_lane(bi, lane ^ 4u);
+                        $if(o_s > bs | (o_s == bs & o_i < bi))
+                        {
+                            bs = o_s;
+                            bi = o_i;
+                        };
+                    }
+                    {
+                        const auto o_s = warp_read_lane(bs, lane ^ 2u);
+                        const auto o_i = warp_read_lane(bi, lane ^ 2u);
+                        $if(o_s > bs | (o_s == bs & o_i < bi))
+                        {
+                            bs = o_s;
+                            bi = o_i;
+                        };
+                    }
+                    {
+                        const auto o_s = warp_read_lane(bs, lane ^ 1u);
+                        const auto o_i = warp_read_lane(bi, lane ^ 1u);
+                        $if(o_s > bs | (o_s == bs & o_i < bi))
+                        {
+                            bs = o_s;
+                            bi = o_i;
+                        };
+                    }
+                    $if(lane == 0u)
+                    {
+                        part_s[wid] = bs;
+                        part_i[wid] = bi;
+                    };
+                    sync_block();
+                    Var<float> fs = part_s[0];
+                    Var<uint> fi = part_i[0];
+                    $for(w, 1u, 4u, 1u)
+                    {
+                        $if(part_s[w] > fs | (part_s[w] == fs & part_i[w] < fi))
+                        {
+                            fs = part_s[w];
+                            fi = part_i[w];
+                        };
+                    };
+                    $if(tid == 0u)
+                    {
+                        scores.write(t * score_stride + fi, kNegInf);
+                        sel[i] = fi;
+                    };
+                    sync_block();
+                };
+                $for(i, 0u, count, 1u)
+                {
+                    Var<uint> mi = def(0xFFFFFFFFu);
+                    $for (j, i + tid, count, 128u) { mi = min(mi, sel[j]); };
+                    mi = min(mi, warp_read_lane(mi, lane ^ 16u));
+                    mi = min(mi, warp_read_lane(mi, lane ^ 8u));
+                    mi = min(mi, warp_read_lane(mi, lane ^ 4u));
+                    mi = min(mi, warp_read_lane(mi, lane ^ 2u));
+                    mi = min(mi, warp_read_lane(mi, lane ^ 1u));
+                    $if (lane == 0u) { part_i[wid] = mi; };
+                    sync_block();
+                    const auto gm = min(min(part_i[0], part_i[1]), min(part_i[2], part_i[3]));
+                    $if(tid == 0u)
+                    {
+                        Var<uint> pos = def(i);
+                        Var<bool> found = def(false);
+                        $for(j, i, count, 1u)
+                        {
+                            $if(!found & sel[j] == gm)
+                            {
+                                pos = j;
+                                found = true;
+                            };
+                        };
+                        const auto tmp = sel[i];
+                        sel[i] = sel[pos];
+                        sel[pos] = tmp;
+                    };
+                    sync_block();
+                };
+                const auto group_base = (pos_t / block_size) * block_size;
+                const auto tail_count = pos_t % block_size + 1u;
+                $for(s, tid, count * block_size, 128u)
+                {
+                    const auto b = sel[s / block_size];
+                    selected_indices.write(t * row_stride + s, cast<int>(b * block_size + s % block_size));
+                };
+                $for(e, tid, tail_count, 128u)
+                {
+                    selected_indices.write(t * row_stride + count * block_size + e, cast<int>(group_base + e));
+                };
+                const auto valid = count * block_size + tail_count;
+                $for(s, valid + tid, max_selected, 128u)
+                {
+                    selected_indices.write(t * row_stride + s, -1);
+                };
+                $if(tid == 0u)
+                {
+                    selected_indices.write(t * row_stride + max_selected, cast<int>(valid));
                 };
             };
         }
@@ -3295,6 +5324,414 @@ Qwen4MoeReduceAddSharedKernel make_qwen4_moe_reduce_add_shared_kernel() noexcept
     };
 }
 
+Qwen4MoeReduceInjectFusedKernel make_qwen4_moe_reduce_inject_fused_kernel() noexcept
+{
+    return Qwen4MoeReduceInjectFusedKernel{
+        [](BufferVar<float> slot_outs, BufferVar<float> weights, BufferVar<float> shared_out,
+           BufferVar<float> shared_gate_logit, BufferVar<float> inj, BufferVar<float> X_inout,
+           BufferVar<float> out, UInt tokens, UInt top_k, UInt hidden, UInt streams,
+           UInt padded_cols) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_name("qwen4_moe_reduce_inject_fused");
+            const auto linear = qwen4_linear_id();
+            const auto t = linear / padded_cols;
+            const auto d = linear % padded_cols;
+            $if(t < tokens & d < hidden)
+            {
+                // Identical deterministic reduction order as moe_reduce_add_shared:
+                // shared term first, then slots k = 0..K-1 ascending.
+                Var<float> acc = def(qwen4_sigmoid(shared_gate_logit.read(t)) * shared_out.read(t * hidden + d));
+                $for(k, 0u, top_k, 1u)
+                {
+                    acc += weights.read(t * top_k + k) * slot_outs.read((t * top_k + k) * hidden + d);
+                };
+                out.write(t * hidden + d, acc);
+                // MoE HC post-injection in fixed c = 0..C-1 order.
+                $for(c, 0u, streams, 1u)
+                {
+                    const auto idx = t * (streams * hidden) + c * hidden + d;
+                    X_inout.write(idx, X_inout.read(idx) + inj.read(t * streams + c) * acc);
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 21c. moe_grouped_gate_up_swiglu (PR-6A): two-kernel grouped routed MoE, G1.
+// One warp per (a = t*K + k, i in [0, I)). Reads the expert id from
+// router_indices[a], skips when e >= E or (wave_count > 0) e is not in
+// wave_ids. Reads X directly from row t (no gather) and resolves the expert
+// blob through the bindless directory (slot_base + e): gate rows start at
+// gate_up_word_offset, up rows at gate_up_word_offset + gate_row_words, scales
+// at scales_gate_up_word_offset (gate row i, up row I + i). Accumulates in the
+// exact packed_gemv 32-lane strided order and writes
+// act[a, i] = SiLU(gate) * up.
+// ---------------------------------------------------------------------------
+namespace
+{
+
+// Wave filter: true when wave_count == 0 (unfiltered R1) or `e` matches one
+// of the wave_ids[0..wave_count). Wave ids are a tiny device array; the scan
+// is warp-uniform (every lane reads the same values).
+template<typename WaveBuf>
+[[nodiscard]] auto qwen4_dsl_wave_allows(const WaveBuf& wave_ids, UInt e, UInt wave_count) noexcept
+{
+    Var<bool> ok = def(true);
+    $if(wave_count != 0u)
+    {
+        ok = false;
+        $for(wi, 0u, wave_count, 1u)
+        {
+            $if(wave_ids.read(wi) == e) { ok = true; };
+        };
+    };
+    return ok;
+}
+
+}// namespace
+
+Qwen4MoeGroupedGateUpKernel make_qwen4_moe_grouped_gate_up_swiglu_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4MoeGroupedGateUpKernel{
+        [format](BindlessVar dir, BufferVar<float> x, BufferVar<uint32_t> router_indices,
+                 BufferVar<float> act, BufferVar<uint32_t> wave_ids, UInt tokens, UInt top_k,
+                 UInt hidden, UInt intermediate, UInt experts, UInt slot_base, UInt group,
+                 UInt gate_up_word_offset, UInt scales_gate_up_word_offset,
+                 UInt gate_row_words, UInt gpr_hidden, UInt wave_count) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_moe_grouped_gate_up_swiglu");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto total = tokens * top_k;
+            // One warp per (assignment, output row i): warp index decomposes as
+            // a = warp / intermediate, i = warp % intermediate (intermediate is
+            // a kernel uniform; `a < total` and `i < intermediate` are
+            // warp-uniform, so warp_active_sum stays 100% convergent).
+            const auto a = warp / intermediate;
+            const auto i = warp % intermediate;
+            $if(a < total & i < intermediate)
+            {
+                const auto e = router_indices.read(a);
+                Var<bool> allowed = def(false);
+                $if(e < experts)
+                {
+                    allowed = qwen4_dsl_wave_allows(wave_ids, e, wave_count);
+                };
+                $if(allowed)
+                {
+                    const auto t = a / top_k;
+                    const auto words = hidden / pack;
+                    const auto group_shift = qwen4_group_shift(group / pack);
+                    const auto blob = dir.buffer<uint32_t>(slot_base + e);
+                    const auto x_base = t * hidden;
+                    // gate row i and up row I + i.
+                    const auto gate_w_base = gate_up_word_offset + i * gate_row_words;
+                    const auto up_w_base = gate_up_word_offset + (intermediate + i) * gate_row_words;
+                    Var<float> acc_gate = def(0.0f);
+                    Var<float> acc_up = def(0.0f);
+                    $for(wi, lane, words, 32u)
+                    {
+                        const auto ki = wi * pack;
+                        const auto gword = blob.read(gate_w_base + wi);
+                        const auto uword = blob.read(up_w_base + wi);
+                        Var<float> gscale = def(1.0f);
+                        Var<float> uscale = def(1.0f);
+                        if (format != Qwen4WeightFormat::bf16)
+                        {
+                            const auto gs = wi >> group_shift;
+                            gscale = as<float>(blob.read(
+                                scales_gate_up_word_offset + i * gpr_hidden + gs));
+                            uscale = as<float>(blob.read(
+                                scales_gate_up_word_offset + (intermediate + i) * gpr_hidden + gs));
+                        }
+                        Var<float> gw[8];
+                        Var<float> uw[8];
+                        qwen4_decode_word(format, gword, gscale, gw);
+                        qwen4_decode_word(format, uword, uscale, uw);
+                        for (uint32_t j = 0u; j < pack; ++j)
+                        {
+                            const auto xv = x.read(x_base + ki + j);
+                            acc_gate += xv * gw[j];
+                            acc_up += xv * uw[j];
+                        }
+                    };
+                    const auto sum_gate = warp_active_sum(acc_gate);
+                    const auto sum_up = warp_active_sum(acc_up);
+                    $if(lane == 0u)
+                    {
+                        act.write(a * intermediate + i, qwen4_silu(sum_gate) * sum_up);
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 21d. moe_grouped_down_slot (PR-6A): kernel G2. One warp per (a, d).
+// Same router-id / wave-filter contract; computes down[a, d] from act[a, :]
+// and the expert's down matrix (row d, scales row d at
+// scales_down_word_offset) and writes the UNWEIGHTED slot_outs[a, d] where
+// a = t*K + k (the deterministic reduce applies the router weight once).
+// ---------------------------------------------------------------------------
+Qwen4MoeGroupedDownKernel make_qwen4_moe_grouped_down_slot_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4MoeGroupedDownKernel{
+        [format](BindlessVar dir, BufferVar<float> act, BufferVar<uint32_t> router_indices,
+                 BufferVar<float> slot_outs, BufferVar<uint32_t> wave_ids, UInt tokens,
+                 UInt top_k, UInt hidden, UInt intermediate, UInt experts, UInt slot_base,
+                 UInt group, UInt down_word_offset, UInt scales_down_word_offset,
+                 UInt down_row_words, UInt gpr_inter, UInt wave_count) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_moe_grouped_down_slot");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto total = tokens * top_k;
+            const auto a = warp / hidden;
+            const auto d = warp % hidden;
+            $if(a < total & d < hidden)
+            {
+                const auto e = router_indices.read(a);
+                Var<bool> allowed = def(false);
+                $if(e < experts)
+                {
+                    allowed = qwen4_dsl_wave_allows(wave_ids, e, wave_count);
+                };
+                $if(allowed)
+                {
+                    const auto words = intermediate / pack;
+                    const auto group_shift = qwen4_group_shift(group / pack);
+                    const auto blob = dir.buffer<uint32_t>(slot_base + e);
+                    const auto act_base = a * intermediate;
+                    const auto w_base = down_word_offset + d * down_row_words;
+                    Var<float> acc = def(0.0f);
+                    $for(wi, lane, words, 32u)
+                    {
+                        const auto word = blob.read(w_base + wi);
+                        const auto ki = wi * pack;
+                        Var<float> scale = def(1.0f);
+                        if (format != Qwen4WeightFormat::bf16)
+                        {
+                            scale = as<float>(blob.read(
+                                scales_down_word_offset + d * gpr_inter + (wi >> group_shift)));
+                        }
+                        Var<float> wv[8];
+                        qwen4_decode_word(format, word, scale, wv);
+                        for (uint32_t j = 0u; j < pack; ++j)
+                        {
+                            acc += act.read(act_base + ki + j) * wv[j];
+                        }
+                    };
+                    const auto sum = warp_active_sum(acc);
+                    $if(lane == 0u)
+                    {
+                        slot_outs.write(a * hidden + d, sum);
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 21e. shared_gate_up_swiglu (PR-6B): persistent shared expert gate+up+SwiGLU
+// in ONE launch. One warp per (m_tile of 8 rows, i in [0, Is)): each warp walks
+// the gate and up weight rows of output i once (32-lane strided) and reuses
+// every decoded word across up to 8 tokens (the packed_gemm BM=8 reuse), then
+// writes act[m0+dm, i] = SiLU(gate) * up.
+// ---------------------------------------------------------------------------
+Qwen4SharedGateUpSwigluKernel make_qwen4_shared_gate_up_swiglu_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4SharedGateUpSwigluKernel{
+        [format](BufferVar<float> x, BufferVar<uint32_t> w_gate, BufferVar<float> scales_gate,
+                 BufferVar<uint32_t> w_up, BufferVar<float> scales_up, BufferVar<float> act,
+                 UInt tokens, UInt hidden, UInt intermediate, UInt group) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_shared_gate_up_swiglu");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto m_tile = warp / intermediate;
+            const auto i = warp % intermediate;
+            const auto m0 = m_tile * 8u;
+            $if(m0 < tokens & i < intermediate)
+            {
+                const auto words = hidden / pack;
+                const auto gpr = (hidden + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                const auto w_base = i * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = i * gpr; }
+                Var<float> acc_g[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                       def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                Var<float> acc_u[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                       def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for(wi, lane, words, 32u)
+                {
+                    const auto gword = w_gate.read(w_base + wi);
+                    const auto uword = w_up.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> gscale = def(1.0f);
+                    Var<float> uscale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        const auto gs = wi >> group_shift;
+                        gscale = scales_gate.read(scale_base + gs);
+                        uscale = scales_up.read(scale_base + gs);
+                    }
+                    Var<float> gw[8];
+                    Var<float> uw[8];
+                    qwen4_decode_word(format, gword, gscale, gw);
+                    qwen4_decode_word(format, uword, uscale, uw);
+                    for (uint32_t dm = 0u; dm < 8u; ++dm)
+                    {
+                        $if(m0 + dm < tokens)
+                        {
+                            const auto x_base = (m0 + dm) * hidden + ki;
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                const auto xv = x.read(x_base + j);
+                                acc_g[dm] += xv * gw[j];
+                                acc_u[dm] += xv * uw[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t dm = 0u; dm < 8u; ++dm)
+                {
+                    $if(m0 + dm < tokens)
+                    {
+                        const auto sg = warp_active_sum(acc_g[dm]);
+                        const auto su = warp_active_sum(acc_u[dm]);
+                        $if(lane == 0u)
+                        {
+                            act.write((m0 + dm) * intermediate + i, qwen4_silu(sg) * su);
+                        };
+                    };
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 21f. shared_down_and_gate (PR-6B): one launch, TWO independent work sets,
+// both 8-row tiled like packed_gemm.
+//   set 1 (warp in [0, m_tiles*H)): shared_out[m0+dm, d] = act . W_down[d].
+//   set 2 (warp in [m_tiles*H, m_tiles*H + m_tiles)): gate_logit[m0+dm] =
+//         X[m0+dm] . W_gate_w[0].
+// No shared intermediate -> safe in one launch.
+// ---------------------------------------------------------------------------
+Qwen4SharedDownAndGateKernel make_qwen4_shared_down_and_gate_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4SharedDownAndGateKernel{
+        [format](BufferVar<float> act, BufferVar<uint32_t> w_down, BufferVar<float> scales_down,
+                 BufferVar<float> x, BufferVar<uint32_t> w_gate_w, BufferVar<float> scales_gate_w,
+                 BufferVar<float> shared_out, BufferVar<float> gate_logit, UInt tokens,
+                 UInt hidden, UInt intermediate, UInt m_tiles, UInt group) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_shared_down_and_gate");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto warp = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            const auto down_warps = m_tiles * hidden;
+            $if(warp < down_warps)
+            {
+                const auto m_tile = warp / hidden;
+                const auto d = warp % hidden;
+                const auto m0 = m_tile * 8u;
+                const auto words = intermediate / pack;
+                const auto gpr = (intermediate + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                const auto w_base = d * words;
+                Var<uint> scale_base = def(0u);
+                if (format != Qwen4WeightFormat::bf16) { scale_base = d * gpr; }
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w_down.read(w_base + wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scales_down.read(scale_base + (wi >> group_shift));
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t dm = 0u; dm < 8u; ++dm)
+                    {
+                        $if(m0 + dm < tokens)
+                        {
+                            const auto act_base = (m0 + dm) * intermediate + ki;
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                acc[dm] += act.read(act_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t dm = 0u; dm < 8u; ++dm)
+                {
+                    $if(m0 + dm < tokens)
+                    {
+                        const auto sum = warp_active_sum(acc[dm]);
+                        $if(lane == 0u) { shared_out.write((m0 + dm) * hidden + d, sum); };
+                    };
+                };
+            };
+            $if(warp >= down_warps & warp < down_warps + m_tiles)
+            {
+                const auto m_tile = warp - down_warps;
+                const auto m0 = m_tile * 8u;
+                const auto words = hidden / pack;
+                const auto gpr = (hidden + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                Var<float> acc[8] = {def(0.0f), def(0.0f), def(0.0f), def(0.0f),
+                                     def(0.0f), def(0.0f), def(0.0f), def(0.0f)};
+                $for(wi, lane, words, 32u)
+                {
+                    const auto word = w_gate_w.read(wi);
+                    const auto ki = wi * pack;
+                    Var<float> scale = def(1.0f);
+                    if (format != Qwen4WeightFormat::bf16)
+                    {
+                        scale = scales_gate_w.read(wi >> group_shift);
+                    }
+                    Var<float> wv[8];
+                    qwen4_decode_word(format, word, scale, wv);
+                    for (uint32_t dm = 0u; dm < 8u; ++dm)
+                    {
+                        $if(m0 + dm < tokens)
+                        {
+                            const auto x_base = (m0 + dm) * hidden + ki;
+                            for (uint32_t j = 0u; j < pack; ++j)
+                            {
+                                acc[dm] += x.read(x_base + j) * wv[j];
+                            }
+                        };
+                    }
+                };
+                for (uint32_t dm = 0u; dm < 8u; ++dm)
+                {
+                    $if(m0 + dm < tokens)
+                    {
+                        const auto sum = warp_active_sum(acc[dm]);
+                        $if(lane == 0u) { gate_logit.write(m0 + dm, sum); };
+                    };
+                };
+            };
+        }
+    };
+}
+
 // ---------------------------------------------------------------------------
 // 22. argmax_f32 (one 128-thread block per row; lowest-index tie-break)
 // ---------------------------------------------------------------------------
@@ -3392,6 +5829,263 @@ Qwen4ArgmaxKernel make_qwen4_argmax_f32_kernel() noexcept
     };
 }
 
+// ---------------------------------------------------------------------------
+// 22b. argmax_checked_f32 (PR-3B Stage 1): checked deterministic argmax.
+//      One 128-thread block per row. Starts from -inf / invalid index so an
+//      all -inf row selects index 0; NaN never wins the comparison and only
+//      sets nan_flags[row]; ties keep the lowest index.
+// ---------------------------------------------------------------------------
+Qwen4ArgmaxCheckedKernel make_qwen4_argmax_checked_f32_kernel() noexcept
+{
+    return Qwen4ArgmaxCheckedKernel{
+        [](BufferVar<float> logits, BufferVar<uint32_t> indices, BufferVar<uint32_t> nan_flags,
+           UInt rows, UInt vocab) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_argmax_checked_f32");
+            Shared<float> part_s{4u};
+            Shared<uint> part_i{4u};
+            Shared<uint> part_nan{4u};
+            const auto row = qwen4_linear_id() / 128u;
+            const auto tid = thread_x();
+            const auto lane = warp_lane_id();
+            const auto wid = tid / 32u;
+            $if(row < rows & vocab > 0u)
+            {
+                Var<float> bs = def(-std::numeric_limits<float>::infinity());
+                Var<uint> bi = def(0xFFFFFFFFu);
+                Var<uint> has_nan = def(0u);
+                $for(v, tid, vocab, 128u)
+                {
+                    const auto s = logits.read(row * vocab + v);
+                    const auto is_nan = isnan(s);
+                    $if(is_nan)
+                    {
+                        has_nan = 1u;
+                    }
+                    $else
+                    {
+                        $if(s > bs | (s == bs & v < bi))
+                        {
+                            bs = s;
+                            bi = v;
+                        };
+                    };
+                };
+                // Warp fold: value desc, index asc; NaN bit ORs across lanes.
+                const auto fold = [&](uint o) noexcept {
+                    const auto o_s = warp_read_lane(bs, lane ^ o);
+                    const auto o_i = warp_read_lane(bi, lane ^ o);
+                    const auto o_nan = warp_read_lane(has_nan, lane ^ o);
+                    $if(o_s > bs | (o_s == bs & o_i < bi))
+                    {
+                        bs = o_s;
+                        bi = o_i;
+                    };
+                    has_nan = has_nan | o_nan;
+                };
+                fold(16u);
+                fold(8u);
+                fold(4u);
+                fold(2u);
+                fold(1u);
+                $if(lane == 0u)
+                {
+                    part_s[wid] = bs;
+                    part_i[wid] = bi;
+                    part_nan[wid] = has_nan;
+                };
+                sync_block();
+                Var<float> fs = part_s[0];
+                Var<uint> fi = part_i[0];
+                Var<uint> fn = part_nan[0];
+                $for(w, 1u, 4u, 1u)
+                {
+                    $if(part_s[w] > fs | (part_s[w] == fs & part_i[w] < fi))
+                    {
+                        fs = part_s[w];
+                        fi = part_i[w];
+                    };
+                    fn = fn | part_nan[w];
+                };
+                $if(tid == 0u)
+                {
+                    indices.write(row, fi);
+                    nan_flags.write(row, fn);
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 22c. lm_head_argmax_partial (PR-3B Stage 2): split-vocab fused LM-head +
+//      argmax partial stage. Work item = (row, tile). One 128-thread block per
+//      (row, tile) computes `tile_n` output logits (a 128-thread block / 4
+//      warps -> each warp owns one column at a time, strided 4 columns) using
+//      the SAME dot-product order and decoding as packed_gemv: per column,
+//      the 32 lanes walk wi = lane, lane+32, ... in FP32 and fold with
+//      warp_active_sum, then the block's 4 warps reduce through shared memory
+//      in ascending warp order. When write_logits != 0 each logit is also
+//      written to logits_out[row, tile*tile_n + j]. One candidate
+//      (best_value, best_index, nan_flag) is written per (row, tile).
+// ---------------------------------------------------------------------------
+Qwen4LmHeadArgmaxPartialKernel
+make_qwen4_lm_head_argmax_partial_kernel(Qwen4WeightFormat format) noexcept
+{
+    return Qwen4LmHeadArgmaxPartialKernel{
+        [format](BufferVar<float> x, BufferVar<uint32_t> w, BufferVar<float> scales,
+                 BufferVar<float> logits_out, BufferVar<float> cand_values,
+                 BufferVar<uint32_t> cand_indices, BufferVar<uint32_t> cand_nan,
+                 UInt M, UInt N, UInt K, UInt group, UInt tile_n, UInt tiles,
+                 UInt write_logits) noexcept {
+            set_block_size(128u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_lm_head_argmax_partial");
+            const uint32_t pack = qwen4_pack_of(format);
+            const auto block = qwen4_linear_id() / 128u;
+            const auto tid = thread_x();
+            const auto lane = warp_lane_id();
+            const auto wid = tid / 32u;
+            const auto row = block / tiles;
+            const auto tile = block % tiles;
+            $if(row < M & K > 0u & N > 0u & tile_n > 0u)
+            {
+                const auto words = K / pack;
+                const auto gpr = (K + group - 1u) / group;
+                const auto group_shift = qwen4_group_shift(group / pack);
+                // Shared per-column logits for the 128-thread block (tile_n <= 128).
+                Shared<float> col_logits{128u};
+                $for(j, wid, tile_n, 4u)
+                {
+                    const auto col = tile * tile_n + j;
+                    $if(col < N)
+                    {
+                        const auto w_base = col * words;
+                        const auto scale_base = col * gpr;
+                        Var<float> acc = def(0.0f);
+                        $for(wi, lane, words, 32u)
+                        {
+                            const auto word = w.read(w_base + wi);
+                            const auto ki = wi * pack;
+                            Var<float> scale = def(1.0f);
+                            if (format != Qwen4WeightFormat::bf16)
+                            {
+                                scale = scales.read(scale_base + (wi >> group_shift));
+                            }
+                            Var<float> wv[8];
+                            qwen4_decode_word(format, word, scale, wv);
+                            for (uint32_t e = 0u; e < pack; ++e)
+                            {
+                                acc = acc + x.read(row * K + ki + e) * wv[e];
+                            }
+                        };
+                        const auto sum = warp_active_sum(acc);
+                        // Write each column's logit into shared memory (one slot per j).
+                        $if(lane == 0u) { col_logits[j] = sum; };
+                    };
+                };
+                sync_block();
+                // Thread 0 scans the tile's logits in ascending column order:
+                // deterministic lowest-index tie-break, NaN flag.
+                $if(tid == 0u)
+                {
+                    Var<float> best = def(-std::numeric_limits<float>::infinity());
+                    Var<uint> best_i = def(0xFFFFFFFFu);
+                    Var<uint> nan_flag = def(0u);
+                    $for(j, 0u, tile_n, 1u)
+                    {
+                        const auto col = tile * tile_n + j;
+                        $if(col < N)
+                        {
+                            const auto v = col_logits[j];
+                            $if(write_logits != 0u)
+                            {
+                                logits_out.write(row * N + col, v);
+                            };
+                            $if(isnan(v))
+                            {
+                                nan_flag = 1u;
+                            }
+                            $else
+                            {
+                                $if(v > best | (v == best & col < best_i))
+                                {
+                                    best = v;
+                                    best_i = col;
+                                };
+                            };
+                        };
+                    };
+                    cand_values.write(row * tiles + tile, best);
+                    cand_indices.write(row * tiles + tile, best_i);
+                    cand_nan.write(row * tiles + tile, nan_flag);
+                };
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 22d. lm_head_argmax_finish (PR-3B Stage 2): deterministic finish over the
+//      per-tile candidates, one 32-thread warp per row. Candidate order is
+//      (value desc, index asc); NaN flags OR across all tiles independently of
+//      candidate order. Ties keep the lowest index.
+// ---------------------------------------------------------------------------
+Qwen4LmHeadArgmaxFinishKernel make_qwen4_lm_head_argmax_finish_kernel() noexcept
+{
+    return Qwen4LmHeadArgmaxFinishKernel{
+        [](BufferVar<float> cand_values, BufferVar<uint32_t> cand_indices,
+           BufferVar<uint32_t> cand_nan, BufferVar<uint32_t> indices,
+           BufferVar<uint32_t> nan_flags, UInt M, UInt tiles) noexcept {
+            set_block_size(32u, 1u, 1u);
+            set_warp_size(32u);
+            set_name("qwen4_lm_head_argmax_finish");
+            const auto row = qwen4_linear_id() / 32u;
+            const auto lane = warp_lane_id();
+            $if(row < M & tiles > 0u)
+            {
+                Var<float> best = def(-std::numeric_limits<float>::infinity());
+                Var<uint> best_i = def(0xFFFFFFFFu);
+                Var<uint> nan_flag = def(0u);
+                $for(t, lane, tiles, 32u)
+                {
+                    const auto v = cand_values.read(row * tiles + t);
+                    const auto vi = cand_indices.read(row * tiles + t);
+                    const auto vn = cand_nan.read(row * tiles + t);
+                    $if(v > best | (v == best & vi < best_i))
+                    {
+                        best = v;
+                        best_i = vi;
+                    };
+                    nan_flag = nan_flag | vn;
+                };
+                const auto fold = [&](uint o) noexcept {
+                    const auto o_s = warp_read_lane(best, lane ^ o);
+                    const auto o_i = warp_read_lane(best_i, lane ^ o);
+                    const auto o_nan = warp_read_lane(nan_flag, lane ^ o);
+                    $if(o_s > best | (o_s == best & o_i < best_i))
+                    {
+                        best = o_s;
+                        best_i = o_i;
+                    };
+                    nan_flag = nan_flag | o_nan;
+                };
+                fold(16u);
+                fold(8u);
+                fold(4u);
+                fold(2u);
+                fold(1u);
+                $if(lane == 0u)
+                {
+                    indices.write(row, best_i);
+                    nan_flags.write(row, nan_flag);
+                };
+            };
+        }
+    };
+}
+
 // ===========================================================================
 // Qwen4DslOps
 // ===========================================================================
@@ -3426,14 +6120,24 @@ Result<Qwen4DslOps::Ptr> Qwen4DslOps::create(compute::Device& device, const Conf
     ops->_group             = config.format == Qwen4WeightFormat::bf16 ? 0u : config.format == Qwen4WeightFormat::fp8_e4m3 ? 64u :
                                                                           config.format == Qwen4WeightFormat::q8_0         ? 32u :
                                                                                                                              config.w4_group;
-    ops->_embed = device.compile(make_qwen4_embed_replicate4_kernel(config.format));
-    ops->_gemv = device.compile(make_qwen4_packed_gemv_kernel(config.format));
-    ops->_gemm = device.compile(make_qwen4_packed_gemm_kernel(config.format));
+ops->_embed = device.compile(make_qwen4_embed_replicate4_kernel(config.format));
+      ops->_gemv = device.compile(make_qwen4_packed_gemv_kernel(config.format));
+      ops->_gemv_cached = device.compile(make_qwen4_packed_gemv_cached_kernel(config.format));
+      if (config.format != Qwen4WeightFormat::bf16)
+      {
+          ops->_gemv_vec = device.compile(make_qwen4_packed_gemv_vec_kernel(config.format));
+      }
+      ops->_gemm = device.compile(make_qwen4_packed_gemm_kernel(config.format));
+      ops->_gemv_hc_inject = device.compile(make_qwen4_packed_gemv_hc_inject_kernel(config.format));
+      ops->_gemm_hc_inject = device.compile(make_qwen4_packed_gemm_hc_inject_kernel(config.format));
     ops->_hc_norm = device.compile(make_qwen4_hc_branch_rmsnorm_kernel());
     ops->_hc_silu = device.compile(make_qwen4_hc_silu_scale_kernel());
     ops->_hc_mix = device.compile(make_qwen4_hc_gate_mix_avg_kernel());
     ops->_hc_sig2 = device.compile(make_qwen4_hc_scale_sigmoid2_kernel());
     ops->_hc_inject = device.compile(make_qwen4_hc_post_inject_kernel());
+    ops->_hc_down_silu = device.compile(make_qwen4_hc_down_silu_kernel(config.format));
+    ops->_hc_up_mix_inject = device.compile(make_qwen4_hc_up_mix_inject_kernel(config.format));
+    ops->_hc_norm_down_silu = device.compile(make_qwen4_hc_norm_down_silu_kernel(config.format));
     ops->_mtp_fc_combine    = device.compile(make_qwen4_mtp_fc_combine_kernel());
     ops->_mtp_flat_norm     = device.compile(make_qwen4_mtp_flat_rmsnorm_kernel());
     ops->_ple_gate = device.compile(make_qwen4_ple_kv_norm_gate_kernel());
@@ -3441,6 +6145,7 @@ Result<Qwen4DslOps::Ptr> Qwen4DslOps::create(compute::Device& device, const Conf
     ops->_gdn_conv = device.compile(make_qwen4_gdn_conv4_silu_l2norm_kernel());
     ops->_gdn_ring = device.compile(make_qwen4_gdn_conv_ring_update_kernel());
     ops->_gdn_gates = device.compile(make_qwen4_gdn_gates_kernel());
+    ops->_gdn_fused = device.compile(make_qwen4_gdn_conv_ring_gates_fused_kernel());
     ops->_gdn_recurrent = device.compile(make_qwen4_gdn_recurrent_kernel());
     ops->_gdn_chunk = device.compile(make_qwen4_gdn_chunk64_wy_ut_kernel());
     ops->_gdn_out_norm = device.compile(make_qwen4_gdn_sigmoid_gated_rmsnorm_kernel());
@@ -3452,14 +6157,33 @@ Result<Qwen4DslOps::Ptr> Qwen4DslOps::create(compute::Device& device, const Conf
     ops->_qsa_score = device.compile(make_qwen4_qsa_idx_score_blocks_kernel());
     ops->_qsa_topk = device.compile(make_qwen4_qsa_idx_topk_select_kernel());
     ops->_qsa_attn = device.compile(make_qwen4_qsa_sparse_attn_kernel());
+    ops->_qsa_prepare_append = device.compile(make_qwen4_qsa_prepare_append_kernel());
+    ops->_qsa_prepare_append_fp8 = device.compile(make_qwen4_qsa_prepare_append_fp8_kernel());
+    ops->_qsa_score_tail = device.compile(make_qwen4_qsa_idx_score_tail_kernel());
+    ops->_qsa_attn_split_partial = device.compile(make_qwen4_qsa_sparse_attn_split_partial_kernel());
+    ops->_qsa_attn_split_merge = device.compile(make_qwen4_qsa_sparse_attn_split_merge_kernel());
     ops->_router_topk = device.compile(make_qwen4_moe_router_topk_kernel());
     ops->_gather = device.compile(make_qwen4_moe_gather_tokens_kernel());
     ops->_swiglu = device.compile(make_qwen4_swiglu_kernel());
     ops->_swiglu_split = device.compile(make_qwen4_swiglu_split_kernel());
     ops->_scatter = device.compile(make_qwen4_moe_scatter_to_slots_kernel());
     ops->_reduce_shared = device.compile(make_qwen4_moe_reduce_add_shared_kernel());
+    ops->_reduce_inject_fused = device.compile(make_qwen4_moe_reduce_inject_fused_kernel());
+    ops->_moe_grouped_gate_up = device.compile(make_qwen4_moe_grouped_gate_up_swiglu_kernel(config.format));
+    ops->_moe_grouped_down = device.compile(make_qwen4_moe_grouped_down_slot_kernel(config.format));
+    ops->_shared_gate_up_swiglu = device.compile(make_qwen4_shared_gate_up_swiglu_kernel(config.format));
+    ops->_shared_down_and_gate = device.compile(make_qwen4_shared_down_and_gate_kernel(config.format));
     ops->_argmax = device.compile(make_qwen4_argmax_f32_kernel());
+    ops->_argmax_checked = device.compile(make_qwen4_argmax_checked_f32_kernel());
+    ops->_lm_head_argmax_partial = device.compile(make_qwen4_lm_head_argmax_partial_kernel(config.format));
+    ops->_lm_head_argmax_finish = device.compile(make_qwen4_lm_head_argmax_finish_kernel());
+    ops->_mirror_advance = device.compile(make_qwen4_mirror_advance_kernel());
+    ops->_qsa_prepare_append_dyn = device.compile(make_qwen4_qsa_prepare_append_dyn_kernel());
+    ops->_qsa_compress_dyn = device.compile(make_qwen4_qsa_idx_compress_dyn_kernel());
+    ops->_qsa_score_tail_dyn = device.compile(make_qwen4_qsa_idx_score_tail_dyn_kernel());
+    ops->_qsa_topk_dyn = device.compile(make_qwen4_qsa_idx_topk_select_dyn_kernel());
     ops->_dummy = device.create_buffer<float>(1u);
+    ops->_dummy_u32 = device.create_buffer<uint32_t>(1u);
     // The warp-collective kernels pin 32 lanes; fail closed on a Wave64 device
     // (checked after the first compile, when the query is meaningful).
     if (device.compute_warp_size() != 32u)
@@ -3500,11 +6224,31 @@ Status Qwen4DslOps::packed_gemv(compute::CommandList& cmd, compute::BufferView<f
     {
         return err_invalid_ops("w4 gemv requires K % group == 0", "K");
     }
+    auto gemv_plan = qwen4_plan_packed_gemv(_format, _group, K, x.offset_bytes(), w.offset_bytes());
+    if (!gemv_plan.ok()) { return gemv_plan.status; }
+    const auto &gp = *gemv_plan.value;
     auto plan = qwen4_plan_warp_launch(N);
     if (!plan.ok()) { return plan.status; }
     const auto residual_view = has_res ? residual : _dummy.view();
-    cmd << _gemv(x, w, scales, residual_view, y, M, N, K, _group, has_res ? 1u : 0u)
-               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    if (gp.vectorized)
+    {
+        // 16-byte-aligned x/w views, scaled format, K and row words whole
+        // uint4/float4 units: the vectorized specialization preserves the
+        // legacy per-output arithmetic order exactly.
+        cmd << _gemv_vec(x.as<float4>(), w.as<uint4>(), scales, residual_view, y, M, N, K, _group, gp.group_shift, has_res ? 1u : 0u)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    else if (gp.scale_cache)
+    {
+        // 4 * gpr scale floats fit the 4 KiB TGSM scale-cache budget.
+        cmd << _gemv_cached(x, w, scales, residual_view, y, M, N, K, _group, gp.group_shift, has_res ? 1u : 0u)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    else
+    {
+        cmd << _gemv(x, w, scales, residual_view, y, M, N, K, _group, gp.group_shift, has_res ? 1u : 0u)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
     return Status::success();
 }
 
@@ -3536,6 +6280,71 @@ Status Qwen4DslOps::packed_gemm(compute::CommandList& cmd, compute::BufferView<f
     const auto residual_view = has_res ? residual : _dummy.view();
     // padded_cols == N: the flattening factor the warp kernel folds warp ids by.
     cmd << _gemm(x, w, scales, residual_view, y, M, N, K, _group, has_res ? 1u : 0u, N)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::packed_gemv_hc_inject(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> inj, compute::BufferView<float> X_inout, compute::BufferView<float> block_out, uint32_t M, uint32_t N, uint32_t K, uint32_t C, bool write_block_out) noexcept
+{
+    const uint32_t pack = qwen4_pack_of(_format);
+    const bool has_out = write_block_out;
+    if (auto s = check_shapes(M >= 1u && M <= 8u && N > 0u && K > 0u && C > 0u && N == N && // N == H is expressed through X_inout's stream width
+                              K % pack == 0u && x.size() >= static_cast<uint64_t>(M) * K &&
+                              w.size() >= static_cast<uint64_t>(N) * K / pack &&
+                              inj.size() >= static_cast<uint64_t>(M) * C &&
+                              X_inout.size() >= static_cast<uint64_t>(M) * C * N &&
+                              (!has_out || block_out.size() >= static_cast<uint64_t>(M) * N),
+                              "packed_gemv_hc_inject");
+        !s.ok())
+    {
+        return s;
+    }
+    if (_format == Qwen4WeightFormat::q8_0 && K % 32u != 0u)
+    {
+        return err_invalid_ops("q8_0 gemv requires K % 32 == 0", "K");
+    }
+    if (_format == Qwen4WeightFormat::w4_a16 && K % _group != 0u)
+    {
+        return err_invalid_ops("w4 gemv requires K % group == 0", "K");
+    }
+    auto shift = qwen4_gemv_group_shift_host(_format, _group);
+    if (!shift.ok()) { return shift.status; }
+    auto plan = qwen4_plan_warp_launch(N);
+    if (!plan.ok()) { return plan.status; }
+    const auto block_out_view = has_out ? block_out : _dummy.view();
+    cmd << _gemv_hc_inject(x, w, scales, inj, X_inout, block_out_view, M, N, K, _group, *shift.value, C, has_out ? 1u : 0u)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::packed_gemm_hc_inject(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> inj, compute::BufferView<float> X_inout, compute::BufferView<float> block_out, uint32_t M, uint32_t N, uint32_t K, uint32_t C, bool write_block_out) noexcept
+{
+    const uint32_t pack = qwen4_pack_of(_format);
+    const bool has_out = write_block_out;
+    if (auto s = check_shapes(M >= 1u && N > 0u && K > 0u && C > 0u && K % pack == 0u &&
+                              x.size() >= static_cast<uint64_t>(M) * K &&
+                              w.size() >= static_cast<uint64_t>(N) * K / pack &&
+                              inj.size() >= static_cast<uint64_t>(M) * C &&
+                              X_inout.size() >= static_cast<uint64_t>(M) * C * N &&
+                              (!has_out || block_out.size() >= static_cast<uint64_t>(M) * N),
+                              "packed_gemm_hc_inject");
+        !s.ok())
+    {
+        return s;
+    }
+    if (_format == Qwen4WeightFormat::q8_0 && K % 32u != 0u)
+    {
+        return err_invalid_ops("q8_0 gemm requires K % 32 == 0", "K");
+    }
+    if (_format == Qwen4WeightFormat::w4_a16 && K % _group != 0u)
+    {
+        return err_invalid_ops("w4 gemm requires K % group == 0", "K");
+    }
+    const uint32_t m_tiles = static_cast<uint32_t>((static_cast<uint64_t>(M) + 7u) / 8u);
+    auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(m_tiles) * N);
+    if (!plan.ok()) { return plan.status; }
+    const auto block_out_view = has_out ? block_out : _dummy.view();
+    cmd << _gemm_hc_inject(x, w, scales, inj, X_inout, block_out_view, M, N, K, _group, C, has_out ? 1u : 0u, N)
                .dispatch(plan.value->threads_x, plan.value->threads_y);
     return Status::success();
 }
@@ -3610,6 +6419,118 @@ Status Qwen4DslOps::hc_post_inject(compute::CommandList& cmd, compute::BufferVie
     return Status::success();
 }
 
+Status Qwen4DslOps::hc_down_silu(compute::CommandList& cmd, compute::BufferView<float> norm_X, compute::BufferView<uint32_t> w_down, compute::BufferView<float> scales_down, compute::BufferView<float> r_out, uint32_t T, uint32_t C, uint32_t H, uint32_t B) noexcept
+{
+    const uint32_t pack = qwen4_pack_of(_format);
+    const uint64_t sw = static_cast<uint64_t>(C) * H;
+    const uint64_t gpr = (sw + _group - 1u) / _group;
+    if (auto s = check_shapes(T > 0u && C > 0u && H > 0u && B > 0u && sw > 0u && sw % pack == 0u &&
+                              norm_X.size() >= static_cast<uint64_t>(T) * sw &&
+                              w_down.size() >= static_cast<uint64_t>(B) * sw / pack &&
+                              r_out.size() >= static_cast<uint64_t>(T) * B &&
+                              (_format == Qwen4WeightFormat::bf16 || scales_down.size() >= static_cast<uint64_t>(B) * gpr),
+                              "hc_down_silu");
+        !s.ok())
+    {
+        return s;
+    }
+    if (_format == Qwen4WeightFormat::q8_0 && sw % 32u != 0u)
+    {
+        return err_invalid_ops("q8_0 hc_down_silu requires C*H % 32 == 0", "K");
+    }
+    if (_format == Qwen4WeightFormat::w4_a16 && sw % _group != 0u)
+    {
+        return err_invalid_ops("w4 hc_down_silu requires C*H % group == 0", "K");
+    }
+    auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(T) * B);
+    if (!plan.ok()) { return plan.status; }
+    const auto scales_view = _format == Qwen4WeightFormat::bf16 ? _dummy.view() : scales_down;
+    cmd << _hc_down_silu(norm_X, w_down, scales_view, r_out, T, C, H, B, _group)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::hc_up_mix_inject(compute::CommandList& cmd, compute::BufferView<float> r, compute::BufferView<float> norm_X, compute::BufferView<uint32_t> w_up, compute::BufferView<float> scales_up, compute::BufferView<uint32_t> w_inject, compute::BufferView<float> scales_inject, compute::BufferView<float> block_in, compute::BufferView<float> inj_out, uint32_t T, uint32_t C, uint32_t H, uint32_t B) noexcept
+{
+    const uint32_t pack = qwen4_pack_of(_format);
+    const uint64_t sw = static_cast<uint64_t>(C) * H;
+    const uint64_t gpr_sw = (sw + _group - 1u) / _group;
+    const uint64_t gpr_b = (B + _group - 1u) / _group;
+    const bool has_inject = static_cast<bool>(w_inject);
+    if (auto s = check_shapes(T > 0u && C > 0u && H > 0u && B > 0u && sw > 0u &&
+                              B % pack == 0u && sw % pack == 0u &&
+                              r.size() >= static_cast<uint64_t>(T) * B &&
+                              norm_X.size() >= static_cast<uint64_t>(T) * sw &&
+                              w_up.size() >= sw * B / pack &&
+                              block_in.size() >= static_cast<uint64_t>(T) * H &&
+                              (_format == Qwen4WeightFormat::bf16 ||
+                               (scales_up.size() >= sw * gpr_b &&
+                                (!has_inject || scales_inject.size() >= C * gpr_sw))) &&
+                              (!has_inject ||
+                               (w_inject.size() >= C * sw / pack &&
+                                inj_out.size() >= static_cast<uint64_t>(T) * C)),
+                              "hc_up_mix_inject");
+        !s.ok())
+    {
+        return s;
+    }
+    if (_format == Qwen4WeightFormat::q8_0 && (B % 32u != 0u || sw % 32u != 0u))
+    {
+        return err_invalid_ops("q8_0 hc_up_mix_inject requires B % 32 == 0 and C*H % 32 == 0", "K");
+    }
+    if (_format == Qwen4WeightFormat::w4_a16 && (B % _group != 0u || sw % _group != 0u))
+    {
+        return err_invalid_ops("w4 hc_up_mix_inject requires B % group == 0 and C*H % group == 0", "K");
+    }
+    const uint64_t warps = static_cast<uint64_t>(T) * H +
+                           (has_inject ? static_cast<uint64_t>(T) * C : 0ull);
+    auto plan = qwen4_plan_warp_launch(warps);
+    if (!plan.ok()) { return plan.status; }
+    const auto w_inj_view = has_inject ? w_inject : _dummy.view().as<uint32_t>();
+    const auto scales_up_view = _format == Qwen4WeightFormat::bf16 ? _dummy.view() : scales_up;
+    const auto scales_inj_view = (_format == Qwen4WeightFormat::bf16 || !has_inject) ? _dummy.view() : scales_inject;
+    const auto inj_out_view = has_inject ? inj_out : _dummy.view();
+    cmd << _hc_up_mix_inject(r, norm_X, w_up, scales_up_view, w_inj_view, scales_inj_view, block_in, inj_out_view, T, C, H, B, _group, has_inject ? 1u : 0u)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::hc_norm_down_silu(compute::CommandList& cmd, compute::BufferView<float> X, compute::BufferView<float> w_norm, compute::BufferView<float> norm_X_out, compute::BufferView<uint32_t> w_down, compute::BufferView<float> scales_down, compute::BufferView<float> r_out, uint32_t T, uint32_t C, uint32_t H, uint32_t B, float eps, Qwen4NormConvention conv) noexcept
+{
+    const uint32_t pack = qwen4_pack_of(_format);
+    const uint64_t sw = static_cast<uint64_t>(C) * H;
+    const uint64_t gpr = (sw + _group - 1u) / _group;
+    if (auto s = check_shapes(T > 0u && C > 0u && C <= 4u && H > 0u && B > 0u && sw > 0u &&
+                              H % pack == 0u && sw % pack == 0u &&
+                              X.size() >= static_cast<uint64_t>(T) * sw &&
+                              w_norm.size() >= sw &&
+                              norm_X_out.size() >= static_cast<uint64_t>(T) * sw &&
+                              w_down.size() >= static_cast<uint64_t>(B) * sw / pack &&
+                              r_out.size() >= static_cast<uint64_t>(T) * B &&
+                              (_format == Qwen4WeightFormat::bf16 || scales_down.size() >= static_cast<uint64_t>(B) * gpr),
+                              "hc_norm_down_silu");
+        !s.ok())
+    {
+        return s;
+    }
+    if (_format == Qwen4WeightFormat::q8_0 && sw % 32u != 0u)
+    {
+        return err_invalid_ops("q8_0 hc_norm_down_silu requires C*H % 32 == 0", "K");
+    }
+    if (_format == Qwen4WeightFormat::w4_a16 && sw % _group != 0u)
+    {
+        return err_invalid_ops("w4 hc_norm_down_silu requires C*H % group == 0", "K");
+    }
+    const uint64_t b_tiles = (static_cast<uint64_t>(B) + 3u) / 4u;
+    const uint64_t ctas = static_cast<uint64_t>(T) * (b_tiles + 1u);
+    auto plan = qwen4_plan_thread_launch(ctas * 128u, 128u);
+    if (!plan.ok()) { return plan.status; }
+    const auto scales_view = _format == Qwen4WeightFormat::bf16 ? _dummy.view() : scales_down;
+    cmd << _hc_norm_down_silu(X, w_norm, norm_X_out, w_down, scales_view, r_out, T, C, H, B, _group, eps, conv == Qwen4NormConvention::one_plus_w ? 1u : 0u)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
 Status Qwen4DslOps::mtp_fc_combine(compute::CommandList& cmd, compute::BufferView<float> h_proj, compute::BufferView<float> e_proj, compute::BufferView<float> out, uint32_t T, uint32_t C, uint32_t H) noexcept
 {
     const uint64_t sw = static_cast<uint64_t>(C) * H;
@@ -3669,6 +6590,42 @@ Status Qwen4DslOps::ple_dilated_conv4_silu_add(compute::CommandList& cmd, comput
     auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(T) * C);
     if (!plan.ok()) { return plan.status; }
     cmd << _ple_conv(gv, norm_conv_w, conv_w, history_in, X_inout, history_out, T, C, H, kernel, dilation, eps, conv == Qwen4NormConvention::one_plus_w ? 1u : 0u)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::gdn_conv_ring_gates_fused(compute::CommandList& cmd, compute::BufferView<float> qkv_in, compute::BufferView<float> conv_w, compute::BufferView<float> a, compute::BufferView<float> b, compute::BufferView<float> a_log, compute::BufferView<float> dt_bias, compute::BufferView<float> history_in, compute::BufferView<float> history_out, compute::BufferView<float> q_out, compute::BufferView<float> k_out, compute::BufferView<float> v_out, compute::BufferView<float> beta_out, compute::BufferView<float> g_out, uint32_t T, uint32_t qk_heads, uint32_t v_heads, uint32_t head_dim, uint32_t kernel, float eps, bool in_place_history) noexcept
+{
+    const uint64_t q_dim = static_cast<uint64_t>(qk_heads) * head_dim;
+    const uint64_t qkv = 2u * q_dim + static_cast<uint64_t>(v_heads) * head_dim;
+    const uint64_t hist = kernel - 1u;
+    if (auto s = check_shapes(T > 0u && qk_heads > 0u && v_heads > 0u && head_dim > 0u &&
+                              (head_dim % 32u) == 0u && head_dim <= 128u && kernel > 0u && kernel <= 8u &&
+                              qkv_in.size() >= static_cast<uint64_t>(T) * qkv &&
+                              conv_w.size() >= qkv * kernel &&
+                              a.size() >= static_cast<uint64_t>(T) * v_heads &&
+                              b.size() >= static_cast<uint64_t>(T) * v_heads &&
+                              a_log.size() >= v_heads && dt_bias.size() >= v_heads &&
+                              history_in.size() >= hist * qkv && history_out.size() >= hist * qkv &&
+                              q_out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              k_out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              v_out.size() >= static_cast<uint64_t>(T) * v_heads * head_dim &&
+                              beta_out.size() >= static_cast<uint64_t>(T) * v_heads &&
+                              g_out.size() >= static_cast<uint64_t>(T) * v_heads, "gdn_conv_ring_gates_fused");
+        !s.ok())
+    {
+        return s;
+    }
+    if (in_place_history && T != 1u)
+    {
+        return err_invalid_ops("gdn_conv_ring_gates_fused in-place history requires T == 1", "in_place_history");
+    }
+    const uint64_t items = static_cast<uint64_t>(T) * (qk_heads + 2u * v_heads);
+    auto plan = qwen4_plan_warp_launch(items);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _gdn_fused(qkv_in, conv_w, a, b, a_log, dt_bias, history_in, history_out,
+                      q_out, k_out, v_out, beta_out, g_out,
+                      T, qk_heads, v_heads, head_dim, kernel, eps, in_place_history ? 1u : 0u)
                .dispatch(plan.value->threads_x, plan.value->threads_y);
     return Status::success();
 }
@@ -3878,6 +6835,295 @@ Status Qwen4DslOps::qsa_idx_score_and_topk(compute::CommandList& cmd, compute::B
     return Status::success();
 }
 
+Status Qwen4DslOps::qsa_prepare_append(compute::CommandList& cmd, compute::BufferView<float> q_gate, compute::BufferView<float> k_in, compute::BufferView<float> v_in, compute::BufferView<float> idx_qk, compute::BufferView<float> q_norm_w, compute::BufferView<float> k_norm_w, compute::BufferView<float> idx_q_norm_w, compute::BufferView<float> q_out, compute::BufferView<float> gate_out, compute::BufferView<float> idx_q_out, compute::BufferView<float> idx_raw_k_out, Qwen4QsaCache& cache, uint32_t qsa_layer, uint32_t pos0, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv) noexcept
+{
+    const uint64_t q_dim = static_cast<uint64_t>(q_heads) * head_dim;
+    const uint64_t kv_dim = static_cast<uint64_t>(kv_heads) * head_dim;
+    const uint64_t idx_dim = static_cast<uint64_t>(idx_q_heads + 1u) * idx_head_dim;
+    if (auto s = check_shapes(T > 0u && qsa_layer < cache.layer_count() && pos0 + T <= cache.max_context() &&
+                              q_heads > 0u && kv_heads > 0u && head_dim > 0u && head_dim % 32u == 0u && head_dim <= 256u &&
+                              idx_q_heads > 0u && idx_head_dim > 0u && rope_dims > 0u && rope_dims % 2u == 0u &&
+                              rope_dims <= head_dim && rope_dims <= idx_head_dim &&
+                              q_gate.size() >= static_cast<uint64_t>(T) * 2u * q_dim &&
+                              k_in.size() >= static_cast<uint64_t>(T) * kv_dim &&
+                              v_in.size() >= static_cast<uint64_t>(T) * kv_dim &&
+                              idx_qk.size() >= static_cast<uint64_t>(T) * idx_dim &&
+                              q_norm_w.size() >= head_dim && k_norm_w.size() >= head_dim &&
+                              idx_q_norm_w.size() >= idx_head_dim &&
+                              q_out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              gate_out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              idx_q_out.size() >= static_cast<uint64_t>(T) * idx_q_heads * idx_head_dim &&
+                              idx_raw_k_out.size() >= static_cast<uint64_t>(T) * idx_head_dim,
+                              "qsa_prepare_append");
+        !s.ok())
+    {
+        return s;
+    }
+    if (cache.kv_dtype() == luisa::qwen::QwenKvDType::fp8_e4m3)
+    {
+        const uint32_t touched = (pos0 % 64u + T + 63u) / 64u;
+        // Append CTAs: (touched, kv_head). Prepare CTAs: one per 4 (t, slot)
+        // warps with pslots = q_heads + idx_q_heads + 1.
+        const uint64_t pslots = q_heads + idx_q_heads + 1u;
+        const uint64_t prep_warps = static_cast<uint64_t>(T) * pslots;
+        const uint64_t prep_ctas = (prep_warps + 3u) / 4u;
+        const uint64_t ctas = static_cast<uint64_t>(touched) * kv_heads + prep_ctas;
+        auto plan = qwen4_plan_thread_launch(ctas * 128u, 128u);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_prepare_append_fp8(q_gate, k_in, v_in, idx_qk, q_norm_w, k_norm_w, idx_q_norm_w,
+                                       q_out, gate_out, idx_q_out, idx_raw_k_out,
+                                       cache.k_view(qsa_layer), cache.v_view(qsa_layer),
+                                       cache.k_scale_view(qsa_layer), cache.v_scale_view(qsa_layer),
+                                       T, pos0, q_heads, kv_heads, head_dim, idx_q_heads,
+                                       idx_head_dim, rope_dims, rope_theta, eps,
+                                       conv == Qwen4NormConvention::one_plus_w ? 1u : 0u,
+                                       cache.max_context())
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+        return Status::success();
+    }
+    const uint32_t dtype_id = qwen4_kv_dtype_id(cache.kv_dtype());
+    if (dtype_id == 1u && (head_dim % 2u) != 0u)
+    {
+        return err_invalid_ops("qsa_prepare_append bf16 cache requires head_dim % 2 == 0", "head_dim");
+    }
+    const auto slots = q_heads + kv_heads + idx_q_heads + 1u;
+    auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(T) * slots);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _qsa_prepare_append(q_gate, k_in, v_in, idx_qk, q_norm_w, k_norm_w, idx_q_norm_w, q_out,
+                               gate_out, idx_q_out, idx_raw_k_out, cache.k_view(qsa_layer),
+                               cache.v_view(qsa_layer), T, pos0, q_heads, kv_heads, head_dim,
+                               idx_q_heads, idx_head_dim, rope_dims, rope_theta, eps,
+                               conv == Qwen4NormConvention::one_plus_w ? 1u : 0u,
+                               cache.max_context(), dtype_id)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::qsa_mirror_advance(compute::CommandList& cmd, compute::BufferView<uint32_t> mirror, uint32_t advance) noexcept
+{
+    if (auto s = check_shapes(mirror.size() >= 1u, "qsa_mirror_advance"); !s.ok()) { return s; }
+    cmd << _mirror_advance(mirror, advance).dispatch(32u, 1u);
+    return Status::success();
+}
+
+Status Qwen4DslOps::qsa_prepare_append_dyn(compute::CommandList& cmd, compute::BufferView<float> q_gate, compute::BufferView<float> k_in, compute::BufferView<float> v_in, compute::BufferView<float> idx_qk, compute::BufferView<float> q_norm_w, compute::BufferView<float> k_norm_w, compute::BufferView<float> idx_q_norm_w, compute::BufferView<float> q_out, compute::BufferView<float> gate_out, compute::BufferView<float> idx_q_out, compute::BufferView<float> idx_raw_k_out, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<uint32_t> mirror, uint32_t pos_upper_bound, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv) noexcept
+{
+    const uint64_t q_dim = static_cast<uint64_t>(q_heads) * head_dim;
+    const uint64_t kv_dim = static_cast<uint64_t>(kv_heads) * head_dim;
+    const uint64_t idx_dim = static_cast<uint64_t>(idx_q_heads + 1u) * idx_head_dim;
+    if (cache.kv_dtype() == luisa::qwen::QwenKvDType::fp8_e4m3)
+    {
+        return err_invalid_ops("qsa_prepare_append_dyn does not support fp8 cache (graph mode is f32/bf16 only)", "kv_dtype");
+    }
+    const uint32_t dtype_id = qwen4_kv_dtype_id(cache.kv_dtype());
+    if (auto s = check_shapes(T > 0u && mirror.size() >= 1u && qsa_layer < cache.layer_count() &&
+                              static_cast<uint64_t>(pos_upper_bound) + T <= cache.max_context() &&
+                              q_heads > 0u && kv_heads > 0u && head_dim > 0u && head_dim % 32u == 0u && head_dim <= 256u &&
+                              idx_q_heads > 0u && idx_head_dim > 0u && idx_head_dim <= 256u && rope_dims > 0u && rope_dims % 2u == 0u &&
+                              rope_dims <= head_dim && rope_dims <= idx_head_dim &&
+                              (dtype_id != 1u || (head_dim % 2u) == 0u) &&
+                              q_gate.size() >= static_cast<uint64_t>(T) * 2u * q_dim &&
+                              k_in.size() >= static_cast<uint64_t>(T) * kv_dim &&
+                              v_in.size() >= static_cast<uint64_t>(T) * kv_dim &&
+                              idx_qk.size() >= static_cast<uint64_t>(T) * idx_dim &&
+                              q_norm_w.size() >= head_dim && k_norm_w.size() >= head_dim &&
+                              idx_q_norm_w.size() >= idx_head_dim &&
+                              q_out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              gate_out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              idx_q_out.size() >= static_cast<uint64_t>(T) * idx_q_heads * idx_head_dim &&
+                              idx_raw_k_out.size() >= static_cast<uint64_t>(T) * idx_head_dim,
+                              "qsa_prepare_append_dyn");
+        !s.ok())
+    {
+        return s;
+    }
+    const auto slots = q_heads + kv_heads + idx_q_heads + 1u;
+    auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(T) * slots);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _qsa_prepare_append_dyn(q_gate, k_in, v_in, idx_qk, q_norm_w, k_norm_w, idx_q_norm_w,
+                                   q_out, gate_out, idx_q_out, idx_raw_k_out, cache.k_view(qsa_layer),
+                                   cache.v_view(qsa_layer), mirror, T, q_heads, kv_heads, head_dim,
+                                   idx_q_heads, idx_head_dim, rope_dims, rope_theta, eps,
+                                   conv == Qwen4NormConvention::one_plus_w ? 1u : 0u,
+                                   cache.max_context(), dtype_id)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::qsa_idx_ingest_select_dyn(compute::CommandList& cmd, compute::BufferView<float> idx_q, compute::BufferView<float> idx_raw_k, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<float> idx_k_norm_w, compute::BufferView<float> scores_scratch, compute::BufferView<int> selected_indices, compute::BufferView<uint32_t> mirror, uint32_t pos_upper_bound, uint32_t T, uint32_t block_size, uint32_t top_k_blocks, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv, uint32_t row_stride, uint32_t score_row_stride) noexcept
+{
+    const uint32_t idx_dim = cache.idx_head_dim();
+    const uint64_t max_selected = static_cast<uint64_t>(top_k_blocks) * block_size + block_size;
+    if (auto s = check_shapes(T > 0u && mirror.size() >= 1u && qsa_layer < cache.layer_count() &&
+                              static_cast<uint64_t>(pos_upper_bound) + T <= cache.max_context() &&
+                              idx_dim > 0u && idx_dim <= 256u && block_size > 0u && top_k_blocks > 0u && top_k_blocks <= 512u &&
+                              idx_q_heads > 0u && idx_q_heads <= 4u && idx_head_dim > 0u &&
+                              idx_raw_k.size() >= static_cast<uint64_t>(T) * idx_dim &&
+                              idx_k_norm_w.size() >= idx_dim && rope_dims > 0u && rope_dims % 2u == 0u &&
+                              rope_dims <= idx_dim &&
+                              idx_q.size() >= static_cast<uint64_t>(T) * idx_q_heads * idx_head_dim &&
+                              scores_scratch.size() >= static_cast<uint64_t>(T) * score_row_stride &&
+                              row_stride == max_selected + 1u &&
+                              selected_indices.size() >= static_cast<uint64_t>(T) * row_stride,
+                              "qsa_idx_ingest_select_dyn");
+        !s.ok())
+    {
+        return s;
+    }
+    // Upper-bound grid: pos_upper_bound + T is the largest position this
+    // replay can reach; the kernels mask every work item against mirror[0].
+    // A single forward can complete at most (tail_max + T) / block_size groups
+    // (tail_len < block_size), independent of the position, so the compress
+    // grid is tiny; the score grid covers every complete block up to the
+    // upper bound and masks the inactive ones.
+    const uint64_t max_blocks = cache.max_blocks();
+    const uint64_t num_groups_bound =
+        (static_cast<uint64_t>(block_size - 1u) + T) / block_size;
+    if (static_cast<uint64_t>(pos_upper_bound) >= max_blocks * block_size + block_size) {
+        return err_invalid_ops("qsa_idx_ingest_select_dyn positions exceed the compressed cache", "compressed_k");
+    }
+    if (num_groups_bound > 0u) {
+        auto plan = qwen4_plan_thread_launch(num_groups_bound * 128u, 128u);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_compress_dyn(idx_raw_k, cache.raw_k_tail_view(qsa_layer), idx_k_norm_w,
+                                 cache.compressed_k_view(qsa_layer), mirror, T, block_size, idx_dim,
+                                 rope_dims, rope_theta, eps,
+                                 conv == Qwen4NormConvention::one_plus_w ? 1u : 0u)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    const uint32_t score_warps = static_cast<uint32_t>(T * score_row_stride);
+    {
+        auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(score_warps) + 1u);
+        if (!plan.ok()) { return plan.status; }
+        const auto tail_view = idx_raw_k.size() >= static_cast<uint64_t>(T) * idx_dim
+                                   ? idx_raw_k.subview(0, static_cast<size_t>(T) * idx_dim)
+                                   : idx_raw_k;
+        cmd << _qsa_score_tail_dyn(idx_q, cache.compressed_k_view(qsa_layer), scores_scratch,
+                                   tail_view, cache.raw_k_tail_view(qsa_layer), mirror, T, block_size,
+                                   idx_q_heads, idx_head_dim, score_row_stride, score_row_stride)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    {
+        auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(T) * 128u, 128u);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_topk_dyn(scores_scratch, selected_indices, mirror, T, block_size, top_k_blocks,
+                             score_row_stride, static_cast<uint32_t>(max_selected))
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    return Status::success();
+}
+
+Status Qwen4DslOps::qsa_idx_ingest_select(compute::CommandList& cmd, compute::BufferView<float> idx_q, compute::BufferView<float> idx_raw_k, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<float> idx_k_norm_w, compute::BufferView<float> scores_scratch, compute::BufferView<int> selected_indices, uint32_t T, uint32_t pos0, uint32_t num_blocks, uint32_t block_size, uint32_t top_k_blocks, uint32_t idx_q_heads, uint32_t idx_head_dim, uint32_t rope_dims, float rope_theta, float eps, Qwen4NormConvention conv, uint32_t row_stride) noexcept
+{
+    const uint32_t idx_dim = cache.idx_head_dim();
+    const uint32_t tail_len = cache.tail_len();
+    const uint32_t group_start = cache.group_start_pos();
+    const uint64_t max_selected = static_cast<uint64_t>(top_k_blocks) * block_size + block_size;
+    const uint32_t blocks_per_query =
+        T > 0u ? static_cast<uint32_t>((static_cast<uint64_t>(pos0) + T - 1u) / block_size + 1u) : 0u;
+    if (auto s = check_shapes(T > 0u && qsa_layer < cache.layer_count() && idx_dim > 0u && idx_dim <= 256u &&
+                              block_size > 0u && top_k_blocks > 0u && top_k_blocks <= 512u &&
+                              idx_q_heads > 0u && idx_q_heads <= 4u && idx_head_dim > 0u &&
+                              idx_raw_k.size() >= static_cast<uint64_t>(T) * idx_dim &&
+                              idx_k_norm_w.size() >= idx_dim && rope_dims > 0u && rope_dims % 2u == 0u &&
+                              rope_dims <= idx_dim &&
+                              idx_q.size() >= static_cast<uint64_t>(T) * idx_q_heads * idx_head_dim &&
+                              cache.compressed_k_view(qsa_layer).size() >= static_cast<uint64_t>(num_blocks) * idx_dim &&
+                              scores_scratch.size() >= static_cast<uint64_t>(T) * blocks_per_query &&
+                              row_stride == max_selected + 1u &&
+                              selected_indices.size() >= static_cast<uint64_t>(T) * row_stride,
+                              "qsa_idx_ingest_select");
+        !s.ok())
+    {
+        return s;
+    }
+    const uint32_t num_groups = (tail_len + T) / block_size;
+    if (group_start / block_size + num_groups > cache.max_blocks())
+    {
+        return err_invalid_ops("qsa_idx_ingest_select exceeds max_blocks", "compressed_k");
+    }
+    if (static_cast<uint64_t>(pos0) + T > static_cast<uint64_t>(num_blocks) * block_size + block_size)
+    {
+        return err_invalid_ops("qsa_idx_ingest_select positions exceed the compressed cache", "num_blocks");
+    }
+    if (num_groups > 0u)
+    {
+        auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(num_groups) * 128u, 128u);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_compress(idx_raw_k, cache.raw_k_tail_view(qsa_layer), idx_k_norm_w,
+                             cache.compressed_k_view(qsa_layer), T, tail_len, group_start, block_size,
+                             idx_dim, rope_dims, rope_theta, eps,
+                             conv == Qwen4NormConvention::one_plus_w ? 1u : 0u)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    // Score + tail rewrite in ONE launch (ordered after the compress reads).
+    {
+        auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(T) * blocks_per_query + 1u);
+        if (!plan.ok()) { return plan.status; }
+        const auto tail_view = idx_raw_k.size() >= static_cast<uint64_t>(T) * idx_dim
+                                   ? idx_raw_k.subview(0, static_cast<size_t>(T) * idx_dim)
+                                   : idx_raw_k;
+        cmd << _qsa_score_tail(idx_q, cache.compressed_k_view(qsa_layer), scores_scratch, tail_view,
+                               cache.raw_k_tail_view(qsa_layer), T, pos0, block_size, idx_q_heads,
+                               idx_head_dim, blocks_per_query, blocks_per_query, tail_len)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    {
+        auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(T) * 128u, 128u);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_topk(scores_scratch, selected_indices, T, pos0, block_size, top_k_blocks,
+                         blocks_per_query, static_cast<uint32_t>(max_selected))
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    return Status::success();
+}
+
+Status Qwen4DslOps::qsa_sparse_attn_split(compute::CommandList& cmd, compute::BufferView<float> q, compute::BufferView<float> gate, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<int> selected_indices, compute::BufferView<float> partial_m, compute::BufferView<float> partial_l, compute::BufferView<float> partial_acc, compute::BufferView<float> out, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t max_selected, uint32_t row_stride, uint32_t chunk_keys) noexcept
+{
+    const uint64_t q_dim = static_cast<uint64_t>(q_heads) * head_dim;
+    if (auto s = check_shapes(T > 0u && qsa_layer < cache.layer_count() && q_heads > 0u && kv_heads > 0u &&
+                              q_heads % kv_heads == 0u && head_dim > 0u && head_dim % 32u == 0u &&
+                              head_dim <= 256u && chunk_keys > 0u &&
+                              row_stride == static_cast<uint64_t>(max_selected) + 1u &&
+                              q.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              gate.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              out.size() >= static_cast<uint64_t>(T) * q_dim &&
+                              selected_indices.size() >= static_cast<uint64_t>(T) * row_stride,
+                              "qsa_sparse_attn_split");
+        !s.ok())
+    {
+        return s;
+    }
+    const uint32_t chunks = (max_selected + chunk_keys - 1u) / chunk_keys;
+    const uint64_t rows = static_cast<uint64_t>(T) * q_heads;
+    if (auto s = check_shapes(partial_m.size() >= rows * chunks && partial_l.size() >= rows * chunks &&
+                              partial_acc.size() >= rows * chunks * head_dim, "qsa_sparse_attn_split");
+        !s.ok())
+    {
+        return s;
+    }
+    const uint32_t dtype_id = qwen4_kv_dtype_id(cache.kv_dtype());
+    const auto k_scale = dtype_id == 2u ? cache.k_scale_view(qsa_layer) : cache.k_view(qsa_layer);
+    const auto v_scale = dtype_id == 2u ? cache.v_scale_view(qsa_layer) : cache.v_view(qsa_layer);
+    {
+        auto plan = qwen4_plan_warp_launch(rows * chunks);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_attn_split_partial(q, cache.k_view(qsa_layer), cache.v_view(qsa_layer), k_scale,
+                                       v_scale, selected_indices, partial_m, partial_l, partial_acc,
+                                       T, q_heads, kv_heads, head_dim, cache.max_context(), dtype_id,
+                                       max_selected, row_stride, chunk_keys, chunks)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    {
+        auto plan = qwen4_plan_warp_launch(rows);
+        if (!plan.ok()) { return plan.status; }
+        cmd << _qsa_attn_split_merge(partial_m, partial_l, partial_acc, gate, out, T, q_heads,
+                                     head_dim, chunks)
+                   .dispatch(plan.value->threads_x, plan.value->threads_y);
+    }
+    return Status::success();
+}
+
 Status Qwen4DslOps::qsa_sparse_attn(compute::CommandList& cmd, compute::BufferView<float> q, compute::BufferView<float> gate, Qwen4QsaCache& cache, uint32_t qsa_layer, compute::BufferView<int> selected_indices, compute::BufferView<float> out, uint32_t T, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t max_selected, uint32_t row_stride) noexcept
 {
     const uint64_t q_dim = static_cast<uint64_t>(q_heads) * head_dim;
@@ -3979,6 +7225,259 @@ Status Qwen4DslOps::moe_reduce_add_shared(compute::CommandList& cmd, compute::Bu
     return Status::success();
 }
 
+Status Qwen4DslOps::moe_reduce_inject_fused(compute::CommandList& cmd, compute::BufferView<float> slot_outs, compute::BufferView<float> weights, compute::BufferView<float> shared_out, compute::BufferView<float> shared_gate_logit, compute::BufferView<float> inj, compute::BufferView<float> X_inout, compute::BufferView<float> out, uint32_t T, uint32_t K, uint32_t H, uint32_t C) noexcept
+{
+    if (auto s = check_shapes(T > 0u && K > 0u && H > 0u && C > 0u &&
+                              slot_outs.size() >= static_cast<uint64_t>(T) * K * H &&
+                              weights.size() >= static_cast<uint64_t>(T) * K &&
+                              shared_out.size() >= static_cast<uint64_t>(T) * H &&
+                              shared_gate_logit.size() >= T &&
+                              inj.size() >= static_cast<uint64_t>(T) * C &&
+                              X_inout.size() >= static_cast<uint64_t>(T) * C * H &&
+                              out.size() >= static_cast<uint64_t>(T) * H, "moe_reduce_inject_fused");
+        !s.ok())
+    {
+        return s;
+    }
+    auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(T) * H, 128u);
+    if (!plan.ok()) { return plan.status; }
+cmd << _reduce_inject_fused(slot_outs, weights, shared_out, shared_gate_logit, inj, X_inout, out, T, K, H, C, H)
+. dispatch(plan.value->threads_x, plan.value->threads_y);
+ return Status::success();
+}
+
+// ---------------------------------------------------------------------------
+// PR-6A: two-kernel grouped routed MoE (Plan 01 section 10).
+// ---------------------------------------------------------------------------
+namespace
+{
+
+// Failed-closed shape/geometry validation shared by both grouped kernels.
+// The expert layout fixed by the weight format determines the per-row word
+// counts and scale-group strides from H and I alone.
+[[nodiscard]] Status qwen4_validate_grouped_moe(
+    Qwen4WeightFormat format, uint32_t group, uint32_t T, uint32_t K, uint32_t H, uint32_t I,
+    uint32_t E, uint32_t wave_count, const char* what
+) noexcept
+{
+    const uint32_t pack = format == Qwen4WeightFormat::bf16 ? 2u :
+                          format == Qwen4WeightFormat::w4_a16 ? 8u : 4u;
+    if (T == 0u || K == 0u || H == 0u || I == 0u || E == 0u || E > 4096u)
+    {
+        return err_invalid_ops(luisa::string{"grouped moe invalid geometry"} + " (" + what + ")", what);
+    }
+    if (H % pack != 0u || I % pack != 0u)
+    {
+        return err_invalid_ops(luisa::string{"grouped moe requires H and I pack-aligned"} + " (" + what + ")", what);
+    }
+    if (format == Qwen4WeightFormat::q8_0 && (H % 32u != 0u || I % 32u != 0u))
+    {
+        return err_invalid_ops(luisa::string{"grouped moe q8_0 requires H % 32 == 0 and I % 32 == 0"} + " (" + what + ")", what);
+    }
+    if (format == Qwen4WeightFormat::w4_a16 && (H % group != 0u || I % group != 0u))
+    {
+        return err_invalid_ops(luisa::string{"grouped moe w4 requires H % group == 0 and I % group == 0"} + " (" + what + ")", what);
+    }
+    if (wave_count > 1024u)
+    {
+        return err_invalid_ops(luisa::string{"grouped moe wave_count exceeds 1024"} + " (" + what + ")", what);
+    }
+    return Status::success();
+}
+
+}// namespace
+
+Status Qwen4DslOps::moe_grouped_gate_up_swiglu(compute::CommandList& cmd,
+                                                 const compute::BindlessArray& directory,
+                                                 compute::BufferView<float> x,
+                                                 compute::BufferView<uint32_t> router_indices,
+                                                 compute::BufferView<float> act,
+                                                 compute::BufferView<uint32_t> wave_ids,
+                                                 uint32_t T, uint32_t K, uint32_t H, uint32_t I,
+                                                 uint32_t E, uint32_t slot_base,
+                                                 uint32_t gate_up_word_offset,
+                                                 uint32_t scales_gate_up_word_offset,
+                                                 uint32_t down_word_offset,
+                                                 uint32_t scales_down_word_offset,
+                                                 uint32_t wave_count) noexcept
+{
+    (void)down_word_offset;
+    (void)scales_down_word_offset;
+    if (!static_cast<bool>(directory))
+    {
+        return err_invalid_ops("grouped moe gate_up requires a valid expert directory bindless array", "directory");
+    }
+    if (static_cast<uint64_t>(slot_base) + E > directory.size())
+    {
+        return err_invalid_ops("grouped moe gate_up slot range exceeds the expert directory", "slot_base");
+    }
+    if (auto s = qwen4_validate_grouped_moe(_format, _group, T, K, H, I, E, wave_count, "moe_grouped_gate_up_swiglu"); !s.ok())
+    {
+        return s;
+    }
+    const uint64_t pack = qwen4_pack_of(_format);
+    if (x.size() < static_cast<uint64_t>(T) * H ||
+        router_indices.size() < static_cast<uint64_t>(T) * K ||
+        act.size() < static_cast<uint64_t>(T) * K * I ||
+        (wave_count != 0u && wave_ids.size() < wave_count))
+    {
+        return err_invalid_ops("grouped moe gate_up shape mismatch", "shapes");
+    }
+    const uint64_t row_words = H / pack;
+    const uint64_t gpr = _format == Qwen4WeightFormat::bf16 ? 0u : (H + _group - 1u) / _group;
+    if (gate_up_word_offset > UINT32_MAX || scales_gate_up_word_offset > UINT32_MAX ||
+        row_words > UINT32_MAX || gpr > UINT32_MAX)
+    {
+        return err_invalid_ops("grouped moe layout offset exceeds the 32-bit word index", "layout");
+    }
+    const auto wave_view = wave_count != 0u ? wave_ids : _dummy_u32.view();
+    const auto warps = static_cast<uint64_t>(T) * K * I;
+    auto plan = qwen4_plan_warp_launch(warps);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _moe_grouped_gate_up(directory, x, router_indices, act, wave_view, T, K, H, I, E,
+                                slot_base, _group, gate_up_word_offset,
+                                scales_gate_up_word_offset,
+                                static_cast<uint32_t>(row_words), static_cast<uint32_t>(gpr),
+                                wave_count)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::moe_grouped_down_slot(compute::CommandList& cmd,
+                                           const compute::BindlessArray& directory,
+                                           compute::BufferView<float> act,
+                                           compute::BufferView<uint32_t> router_indices,
+                                           compute::BufferView<float> slot_outs,
+                                           compute::BufferView<uint32_t> wave_ids,
+                                           uint32_t T, uint32_t K, uint32_t H, uint32_t I,
+                                           uint32_t E, uint32_t slot_base,
+                                           uint32_t gate_up_word_offset,
+                                           uint32_t scales_gate_up_word_offset,
+                                           uint32_t down_word_offset,
+                                           uint32_t scales_down_word_offset,
+                                           uint32_t wave_count) noexcept
+{
+    (void)gate_up_word_offset;
+    (void)scales_gate_up_word_offset;
+    if (!static_cast<bool>(directory))
+    {
+        return err_invalid_ops("grouped moe down requires a valid expert directory bindless array", "directory");
+    }
+    if (static_cast<uint64_t>(slot_base) + E > directory.size())
+    {
+        return err_invalid_ops("grouped moe down slot range exceeds the expert directory", "slot_base");
+    }
+    if (auto s = qwen4_validate_grouped_moe(_format, _group, T, K, H, I, E, wave_count, "moe_grouped_down_slot"); !s.ok())
+    {
+        return s;
+    }
+    const uint64_t pack = qwen4_pack_of(_format);
+    if (act.size() < static_cast<uint64_t>(T) * K * I ||
+        router_indices.size() < static_cast<uint64_t>(T) * K ||
+        slot_outs.size() < static_cast<uint64_t>(T) * K * H ||
+        (wave_count != 0u && wave_ids.size() < wave_count))
+    {
+        return err_invalid_ops("grouped moe down shape mismatch", "shapes");
+    }
+    const uint64_t row_words = I / pack;
+    const uint64_t gpr = _format == Qwen4WeightFormat::bf16 ? 0u : (I + _group - 1u) / _group;
+    if (down_word_offset > UINT32_MAX || scales_down_word_offset > UINT32_MAX ||
+        row_words > UINT32_MAX || gpr > UINT32_MAX)
+    {
+        return err_invalid_ops("grouped moe layout offset exceeds the 32-bit word index", "layout");
+    }
+    const auto wave_view = wave_count != 0u ? wave_ids : _dummy_u32.view();
+    const auto warps = static_cast<uint64_t>(T) * K * H;
+    auto plan = qwen4_plan_warp_launch(warps);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _moe_grouped_down(directory, act, router_indices, slot_outs, wave_view, T, K, H, I, E,
+                             slot_base, _group, down_word_offset, scales_down_word_offset,
+                             static_cast<uint32_t>(row_words), static_cast<uint32_t>(gpr),
+                             wave_count)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+// ---------------------------------------------------------------------------
+// PR-6B: shared expert fusion (two launches per layer).
+// ---------------------------------------------------------------------------
+Status Qwen4DslOps::shared_gate_up_swiglu(compute::CommandList& cmd,
+                                           compute::BufferView<float> x,
+                                           compute::BufferView<uint32_t> w_gate,
+                                           compute::BufferView<float> scales_gate,
+                                           compute::BufferView<uint32_t> w_up,
+                                           compute::BufferView<float> scales_up,
+                                           compute::BufferView<float> act,
+                                           uint32_t T, uint32_t H, uint32_t Is) noexcept
+{
+    if (auto s = qwen4_validate_grouped_moe(_format, _group, T, 1u, H, Is, 1u, 0u, "shared_gate_up_swiglu"); !s.ok())
+    {
+        return s;
+    }
+    const uint64_t pack = qwen4_pack_of(_format);
+    const uint64_t words = H / pack;
+    const uint64_t gpr = (_format == Qwen4WeightFormat::bf16) ? 0u : (H + _group - 1u) / _group;
+    const bool has_scales = _format != Qwen4WeightFormat::bf16;
+    if (x.size() < static_cast<uint64_t>(T) * H ||
+        act.size() < static_cast<uint64_t>(T) * Is ||
+        w_gate.size() < static_cast<uint64_t>(Is) * words ||
+        w_up.size() < static_cast<uint64_t>(Is) * words ||
+        (has_scales && (scales_gate.size() < static_cast<uint64_t>(Is) * gpr ||
+                        scales_up.size() < static_cast<uint64_t>(Is) * gpr)))
+    {
+        return err_invalid_ops("shared gate_up_swiglu shape mismatch", "shapes");
+    }
+    const auto sg = has_scales ? scales_gate : _dummy.view();
+    const auto su = has_scales ? scales_up : _dummy.view();
+    const uint64_t m_tiles = (static_cast<uint64_t>(T) + 7u) / 8u;
+    auto plan = qwen4_plan_warp_launch(m_tiles * Is);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _shared_gate_up_swiglu(x, w_gate, sg, w_up, su, act, T, H, Is, _group)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::shared_down_and_gate(compute::CommandList& cmd,
+                                          compute::BufferView<float> act,
+                                          compute::BufferView<uint32_t> w_down,
+                                          compute::BufferView<float> scales_down,
+                                          compute::BufferView<float> x,
+                                          compute::BufferView<uint32_t> w_gate_w,
+                                          compute::BufferView<float> scales_gate_w,
+                                          compute::BufferView<float> shared_out,
+                                          compute::BufferView<float> gate_logit,
+                                          uint32_t T, uint32_t H, uint32_t Is) noexcept
+{
+    if (auto s = qwen4_validate_grouped_moe(_format, _group, T, 1u, H, Is, 1u, 0u, "shared_down_and_gate"); !s.ok())
+    {
+        return s;
+    }
+    const uint64_t pack = qwen4_pack_of(_format);
+    const bool has_scales = _format != Qwen4WeightFormat::bf16;
+    const uint64_t gpr_i = (_format == Qwen4WeightFormat::bf16) ? 0u : (Is + _group - 1u) / _group;
+    const uint64_t gpr_h = (_format == Qwen4WeightFormat::bf16) ? 0u : (H + _group - 1u) / _group;
+    if (act.size() < static_cast<uint64_t>(T) * Is ||
+        x.size() < static_cast<uint64_t>(T) * H ||
+        w_down.size() < static_cast<uint64_t>(H) * (Is / pack) ||
+        w_gate_w.size() < static_cast<uint64_t>(H) / pack ||
+        shared_out.size() < static_cast<uint64_t>(T) * H ||
+        gate_logit.size() < T ||
+        (has_scales && (scales_down.size() < static_cast<uint64_t>(H) * gpr_i ||
+                        scales_gate_w.size() < gpr_h)))
+    {
+        return err_invalid_ops("shared_down_and_gate shape mismatch", "shapes");
+    }
+    const auto sd = has_scales ? scales_down : _dummy.view();
+    const auto sgw = has_scales ? scales_gate_w : _dummy.view();
+    const uint32_t m_tiles = (T + 7u) / 8u;
+    auto plan = qwen4_plan_warp_launch(static_cast<uint64_t>(m_tiles) * H + m_tiles);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _shared_down_and_gate(act, w_down, sd, x, w_gate_w, sgw, shared_out, gate_logit,
+                                  T, H, Is, m_tiles, _group)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
 Status Qwen4DslOps::argmax_f32(compute::CommandList& cmd, compute::BufferView<float> logits, compute::BufferView<uint32_t> indices, uint32_t M, uint32_t vocab) noexcept
 {
     if (auto s = check_shapes(M > 0u && vocab > 0u && logits.size() >= static_cast<uint64_t>(M) * vocab && indices.size() >= M, "argmax_f32");
@@ -3990,6 +7489,61 @@ Status Qwen4DslOps::argmax_f32(compute::CommandList& cmd, compute::BufferView<fl
     if (!plan.ok()) { return plan.status; }
     cmd << _argmax(logits, indices, M, vocab)
                .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::argmax_checked_f32(compute::CommandList& cmd, compute::BufferView<float> logits, compute::BufferView<uint32_t> indices, compute::BufferView<uint32_t> nan_flags, uint32_t M, uint32_t vocab) noexcept
+{
+    if (auto s = check_shapes(M > 0u && vocab > 0u && logits.size() >= static_cast<uint64_t>(M) * vocab &&
+                              indices.size() >= M && nan_flags.size() >= M, "argmax_checked_f32");
+        !s.ok())
+    {
+        return s;
+    }
+    auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(M) * 128u, 128u);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _argmax_checked(logits, indices, nan_flags, M, vocab)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    return Status::success();
+}
+
+Status Qwen4DslOps::lm_head_argmax_fused(compute::CommandList& cmd, compute::BufferView<float> x, compute::BufferView<uint32_t> w, compute::BufferView<float> scales, compute::BufferView<float> logits_out, compute::BufferView<float> cand_values, compute::BufferView<uint32_t> cand_indices, compute::BufferView<uint32_t> cand_nan, compute::BufferView<uint32_t> indices, compute::BufferView<uint32_t> nan_flags, uint32_t M, uint32_t N, uint32_t K, uint32_t tile_n, bool write_logits) noexcept
+{
+    const uint32_t pack = qwen4_pack_of(_format);
+    if (tile_n == 0u || tile_n > 128u) { return err_invalid_ops("lm_head_argmax_fused tile_n outside [1,128]", "tile_n"); }
+    if (M == 0u || N == 0u || K == 0u || K % pack != 0u)
+    {
+        return err_invalid_ops("qwen4 lm_head_argmax_fused shape mismatch", "shape");
+    }
+    if (_format == Qwen4WeightFormat::q8_0 && K % 32u != 0u)
+    {
+        return err_invalid_ops("q8_0 lm_head_argmax_fused requires K % 32 == 0", "K");
+    }
+    if (_format == Qwen4WeightFormat::w4_a16 && K % _group != 0u)
+    {
+        return err_invalid_ops("w4 lm_head_argmax_fused requires K % group == 0", "K");
+    }
+    const uint64_t tiles64 = (static_cast<uint64_t>(N) + tile_n - 1u) / tile_n;
+    if (tiles64 == 0u || tiles64 > 0xFFFFFFFFull) { return err_invalid_ops("lm_head_argmax_fused tile count overflow", "tiles"); }
+    const uint32_t tiles = static_cast<uint32_t>(tiles64);
+    if (x.size() < static_cast<uint64_t>(M) * K || w.size() < static_cast<uint64_t>(N) * K / pack ||
+        cand_values.size() < static_cast<uint64_t>(M) * tiles ||
+        cand_indices.size() < static_cast<uint64_t>(M) * tiles ||
+        cand_nan.size() < static_cast<uint64_t>(M) * tiles || indices.size() < M || nan_flags.size() < M ||
+        (write_logits && logits_out.size() < static_cast<uint64_t>(M) * N))
+    {
+        return err_invalid_ops("qwen4 lm_head_argmax_fused buffer too small", "size");
+    }
+    const auto logits_view = write_logits ? logits_out : _dummy.view();
+    auto plan = qwen4_plan_thread_launch(static_cast<uint64_t>(M) * tiles * 128u, 128u);
+    if (!plan.ok()) { return plan.status; }
+    cmd << _lm_head_argmax_partial(x, w, scales, logits_view, cand_values, cand_indices, cand_nan,
+                                   M, N, K, _group, tile_n, tiles, write_logits ? 1u : 0u)
+               .dispatch(plan.value->threads_x, plan.value->threads_y);
+    auto finish_plan = qwen4_plan_thread_launch(static_cast<uint64_t>(M) * 32u, 32u);
+    if (!finish_plan.ok()) { return finish_plan.status; }
+    cmd << _lm_head_argmax_finish(cand_values, cand_indices, cand_nan, indices, nan_flags, M, tiles)
+               .dispatch(finish_plan.value->threads_x, finish_plan.value->threads_y);
     return Status::success();
 }
 

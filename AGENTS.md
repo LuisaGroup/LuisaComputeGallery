@@ -347,7 +347,29 @@ lc_cuda_backend was on, so configuring a CPU-only fallback build
 (--lc_fallback_backend=true --lc_cuda_backend=false) failed with "unknown
 target(lc-vulkan-swapchain)". It is currently applied.
 
-Two operating limits of the native Tile route remain: (1) on Windows its
+luisa-vk-dstorage-xlib-unity.patch keeps Xlib's Status/None macros
+undefined after src/backends/vk/dstorage.cpp instead of restoring them with
+#pragma pop_macro. On Linux dstorage.cpp loads <X11/Xlib.h> before masking the
+macros; restoring them at the end of the file leaked None into the next
+translation unit in xmake's default unity build, where native_raster_shader.cpp
+then failed to compile CullMode::None ("expected unqualified-id before numeric
+constant"). It is currently applied.
+
+luisa-vk-spirv-composed-bitfield-scheduling.patch fixes the native XIR->SPIR-V
+use-before-definition regression exposed by commit 9cd694672. The new dynamic
+unsigned shift/mask fold could suppress a shift while the older signed-decode
+fold suppressed its and/xor/cast consumer but still used that shift as the
+extract base. The scheduler now materializes the shift whenever its direct
+consumer is swallowed by the older fold. A validator-backed regression covers
+the composed dynamic-offset shape at opt levels 0 and 2 and pins the emitted
+shift-to-signed-extract dataflow. Disabling only the new guard restores the
+fatal scheduling error; with the fix, test_spirv_bitfield_peepholes passes 85
+assertions in 5 tests. Strict native-XIR Qwen4 Vulkan suites pass: DSL 7028,
+weights 792, offload E2E 323, MTP 402, buffer manager 692 and N-gram/PLE 313.
+Real Vulkan BF16/Q8 baseline/MTP also passes golden and MTP parity, with exact
+CUDA/DX/VK token and text identity in every format/mode. It is currently applied.
+
+Two operating limits of the native Tile route remain:
 temporary directory still needs an ASCII path or an ASCII short-path alias;
 (2) the toolkit rejects FP8 Tile types in PARTIAL (masked) tile loads below
 sm_90 ("the '__nv_fp8_e5m2' and '__nv_fp8_e4m3' types are not supported in tile

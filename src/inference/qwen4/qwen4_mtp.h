@@ -88,6 +88,7 @@
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/device.h>
+#include <luisa/runtime/event.h>
 #include <luisa/runtime/stream.h>
 
 #include "inference/qwen4/qwen4_backend_ops.h"
@@ -217,6 +218,10 @@ struct Qwen4MtpRoundResult {
     double draft_ms{0.0};
     double verify_ms{0.0};
     double rollback_ms{0.0};
+ // Exact LM-head result D2H bytes for this round's K draft steps. Greedy
+ // drafts report 8*K (token_id + nan_flag); stochastic/override drafts report
+ // K*vocab*sizeof(float). Router and target-verify traffic are excluded.
+ uint64_t draft_result_download_bytes{0};
 };
 
 // Deterministic test hook (forced rejection / boundary testing): invoked once
@@ -261,6 +266,12 @@ public:
     // distribution (final HC mixer + shared untied lm_head). Records into an
     // internal command list and synchronizes before returning.
     [[nodiscard]] Status step_draft(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>& out_logits) noexcept;
+    // PR-10B greedy draft step: identical pipeline but the final LM head runs
+    // the fused checked argmax and only the 8-byte (token_id, nan_flag) result
+    // is downloaded (no full-vocabulary logits D2H). out_result must not carry
+    // a NaN flag; a nonzero flag returns invalid_argument (never fabricates a
+    // token).
+    [[nodiscard]] Status step_draft_greedy(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, Qwen4GreedyResult& out_result) noexcept;
     // Teacher-forced replay step: identical trunk/QSA/MoE pipeline but skips
     // the final HC mixer, the LM head and the logits download, and records no
     // out-hidden copy. Used by the executor to rebuild the draft QSA cache
@@ -280,14 +291,20 @@ public:
     // accounted by the allocator, mirroring the trunk's
     // vram_qsa_kv_committed separation.
     [[nodiscard]] uint64_t vram_bytes() const noexcept { return _vram_bytes; }
+    // PR-7A: cumulative compact router-index D2H downloads of the draft (R1
+    // must leave this at zero).
+    [[nodiscard]] uint64_t router_download_count() const noexcept { return _router_download_count; }
     [[nodiscard]] Qwen4QsaCache &qsa_cache() noexcept { return *_qsa_cache; }
     [[nodiscard]] const Qwen4QsaCache &qsa_cache() const noexcept { return *_qsa_cache; }
 
 private:
     Qwen4MtpDraft() noexcept = default;
 
-    [[nodiscard]] Status _step(compute::CommandList& cmd, uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>* out_logits) noexcept;
+    [[nodiscard]] Status _step(compute::CommandList& cmd, uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>* out_logits, Qwen4GreedyResult* out_greedy = nullptr) noexcept;
     [[nodiscard]] Status _hc_pre_mix(compute::CommandList& cmd, Qwen4TensorRole norm_role, Qwen4TensorRole down_role, Qwen4TensorRole up_role, Qwen4TensorRole inject_role) noexcept;
+    // PR-5A: fused single-row HC pre-mix / final mixer via the fused kernels
+    // (inject == nullptr selects the no-inject final-mixer form).
+    [[nodiscard]] Status _hc_pre_mix_run(compute::CommandList& cmd, compute::BufferView<float> X, const Qwen4PersistentTensor& norm, const Qwen4PersistentTensor& down, const Qwen4PersistentTensor& up, const Qwen4PersistentTensor* inject, compute::BufferView<float> block_in_out, compute::BufferView<float> inj_out) noexcept;
     [[nodiscard]] Status _qsa_block(compute::CommandList &cmd, uint32_t pos) noexcept;
     [[nodiscard]] Status _moe_block(compute::CommandList &cmd) noexcept;
     // packed_gemv for the single-row (M == 1) draft projections.
@@ -296,6 +313,8 @@ private:
     // value ref_qwen4_mtp_hidden_norm() takes, so host and device agree.
     [[nodiscard]] Status                     _hidden_norm(compute::CommandList& cmd, compute::BufferView<float> hidden_in_sw, const Qwen4PersistentTensor& w) noexcept;
     [[nodiscard]] Status                     _project(compute::CommandList& cmd, compute::BufferView<float> x, const Qwen4PersistentTensor& w, compute::BufferView<float> y, uint32_t N, uint32_t K) noexcept;
+    // PR-4B: single-row projection + HC inject epilogue (packed_gemv_hc_inject).
+    [[nodiscard]] Status                     _project_hc_inject(compute::CommandList& cmd, compute::BufferView<float> x, const Qwen4PersistentTensor& w, compute::BufferView<float> inj, compute::BufferView<float> X_inout, uint32_t N, uint32_t K, uint32_t C) noexcept;
     [[nodiscard]] Status _need(Qwen4TensorRole role, const Qwen4PersistentTensor *&out) const noexcept;
     [[nodiscard]] compute::BufferView<float> _scales_or_dummy(
         const Qwen4PersistentTensor& t
@@ -331,6 +350,14 @@ private:
     compute::Buffer<float> _block_out_buf{};   // [1, H] block output (F/A/Q/M)
     compute::Buffer<float> _hc_inj_buf{};      // [1, C] HC inject gates (F/A/Q/M)
     compute::Buffer<float> _logits_dev{};      // [1, vocab] draft logits
+    // PR-10B: fused greedy draft LM-head scratch (one tile per 64 logits) and
+    // the 8-byte (token_id, nan_flag) result buffers.
+    compute::Buffer<float> _greedy_cand_v{};
+    compute::Buffer<uint32_t> _greedy_cand_i{};
+    compute::Buffer<uint32_t> _greedy_cand_n{};
+    compute::Buffer<uint32_t> _greedy_id_dev{};
+    compute::Buffer<uint32_t> _greedy_nan_dev{};
+    uint32_t _greedy_cand_tiles{0u};
     compute::Buffer<float> _scratch_arena{};   // ONE arena for all transients below
     // Phase F (FC input prep).
     compute::BufferView<uint32_t> _tok_dev{};   // [1]
@@ -378,7 +405,13 @@ private:
     compute::BufferView<float> _moe_act_scratch{};    // [K, I]
     compute::BufferView<uint32_t> _wave_token_perm_dev{}; // [K]
     compute::BufferView<uint32_t> _wave_slot_ids_dev{};   // [K]
+    // PR-6A grouped MoE scratch (aliased into stage M2, C10).
+    compute::BufferView<float> _moe_grouped_act{};        // [K, I]
+    compute::BufferView<uint32_t> _wave_ids_dev{};        // [K]
 
+    // PR-7B router copy event (R2 only) + cumulative router download count.
+    compute::Event _router_copy_event{};
+    uint64_t _router_download_count{0};
     // ---- host staging (outlives every queued command) --------------------------
     uint32_t _host_token{0};
     luisa::vector<uint32_t> _host_router_indices; // [K]
@@ -390,6 +423,7 @@ private:
     luisa::vector<uint32_t> _host_expert_counts;   // [E]
     luisa::vector<uint32_t> _host_unique_experts;  // capacity E
     luisa::vector<uint32_t> _host_expert_offset;   // capacity E (per wave)
+    luisa::vector<uint32_t> _host_wave_ids;        // capacity K (grouped wave filter)
 
     uint64_t _vram_bytes{0};
 };
@@ -473,6 +507,7 @@ private:
 
     // ---- host staging ------------------------------------------------------------
     luisa::vector<uint32_t> _draft_tokens;      // [K]
+    Qwen4GreedyResult _draft_greedy_result{};   // PR-10B greedy draft step result
     luisa::vector<uint32_t> _verify_tokens;     // [K+1]
     luisa::vector<float> _draft_step_logits;    // [vocab] (current step)
     luisa::vector<float> _host_draft_logits;    // [K, vocab]

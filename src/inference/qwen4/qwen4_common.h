@@ -231,6 +231,16 @@ struct Qwen4PleHashParams {
 // ---------------------------------------------------------------------------
 // Engine configuration.
 // ---------------------------------------------------------------------------
+// PR-9A: one hot-expert pin request (pinned at schedule time, always uploaded
+// and never evicted). layer == kQwen4GlobalLayer with is_mtp selects the MTP
+// group.
+struct Qwen4ExpertPin
+{
+    uint32_t layer{0u};
+    bool     is_mtp{false};
+    uint32_t expert_id{0u};
+};
+
 struct Qwen4WeightConfig {
     Qwen4WeightFormat format{Qwen4WeightFormat::bf16};
     // Hard total GPU budget covering persistent arenas + resident expert
@@ -267,11 +277,38 @@ struct Qwen4WeightConfig {
     // this to retaining every decoded expert blob. Sanity-capped at 1 TiB in
     // validate() (rejects corrupt configs, never a runtime limit).
     uint64_t host_cache_bytes{256ull * 1024ull * 1024ull};
-    // W5: when false (default for CLI/engine runs), schedule() reserves the
-    // preallocated offload budget but skips the eager materialize+map+upload
-    // of unpinned preallocated Offload units; they load on first touch.
-    // Persistent and pinned buffers always upload at create.
-    bool prefetch_on_create{false};
+// W5: when false (default for CLI/engine runs), schedule() reserves the
+ // preallocated offload budget but skips the eager materialize+map+upload
+ // of unpinned preallocated Offload units; they load on first touch.
+ // Persistent and pinned buffers always upload at create.
+ bool prefetch_on_create{false};
+ // PR-2: explicit opt-in for lossy cross-format requantization of a Q8_0
+ // source checkpoint into a non-Q8 destination (e.g. --weight-format w4_a16).
+ // Default false: a Q8_0 source to a non-Q8 destination fails closed. Non-Q8
+ // sources (BF16/F32) are unaffected by this flag.
+bool allow_lossy_requant{false};
+    // PR-9A: balanced_groups planner policy (Qwen4 always enables it; group_id
+    // is the layer, MTP is its own group) plus the dynamic reserve fraction
+    // and hot-expert pins loaded from an expert profile.
+    float dynamic_resident_ratio{0.0f};
+    // PR-9B: bounded parallel factory production (0 = serial, no cap).
+    uint64_t factory_inflight_bytes_limit{0u};
+    // PR-9C: optional packed-content host cache bytes (0 = disabled). When
+    // enabled, materialized factory payloads are released after upload.
+    uint64_t host_content_cache_bytes{0u};
+    // PR-9A: hot-expert pins (from an expert profile) selected at schedule
+    // time; layer == kQwen4GlobalLayer&&is_mtp selects the MTP channel.
+    luisa::vector<Qwen4ExpertPin> pinned_experts;
+    // PR-9A: canonical profile hit table (trunk layers then optional MTP
+    // layer; same order as Qwen4ExpertProfile::hits). When non-empty the store
+    // sizes and applies the hot pin prefix itself (plan_hot_expert_pins).
+    luisa::vector<uint64_t> profile_hits;
+    // PR-9A: profile-guided mode (balanced preallocation + reserve + one
+    // maximum wave). When true and dynamic_resident_ratio is 0, the planner
+    // uses the documented default of 0.25.
+    bool profile_guided_residency{false};
+    // PR-10A: opt-in dedicated upload stream + readiness events.
+    bool enable_async_prefetch{false};
     [[nodiscard]] Status validate() const noexcept;
 };
 

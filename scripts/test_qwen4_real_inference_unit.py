@@ -69,7 +69,9 @@ def fake_log(*, backend="dx", weights="q8_0", ple="q8_0", kernel="dsl",
              accept_rate=50.0, tokens_per_round=2.5, full_accept=1,
              rollback_rounds=5, include_mtp_line=None, include_mtp_timing=True,
              generated_tokens=None, generated_ms=1000.0, tok_s=None,
-             startup_ms=1234.5, jit_ms=42.0, drop=()):
+             startup_ms=1234.5, jit_ms=42.0, drop=(),
+             include_memory_host=True, offload_retained=512.0,
+             offload_logical_pool=43520.0):
     """One synthetic log in the exact shape the real CLI prints."""
     tokens = GOLDEN_TOKENS if tokens is None else list(tokens)
     n = len(tokens) if generated_tokens is None else generated_tokens
@@ -103,6 +105,10 @@ def fake_log(*, backend="dx", weights="q8_0", ple="q8_0", kernel="dsl",
         f"memory: vram_total=1250.0 MiB (persistent=900.0 offload_resident=200.0 "
         f"qsa_kv=10.0 gdn=5.0 ple=7.5 act=100.0 mtp_state={mtp_state:.1f}) "
         f"host_table=50.0 MiB")
+    if include_memory_host:
+        parts.append(
+            f"memory_host: offload_retained={offload_retained:.1f} MiB "
+            f"offload_logical_pool={offload_logical_pool:.1f} MiB")
     kept = [line for line in parts
             if not any(marker in line for marker in drop)]
     return "\n".join(kept) + "\n"
@@ -427,6 +433,23 @@ class BaselineValidationTests(unittest.TestCase):
             fake_log().replace("vram_total=1250.0", "vram_total=nan"))
         self.assertFalse(by_name["memory_stats"]["ok"])
 
+    def test_memory_host_line_must_be_finite_and_nonnegative(self):
+        _, _, by_name = validate(fake_log())
+        self.assertTrue(by_name["memory_stats"]["ok"], by_name["memory_stats"]["detail"])
+        # Absent line (older captures) stays accepted.
+        _, _, by_name = validate(fake_log(include_memory_host=False))
+        self.assertTrue(by_name["memory_stats"]["ok"], by_name["memory_stats"]["detail"])
+        _, _, by_name = validate(
+            fake_log().replace("offload_retained=512.0", "offload_retained=-1.0"))
+        self.assertFalse(by_name["memory_stats"]["ok"])
+        _, _, by_name = validate(
+            fake_log().replace("offload_logical_pool=43520.0",
+                               "offload_logical_pool=nan"))
+        self.assertFalse(by_name["memory_stats"]["ok"])
+        # A host-retained value larger than the virtual pool is suspicious only
+        # if negative/non-finite; the gauge is independent of the pool size, so
+        # no cross-field ordering is enforced here.
+
     def test_baseline_with_mtp_state_fails_rule3_isolation(self):
         _, _, by_name = validate(fake_log(mtp_state=12.0))
         self.assertFalse(by_name["memory_stats"]["ok"])
@@ -624,6 +647,8 @@ class GoldenTests(unittest.TestCase):
             "golden": {"tokens": list(GOLDEN_TOKENS)},
         }
 
+    @unittest.skipUnless((drv.REPO_ROOT / drv.GOLDEN_RELATIVE).is_file(),
+                         "the checked-in .kimix_cache golden is not present")
     def test_the_checked_in_golden_is_accepted(self):
         golden = drv.load_golden(drv.REPO_ROOT / drv.GOLDEN_RELATIVE)
         self.assertEqual(golden["tokens"], list(GOLDEN_TOKENS))

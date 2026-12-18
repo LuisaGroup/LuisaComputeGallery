@@ -6,6 +6,8 @@
 #include <cstring>
 #include <utility>
 
+#include <luisa/core/platform.h>
+
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -80,7 +82,10 @@ struct MappedFile {
     // delete the path while a reader is open on it. FILE_SHARE_READ alone makes that
     // rewrite fail with a sharing violation and would silently leave the reader on
     // stale bytes.
-    const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    // Do not pass FILE_FLAG_SEQUENTIAL_SCAN: MoE expert reads are random across
+    // the whole checkpoint, and the sequential hint makes the cache manager
+    // discard pages behind the cursor and issue wasted read-ahead.
+    const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) { return out; }
     LARGE_INTEGER file_size{};
     if (!::GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0)
@@ -466,6 +471,13 @@ void GgufReaderDeleter::operator()(GgufReader *reader) const noexcept { delete r
 
 GgufReader::~GgufReader() noexcept
 {
+    // Destroy the concurrent reader first so every cloned handle is closed
+    // before the primary file handle, preserving immediate delete/rewrite.
+    if (_concurrent_reader != nullptr)
+    {
+        luisa::platform::concurrent_file_reader_destroy(_concurrent_reader);
+        _concurrent_reader = nullptr;
+    }
     // Unmap first: the view must be released before the mapping object and the
     // file handle it was created from.
 #ifdef _WIN32
@@ -487,6 +499,19 @@ GgufReader::~GgufReader() noexcept
         return Status::error(StatusCode::io_error, "GGUF payload read out of bounds", "file");
     }
     if (out.empty()) { return Status::success(); }
+    // On Windows, multi-page reads bypass MapViewOfFile to avoid per-4 KiB
+    // working-set page faults and Process Working Set Lock contention across
+    // parallel fibers (tiny reads < 4 KiB stay zero-syscall on _mapped).
+    constexpr size_t kConcurrentPositionalReadMinBytes = 4096u;
+    if (_concurrent_reader != nullptr && out.size() >= kConcurrentPositionalReadMinBytes)
+    {
+        if (!luisa::platform::concurrent_file_reader_read(
+                _concurrent_reader, offset, out.data(), out.size()))
+        {
+            return Status::error(StatusCode::io_error, "GGUF positional payload read failed", "file");
+        }
+        return Status::success();
+    }
     // Mapped reader: a bounds-checked copy out of the read-only view. There is no
     // file-position state, so concurrent payload reads are safe.
     if (_mapped != nullptr)
@@ -540,6 +565,17 @@ GgufReader::open(const luisa::filesystem::path& path, bool use_mmap)
             reader->_posix_fd = mapped.fd;
             reader->_posix_map_size = mapped.map_size;
 #endif
+            if (luisa::platform::prefers_concurrent_positional_read())
+            {
+#ifdef _WIN32
+                void *native_handle = reader->_win_file;
+#else
+                void *native_handle = reinterpret_cast<void *>(
+                    static_cast<intptr_t>(reader->_posix_fd));
+#endif
+                reader->_concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+                    native_handle, luisa::platform::ConcurrentFileReadHint::Default, 0u);
+            }
         }
     }
     std::FILE *file = nullptr;

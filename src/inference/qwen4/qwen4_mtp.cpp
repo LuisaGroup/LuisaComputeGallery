@@ -268,6 +268,30 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine& engine) noexcept
     track(alloc_f(draft->_logits_dev, g.vocab_size));
     track(alloc_f(draft->_dummy_f32, 1u));
     if (!s.ok()) { return R::failure(std::move(s)); }
+    // PR-10B: fused greedy draft LM-head buffers (one candidate per 64-logit
+    // tile + the 8-byte result). Allocated once here; the cached-draft greedy
+    // step always uses them.
+    {
+        constexpr uint32_t kTileN = 64u;
+        const uint32_t tiles = static_cast<uint32_t>((static_cast<uint64_t>(g.vocab_size) + kTileN - 1u) / kTileN);
+        if (tiles == 0u || tiles > 0xFFFFFFFFull)
+        {
+            return R::failure(err_internal("vocab too large for the greedy draft candidate buffers", "mtp_greedy"));
+        }
+        draft->_greedy_cand_tiles = tiles;
+        draft->_greedy_cand_v = engine.device().create_buffer<float>(static_cast<size_t>(tiles));
+        draft->_greedy_cand_i = engine.device().create_buffer<uint32_t>(static_cast<size_t>(tiles));
+        draft->_greedy_cand_n = engine.device().create_buffer<uint32_t>(static_cast<size_t>(tiles));
+        draft->_greedy_id_dev = engine.device().create_buffer<uint32_t>(1u);
+        draft->_greedy_nan_dev = engine.device().create_buffer<uint32_t>(1u);
+        if (!draft->_greedy_cand_v || !draft->_greedy_cand_i || !draft->_greedy_cand_n ||
+            !draft->_greedy_id_dev || !draft->_greedy_nan_dev)
+        {
+            return R::failure(Status::error(StatusCode::out_of_memory,
+                                            "MTP draft greedy buffer allocation failed", "mtp_greedy"));
+        }
+        bytes += (static_cast<uint64_t>(tiles) * 3u + 2u) * sizeof(uint32_t);
+    }
 
     // ---- ONE arena for every phase-disjoint transient activation -----------
     // 64-float (256-byte) aligned slots. Mutually exclusive phases (F, A, Q, M)
@@ -326,22 +350,31 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine& engine) noexcept
     const auto slot_router_weights = slot(cursor, K);
     const auto slot_shared_out = slot(cursor, H);
     const auto slot_shared_gate_logit = slot(cursor, 1u);
-    // Phase M stage M1 / stage M2 share one base.
-    const uint64_t m_stage_base = (cursor + 63u) & ~static_cast<uint64_t>(63u);
-    uint64_t m1_end = m_stage_base;
+    // PR-6A: the grouped MoE kernels read the router ids from device across the
+    // whole wave loop, so the [K] indices live in the persistent M part.
+    const auto slot_router_indices = slot(cursor, K);
+    const uint64_t m_stage_base2 = (cursor + 63u) & ~static_cast<uint64_t>(63u);
+    uint64_t m1_end = m_stage_base2;
     const auto slot_router_logits = slot(m1_end, E);
-    const auto slot_router_indices = slot(m1_end, K);
     const auto slot_shared_gate = slot(m1_end, Is);
     const auto slot_shared_up = slot(m1_end, Is);
     const auto slot_shared_act = slot(m1_end, Is);
-    uint64_t m2_end = m_stage_base;
+    uint64_t m2_end = m_stage_base2;
     const auto slot_x_grouped = slot(m2_end, static_cast<uint64_t>(K) * H);
     const auto slot_y_grouped = slot(m2_end, static_cast<uint64_t>(K) * H);
     const auto slot_slot_outs = slot(m2_end, static_cast<uint64_t>(K) * H);
-    const auto slot_gate_up = slot(m2_end, static_cast<uint64_t>(K) * 2ull * I);
-    const auto slot_act = slot(m2_end, static_cast<uint64_t>(K) * I);
     const auto slot_token_perm = slot(m2_end, K);
     const auto slot_slot_ids = slot(m2_end, K);
+    const auto slot_wave_ids = slot(m2_end, K);
+    const uint64_t m2_scratch_mark = (m2_end + 63u) & ~static_cast<uint64_t>(63u);
+    uint64_t m2_scratch_end = m2_scratch_mark;
+    const auto slot_gate_up = slot(m2_scratch_end, static_cast<uint64_t>(K) * 2ull * I);
+    const auto slot_act = slot(m2_scratch_end, static_cast<uint64_t>(K) * I);
+    const uint64_t m2_legacy_end = m2_scratch_end;
+    m2_scratch_end = m2_scratch_mark;
+    const auto slot_grouped_act = slot(m2_scratch_end, static_cast<uint64_t>(K) * I);
+    const uint64_t m2_grouped_end = m2_scratch_end;
+    m2_end = std::max(m2_end, std::max(m2_legacy_end, m2_grouped_end));
     arena_size = std::max(arena_size, std::max(m1_end, m2_end));
 
     track(alloc_f(draft->_scratch_arena, arena_size));
@@ -392,13 +425,31 @@ Result<Qwen4MtpDraft::Ptr> Qwen4MtpDraft::create(Qwen4Engine& engine) noexcept
     draft->_moe_act_scratch = fview(slot_act, static_cast<uint64_t>(K) * I);
     draft->_wave_token_perm_dev = fview(slot_token_perm, K).as<uint32_t>();
     draft->_wave_slot_ids_dev = fview(slot_slot_ids, K).as<uint32_t>();
+    draft->_moe_grouped_act = fview(slot_grouped_act, static_cast<uint64_t>(K) * I);
+    draft->_wave_ids_dev = fview(slot_wave_ids, K).as<uint32_t>();
 
-    luisa::vector_resize(draft->_host_router_indices, K);
-    draft->_host_wave_token_perm.reserve(K);
-    draft->_host_wave_slot_ids.reserve(K);
-    luisa::vector_resize(draft->_host_expert_counts, E);
-    draft->_host_unique_experts.reserve(E);
-    draft->_host_expert_offset.reserve(E);
+    // PR-7A: R1 (grouped MoE + disable_offload) consumes router IDs directly
+    // on device and needs NO host routing-staging allocation. The host vectors
+    // exist only for the R2 dynamic-offload path (and for the legacy fallback
+    // when grouped MoE is unavailable), so an R1 engine reports zero active
+    // host routing-staging bytes.
+    const bool r1_only = engine.grouped_moe_supported() && engine.grouped_moe_r1();
+    if (!r1_only)
+    {
+        luisa::vector_resize(draft->_host_router_indices, K);
+        draft->_host_wave_token_perm.reserve(K);
+        draft->_host_wave_slot_ids.reserve(K);
+        luisa::vector_resize(draft->_host_expert_counts, E);
+        draft->_host_unique_experts.reserve(E);
+        draft->_host_expert_offset.reserve(E);
+        draft->_host_wave_ids.reserve(K);
+    }
+    // PR-7B: per-draft router copy event (R2 only; an R1-only draft never
+    // records a router D2H and creates no event).
+    if (!r1_only)
+    {
+        draft->_router_copy_event = engine.device().create_event();
+    }
 
     // Rule 5 accounting: only the PHYSICAL backing buffers are counted (the
     // BufferViews above alias _scratch_arena, so they add zero bytes), plus the
@@ -478,8 +529,16 @@ Status Qwen4MtpDraft::_hidden_norm(compute::CommandList& cmd, compute::BufferVie
 
 Status Qwen4MtpDraft::_project(compute::CommandList& cmd, compute::BufferView<float> x, const Qwen4PersistentTensor& w, compute::BufferView<float> y, uint32_t N, uint32_t K) noexcept
 {
-    // Every draft projection is single-row (M == 1): packed_gemv.
-    return _ops->packed_gemv(cmd, x, w.data, _scales_or_dummy(w), y, 1u, N, K);
+// Every draft projection is single-row (M == 1): packed_gemv.
+ return _ops->packed_gemv(cmd, x, w.data, _scales_or_dummy(w), y, 1u, N, K);
+}
+
+Status Qwen4MtpDraft::_project_hc_inject(compute::CommandList& cmd, compute::BufferView<float> x, const Qwen4PersistentTensor& w, compute::BufferView<float> inj, compute::BufferView<float> X_inout, uint32_t N, uint32_t K, uint32_t C) noexcept
+{
+ // PR-4B: single-row projection + attention HC residual epilogue (the
+ // standalone attention hc_post_inject for the MTP draft is folded away).
+ // block_out is not required by the MTP draft.
+ return _ops->packed_gemv_hc_inject(cmd, x, w.data, _scales_or_dummy(w), inj, X_inout, compute::BufferView<float>{}, 1u, N, K, C, /*write_block_out=*/false);
 }
 
 Status Qwen4MtpDraft::step_draft(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>& out_logits) noexcept
@@ -492,6 +551,11 @@ Status Qwen4MtpDraft::step_draft(uint32_t token_id, compute::BufferView<float> h
     compute::CommandList cmd{};
     if (auto s = _step(cmd, token_id, hidden_in_sw, pos, out_hidden_sw, &out_logits); !s.ok())
     {
+        // PR-7A failure paths drain submitted work and never discard a
+        // non-empty unsubmitted command list silently: commit the commands
+        // recorded so far, then drain the stream.
+        if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
+        _engine->stream() << compute::synchronize();
         return s;
     }
     if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
@@ -499,16 +563,52 @@ Status Qwen4MtpDraft::step_draft(uint32_t token_id, compute::BufferView<float> h
     return Status::success();
 }
 
+Status Qwen4MtpDraft::step_draft_greedy(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, Qwen4GreedyResult& out_result) noexcept
+{
+    const uint32_t SW = _engine->geometry().stream_width();
+    if (!out_hidden_sw || out_hidden_sw.size() < SW)
+    {
+        return err_invalid("step_draft_greedy requires a [1, C*H] out-hidden destination", "out_hidden_sw");
+    }
+    compute::CommandList cmd{};
+    Qwen4GreedyResult result{};
+    if (auto s = _step(cmd, token_id, hidden_in_sw, pos, out_hidden_sw, nullptr, &result); !s.ok())
+    {
+        if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
+        _engine->stream() << compute::synchronize();
+        return s;
+    }
+    if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
+    // PR-10B: only the 8-byte checked (token_id, nan_flag) result is downloaded.
+    uint32_t host_id = 0u, host_nan = 0u;
+    _engine->stream() << _greedy_id_dev.view().copy_to(luisa::span<uint32_t>{&host_id, 1u})
+                      << _greedy_nan_dev.view().copy_to(luisa::span<uint32_t>{&host_nan, 1u})
+                      << compute::synchronize();
+    result.token_id = host_id;
+    result.nan_flag = host_nan;
+    if (result.nan_flag != 0u)
+    {
+        return err_invalid("greedy draft LM head produced NaN logits", "greedy_nan");
+    }
+    out_result = result;
+    return Status::success();
+}
+
 Status Qwen4MtpDraft::step_replay(uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos) noexcept
 {
     compute::CommandList cmd{};
-    if (auto s = _step(cmd, token_id, hidden_in_sw, pos, {}, nullptr); !s.ok()) { return s; }
+    if (auto s = _step(cmd, token_id, hidden_in_sw, pos, {}, nullptr); !s.ok())
+    {
+        if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
+        _engine->stream() << compute::synchronize();
+        return s;
+    }
     if (!cmd.empty()) { _engine->stream() << cmd.commit(); }
     _engine->stream() << compute::synchronize();
     return Status::success();
 }
 
-Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>* out_logits) noexcept
+Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, compute::BufferView<float> hidden_in_sw, uint32_t pos, compute::BufferView<float> out_hidden_sw, luisa::vector<float>* out_logits, Qwen4GreedyResult* out_greedy) noexcept
 {
     auto &engine = *_engine;
     auto &stream = engine.stream();
@@ -628,24 +728,18 @@ Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, comput
         return s;
     }
     if (auto s = _qsa_block(cmd, pos); !s.ok()) { return s; }
-    if (auto s = _ops->hc_post_inject(cmd, _x_mtp_buf.view(), _block_out_buf.view(), _hc_inj_buf.view(), 1u, C, H);
-        !s.ok())
-    {
-        return s;
-    }
+    // PR-4B: the MTP attention HC residual is injected inside _qsa_block's
+    // o_proj epilogue (packed_gemv_hc_inject), so no standalone hc_post_inject.
 
-    // ---- (8) MTP MoE HC pre-mix -> router + shared + routed waves -> inject ---
-    if (auto s = _hc_pre_mix(cmd, Qwen4TensorRole::mtp_moe_hc_norm, Qwen4TensorRole::mtp_moe_hc_down, Qwen4TensorRole::mtp_moe_hc_up, Qwen4TensorRole::mtp_moe_hc_inject);
-        !s.ok())
-    {
-        return s;
-    }
-    if (auto s = _moe_block(cmd); !s.ok()) { return s; }
-    if (auto s = _ops->hc_post_inject(cmd, _x_mtp_buf.view(), _block_out_buf.view(), _hc_inj_buf.view(), 1u, C, H);
-        !s.ok())
-    {
-        return s;
-    }
+// ---- (8) MTP MoE HC pre-mix -> router + shared + routed waves -> reduce+inject
+      if (auto s = _hc_pre_mix(cmd, Qwen4TensorRole::mtp_moe_hc_norm, Qwen4TensorRole::mtp_moe_hc_down, Qwen4TensorRole::mtp_moe_hc_up, Qwen4TensorRole::mtp_moe_hc_inject);
+          !s.ok())
+      {
+          return s;
+      }
+      if (auto s = _moe_block(cmd); !s.ok()) { return s; }
+      // PR-4B: the MoE HC injection is folded into _moe_block's final
+      // moe_reduce_inject_fused, so no standalone hc_post_inject here.
 
     // ---- (9) export X_mtp for the next draft step -----------------------------
     if (out_hidden_sw)
@@ -654,7 +748,7 @@ Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, comput
     }
 
     // ---- (10) MTP final HC mixer + shared untied LM head ----------------------
-    if (out_logits != nullptr)
+    if (out_logits != nullptr || out_greedy != nullptr)
     {
         const Qwen4PersistentTensor *final_norm = nullptr;
         const Qwen4PersistentTensor *final_down = nullptr;
@@ -664,6 +758,7 @@ Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, comput
         if (auto s = _need(Qwen4TensorRole::mtp_final_hc_down, final_down); !s.ok()) { return s; }
         if (auto s = _need(Qwen4TensorRole::mtp_final_hc_up, final_up); !s.ok()) { return s; }
         if (auto s = _need(Qwen4TensorRole::lm_head, lm_head); !s.ok()) { return s; }
+        const bool greedy = out_greedy != nullptr;
         Status s = Status::success();
         QWEN4_BENCH_GPU_CALL(
             engine.bench_context(), stream, cmd, "mtp_final_lm_head", kQwen4BenchGlobalLayer,
@@ -672,44 +767,122 @@ Status Qwen4MtpDraft::_step(compute::CommandList& cmd, uint32_t token_id, comput
             mtp_gemv_bytes(*final_down, B, SW) + mtp_gemv_bytes(*final_up, SW, B) +
                 mtp_gemv_bytes(*lm_head, g.vocab_size, H),
             s, [&]() -> Status {
-                if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), final_norm->f32, _norm_x_buf, 1u, C, H, kQwen4NormEps, engine.norm_convention());
-                    !st.ok())
+                if (engine.hc_pre_mix_fused_supported())
                 {
-                    return st;
+                    if (auto st = _hc_pre_mix_run(cmd, _x_mtp_buf.view(), *final_norm, *final_down,
+                                                  *final_up, nullptr, _final_h_buf,
+                                                  compute::BufferView<float>{});
+                        !st.ok())
+                    {
+                        return st;
+                    }
                 }
-                if (auto st = _project(cmd, _norm_x_buf, *final_down, _hc_r_buf, B, SW);
-                    !st.ok())
+                else
                 {
-                    return st;
+                    if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), final_norm->f32, _norm_x_buf, 1u, C, H, kQwen4NormEps, engine.norm_convention());
+                        !st.ok())
+                    {
+                        return st;
+                    }
+                    if (auto st = _project(cmd, _norm_x_buf, *final_down, _hc_r_buf, B, SW);
+                        !st.ok())
+                    {
+                        return st;
+                    }
+                    if (auto st = _ops->hc_silu_scale(cmd, _hc_r_buf, _hc_r_buf, 1u, B, C);
+                        !st.ok())
+                    {
+                        return st;
+                    }
+                    if (auto st = _project(cmd, _hc_r_buf, *final_up, _hc_up_buf, SW, B);
+                        !st.ok())
+                    {
+                        return st;
+                    }
+                    if (auto st = _ops->hc_gate_mix_avg(cmd, _norm_x_buf, _hc_up_buf, _final_h_buf, 1u, C, H);
+                        !st.ok())
+                    {
+                        return st;
+                    }
                 }
-                if (auto st = _ops->hc_silu_scale(cmd, _hc_r_buf, _hc_r_buf, 1u, B, C);
-                    !st.ok())
+                if (greedy)
                 {
-                    return st;
-                }
-                if (auto st = _project(cmd, _hc_r_buf, *final_up, _hc_up_buf, SW, B);
-                    !st.ok())
-                {
-                    return st;
-                }
-                if (auto st = _ops->hc_gate_mix_avg(cmd, _norm_x_buf, _hc_up_buf, _final_h_buf, 1u, C, H);
-                    !st.ok())
-                {
-                    return st;
+                    // PR-10B: fused checked LM-head argmax (8-byte result, no
+                    // full logits buffer or D2H).
+                    constexpr uint32_t kTileN = 64u;
+                    const auto cand = static_cast<size_t>(_greedy_cand_tiles);
+                    if (!_greedy_cand_v || !_greedy_cand_i || !_greedy_cand_n ||
+                        !_greedy_id_dev || !_greedy_nan_dev)
+                    {
+                        return err_internal("greedy draft buffers missing", "mtp_greedy");
+                    }
+                    return _ops->lm_head_argmax_fused(
+                        cmd, _final_h_buf, lm_head->data, _scales_or_dummy(*lm_head),
+                        compute::BufferView<float>{},
+                        _greedy_cand_v.view(0, cand), _greedy_cand_i.view(0, cand),
+                        _greedy_cand_n.view(0, cand), _greedy_id_dev.view(0, 1u),
+                        _greedy_nan_dev.view(0, 1u), 1u, g.vocab_size, H, kTileN, false);
                 }
                 return _project(cmd, _final_h_buf, *lm_head, _logits_dev.view(), g.vocab_size, H);
             }()
         );
         if (!s.ok()) { return s; }
-        luisa::vector_resize(*out_logits, g.vocab_size);
-        cmd << _logits_dev.view().copy_to(
-            luisa::span<float>{ out_logits->data(), g.vocab_size }
-        );
+        if (!greedy)
+        {
+            luisa::vector_resize(*out_logits, g.vocab_size);
+            cmd << _logits_dev.view().copy_to(
+                luisa::span<float>{ out_logits->data(), g.vocab_size }
+            );
+        }
     }
 
     // ---- (11) commit the draft QSA bookkeeping (AFTER every cache read) -------
     if (auto s = _qsa_cache->advance(1u); !s.ok()) { return s; }
     return Status::success();
+}
+
+Status Qwen4MtpDraft::_hc_pre_mix_run(compute::CommandList& cmd, compute::BufferView<float> X, const Qwen4PersistentTensor& norm, const Qwen4PersistentTensor& down, const Qwen4PersistentTensor& up, const Qwen4PersistentTensor* inject, compute::BufferView<float> block_in_out, compute::BufferView<float> inj_out) noexcept
+{
+    auto &engine = *_engine;
+    const auto &g = engine.geometry();
+    const uint32_t SW = g.stream_width();
+    const uint32_t H = g.hidden_size;
+    const uint32_t C = g.hc_streams;
+    const uint32_t B = g.hc_bottleneck;
+    if (!engine.hc_pre_mix_fused_supported())
+    {
+        return err_invalid("fused MTP HC pre-mix requested for unsupported geometry", "hc_pre_mix");
+    }
+    if (engine.hc_pre_mix_two_launch())
+    {
+        if (auto st = _ops->hc_norm_down_silu(cmd, X, norm.f32, _norm_x_buf, down.data,
+                                              _scales_or_dummy(down), _hc_r_buf, 1u, C, H, B,
+                                              kQwen4NormEps, engine.norm_convention());
+            !st.ok())
+        {
+            return st;
+        }
+    }
+    else
+    {
+        if (auto st = _ops->hc_branch_rmsnorm(cmd, X, norm.f32, _norm_x_buf, 1u, C, H,
+                                              kQwen4NormEps, engine.norm_convention());
+            !st.ok())
+        {
+            return st;
+        }
+        if (auto st = _ops->hc_down_silu(cmd, _norm_x_buf, down.data, _scales_or_dummy(down),
+                                         _hc_r_buf, 1u, C, H, B);
+            !st.ok())
+        {
+            return st;
+        }
+    }
+    const auto w_inject = inject != nullptr ? inject->data : compute::BufferView<uint32_t>{};
+    const auto s_inject = inject != nullptr ? _scales_or_dummy(*inject) : compute::BufferView<float>{};
+    const auto inj_view = inject != nullptr ? inj_out : compute::BufferView<float>{};
+    return _ops->hc_up_mix_inject(cmd, _hc_r_buf, _norm_x_buf, up.data, _scales_or_dummy(up),
+                                  w_inject, s_inject, block_in_out, inj_view, 1u, C, H, B);
 }
 
 Status Qwen4MtpDraft::_hc_pre_mix(compute::CommandList& cmd, Qwen4TensorRole norm_role, Qwen4TensorRole down_role, Qwen4TensorRole up_role, Qwen4TensorRole inject_role) noexcept
@@ -728,6 +901,7 @@ Status Qwen4MtpDraft::_hc_pre_mix(compute::CommandList& cmd, Qwen4TensorRole nor
     if (auto s = _need(down_role, down); !s.ok()) { return s; }
     if (auto s = _need(up_role, up); !s.ok()) { return s; }
     if (auto s = _need(inject_role, inject); !s.ok()) { return s; }
+    const bool fused = engine.hc_pre_mix_fused_supported();
     Status s = Status::success();
     QWEN4_BENCH_GPU_CALL(
         engine.bench_context(), engine.stream(), cmd, "mtp_hc_pre_mix", kQwen4BenchGlobalLayer,
@@ -735,6 +909,11 @@ Status Qwen4MtpDraft::_hc_pre_mix(compute::CommandList& cmd, Qwen4TensorRole nor
         mtp_gemv_bytes(*down, B, SW) + mtp_gemv_bytes(*up, SW, B) +
             mtp_gemv_bytes(*inject, C, SW) + 3ull * SW * sizeof(float),
         s, [&]() -> Status {
+            if (fused)
+            {
+                return _hc_pre_mix_run(cmd, _x_mtp_buf.view(), *norm, *down, *up, inject,
+                                       _block_in_buf.view(), _hc_inj_buf.view());
+            }
             if (auto st = _ops->hc_branch_rmsnorm(cmd, _x_mtp_buf.view(), norm->f32, _norm_x_buf, 1u, C, H, kQwen4NormEps, engine.norm_convention());
                 !st.ok())
             {
@@ -828,6 +1007,16 @@ Status Qwen4MtpDraft::_qsa_block(compute::CommandList& cmd, uint32_t pos) noexce
             {
                 return st;
             }
+            if (engine.qsa_fused_ingest_supported())
+            {
+                // PR-5B fused ingest (all three cache dtypes).
+                return _ops->qsa_prepare_append(
+                    cmd, _qsa_q_gate_buf, _qsa_k_raw_buf, _qsa_v_in_buf, _qsa_idx_qk_buf,
+                    q_norm->f32, k_norm->f32, idx_q_norm->f32, _qsa_q_buf, _qsa_gate_buf,
+                    _qsa_idx_q_buf, _qsa_idx_raw_k_buf, *_qsa_cache, 0u, pos, 1u, g.qsa_q_heads,
+                    g.qsa_kv_heads, g.qsa_head_dim, g.qsa_idx_q_heads, g.qsa_idx_head_dim,
+                    g.qsa_rope_dims, kQwen4RopeTheta, kQwen4NormEps, engine.norm_convention());
+            }
             if (auto st = _ops->qsa_prepare_qkv_idx(
                     cmd, _qsa_q_gate_buf, _qsa_k_raw_buf, _qsa_idx_qk_buf,
                     q_norm->f32, k_norm->f32, idx_q_norm->f32, _qsa_q_buf,
@@ -850,6 +1039,14 @@ Status Qwen4MtpDraft::_qsa_block(compute::CommandList& cmd, uint32_t pos) noexce
         2ull * num_blocks * g.qsa_idx_q_heads * g.qsa_idx_head_dim,
         (static_cast<uint64_t>(num_blocks) * g.qsa_idx_head_dim + idx_q_dim) * sizeof(float), s,
         [&]() -> Status {
+            if (engine.qsa_fused_ingest_supported())
+            {
+                return _ops->qsa_idx_ingest_select(
+                    cmd, _qsa_idx_q_buf, _qsa_idx_raw_k_buf, *_qsa_cache, 0u, idx_k_norm->f32,
+                    _qsa_scores_scratch, _qsa_selected_buf, 1u, pos, num_blocks, g.qsa_block_size,
+                    g.qsa_top_k_blocks, g.qsa_idx_q_heads, g.qsa_idx_head_dim, g.qsa_rope_dims,
+                    kQwen4RopeTheta, kQwen4NormEps, engine.norm_convention(), _qsa_row_stride);
+            }
             if (auto st = _ops->qsa_idx_compress_groups(cmd, _qsa_idx_raw_k_buf, *_qsa_cache, 0u, idx_k_norm->f32, 1u, g.qsa_rope_dims, kQwen4RopeTheta, kQwen4NormEps, engine.norm_convention());
                 !st.ok())
             {
@@ -866,7 +1063,9 @@ Status Qwen4MtpDraft::_qsa_block(compute::CommandList& cmd, uint32_t pos) noexce
     if (!s.ok()) { return s; }
     QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_sparse_attn", kQwen4BenchGlobalLayer, 4ull * std::min(pos + 1u, _qsa_max_selected) * q_dim, 3ull * q_dim * sizeof(float), s, _ops->qsa_sparse_attn(cmd, _qsa_q_buf, _qsa_gate_buf, *_qsa_cache, 0u, _qsa_selected_buf, _qsa_attn_out, 1u, g.qsa_q_heads, g.qsa_kv_heads, g.qsa_head_dim, _qsa_max_selected, _qsa_row_stride));
     if (!s.ok()) { return s; }
-    QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_o_proj", kQwen4BenchGlobalLayer, mtp_gemv_flops(H, q_dim), mtp_gemv_bytes(*o_proj, H, q_dim), s, _project(cmd, _qsa_attn_out, *o_proj, _block_out_buf.view(), H, q_dim));
+    QWEN4_BENCH_GPU_CALL(engine.bench_context(), engine.stream(), cmd, "mtp_qsa_o_proj", kQwen4BenchGlobalLayer, mtp_gemv_flops(H, q_dim), mtp_gemv_bytes(*o_proj, H, q_dim), s,
+        // PR-4B: o_proj folds the attention HC residual into its epilogue.
+        _project_hc_inject(cmd, _qsa_attn_out, *o_proj, _hc_inj_buf.view(), _x_mtp_buf.view(), H, q_dim, g.hc_streams));
     return s;
 }
 
@@ -880,6 +1079,7 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList& cmd) noexcept
     const uint32_t K = g.moe_top_k;
     const uint32_t I = g.moe_intermediate_size;
     const uint32_t Is = g.moe_shared_intermediate_size;
+    const uint32_t C = g.hc_streams;
     const Qwen4PersistentTensor *router = nullptr;
     const Qwen4PersistentTensor *shared_gate = nullptr;
     const Qwen4PersistentTensor *shared_up = nullptr;
@@ -893,6 +1093,14 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList& cmd) noexcept
     {
         return s;
     }
+    const bool grouped = engine.grouped_moe_supported();
+    const bool shared_fused = engine.shared_expert_fused_supported();
+    const auto &layout = engine.weights()->expert_layout();
+    const auto gate_up_wo = static_cast<uint32_t>(layout.gate_up_word_offset);
+    const auto scales_gu_wo = static_cast<uint32_t>(layout.scales_gate_up_word_offset);
+    const auto down_wo = static_cast<uint32_t>(layout.down_word_offset);
+    const auto scales_down_wo = static_cast<uint32_t>(layout.scales_down_word_offset);
+    const auto slot_base = engine.expert_directory()->trunk_slot_count();
 
     const auto x_in = _block_in_buf.view();
     // ---- router -----------------------------------------------------------------
@@ -902,10 +1110,10 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList& cmd) noexcept
             if (auto st = _project(cmd, x_in, *router, _router_logits, E, H);
                 !st.ok())
             {
-                                     return st;
-                                 }
+                return st;
+            }
             return _ops->moe_router_topk(cmd, _router_logits, _router_indices, _router_weights, 1u, E, K);
-                             }());
+        }());
         if (!s.ok()) { return s; }
     }
     // ---- shared expert ------------------------------------------------------------
@@ -917,6 +1125,20 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList& cmd) noexcept
             mtp_gemv_bytes(*shared_gate, Is, H) + mtp_gemv_bytes(*shared_up, Is, H) +
                 mtp_gemv_bytes(*shared_down, H, Is) + mtp_gemv_bytes(*shared_gate_w, 1u, H),
             s, [&]() -> Status {
+                if (shared_fused)
+                {
+                    if (auto st = _ops->shared_gate_up_swiglu(
+                            cmd, x_in, shared_gate->data, _scales_or_dummy(*shared_gate),
+                            shared_up->data, _scales_or_dummy(*shared_up), _shared_act_buf, 1u, H, Is);
+                        !st.ok())
+                    {
+                        return st;
+                    }
+                    return _ops->shared_down_and_gate(
+                        cmd, _shared_act_buf, shared_down->data, _scales_or_dummy(*shared_down),
+                        x_in, shared_gate_w->data, _scales_or_dummy(*shared_gate_w), _shared_out,
+                        _shared_gate_logit, 1u, H, Is);
+                }
                 if (auto st = _project(cmd, x_in, *shared_gate, _shared_gate_buf, Is, H);
                     !st.ok())
                 {
@@ -942,155 +1164,235 @@ Status Qwen4MtpDraft::_moe_block(compute::CommandList& cmd) noexcept
         );
         if (!s.ok()) { return s; }
     }
-    // ---- download the compact routing result (K * 4 bytes) -------------------------
-    cmd << _router_indices.copy_to(
-        luisa::span<uint32_t>{ _host_router_indices.data(), K }
-    );
-    stream << cmd.commit() << compute::synchronize();
-    cmd.clear();
-
-    // ---- host expert grouping & resident-first wave partitioning --------------------
-    // Persistent per-step host scratch: hoisted members mean a draft/replay step
-    // performs no host allocation here. The counts array is cleared explicitly
-    // (luisa::vector_resize sizes without zero-initializing).
-    luisa::vector_resize(_host_expert_counts, E);
-    std::fill(_host_expert_counts.begin(), _host_expert_counts.end(), 0u);
-    for (uint32_t i = 0u; i < K; ++i)
+    // ---- R1: every expert resident (disable_offload) -> no router D2H -----------
+    if (grouped && engine.grouped_moe_r1())
     {
-        const uint32_t e = _host_router_indices[i];
-        if (e >= E)
-        {
-            return err_internal("MTP router produced an out-of-range expert id", "moe_router_topk");
-        }
-        ++_host_expert_counts[e];
-    }
-    auto &unique_experts = _host_unique_experts;
-    unique_experts.clear();
-    for (uint32_t e = 0u; e < E; ++e)
-    {
-        if (_host_expert_counts[e] != 0u) { unique_experts.emplace_back(e); }
-    }
-    std::stable_sort(unique_experts.begin(), unique_experts.end(), [&](uint32_t a, uint32_t b) {
-        const bool ra = engine.weights()->is_expert_resident(0u, true, a);
-        const bool rb = engine.weights()->is_expert_resident(0u, true, b);
-        return ra != rb ? ra : a < b;
-    });
-
-    const uint32_t W = std::max<uint32_t>(1u, engine.weights()->max_wave_experts());
-    uint32_t wave_idx = 0u;
-    for (size_t wave_begin = 0u; wave_begin < unique_experts.size(); wave_begin += W, ++wave_idx)
-    {
-        const size_t wave_end = std::min(unique_experts.size(), wave_begin + W);
-        const luisa::span<const uint32_t> wave_ids{unique_experts.data() + wave_begin,
-                                                   wave_end - wave_begin};
-        luisa::Clock prepare_clock;
-        prepare_clock.tic();
-        // Rule 1: the MTP routed experts ride the SAME ReadOnlyBufferManager
-        // budget as the trunk, through the is_mtp = true wave channel.
-        auto guard_res = engine.weights()->acquire_expert_wave(0u, /*is_mtp=*/true, wave_ids);
-        const double prepare_ms = prepare_clock.toc();
-        if (!guard_res.ok()) { return std::move(guard_res.status); }
-        auto guard = std::move(*guard_res.value);
-        QWEN4_BENCH_OFFLOAD_SAMPLE(engine.bench_context(), 0u, true, wave_idx, guard.cache_hits(), guard.cache_misses(), guard.evictions_delta(), guard.upload_bytes_delta(), prepare_ms);
-
-        // Grouped permutation of this wave (assignments sorted by expert).
-        _host_wave_token_perm.clear();
-        _host_wave_slot_ids.clear();
-        _host_expert_offset.clear();
-        for (const auto& view : guard.views())
-        {
-            _host_expert_offset.emplace_back(static_cast<uint32_t>(_host_wave_token_perm.size()));
-            const uint32_t e = view.expert_id;
-            for (uint32_t k = 0u; k < K; ++k)
-            {
-                if (_host_router_indices[k] == e)
-                {
-                    _host_wave_token_perm.emplace_back(0u);
-                    _host_wave_slot_ids.emplace_back(k);
-                }
-            }
-        }
-        const uint32_t assignments = static_cast<uint32_t>(_host_wave_token_perm.size());
-        if (assignments == 0u) { continue; }
-        cmd << _wave_token_perm_dev.subview(0u, assignments)
-                   .copy_from(luisa::span<const uint32_t>{_host_wave_token_perm.data(), assignments})
-            << _wave_slot_ids_dev.subview(0u, assignments)
-                   .copy_from(luisa::span<const uint32_t>{_host_wave_slot_ids.data(), assignments});
-        if (auto s = _ops->moe_gather_tokens(cmd, x_in, _wave_token_perm_dev.subview(0u, assignments), _moe_x_grouped.subview(0u, static_cast<size_t>(assignments) * H), assignments, H);
-            !s.ok())
-        {
-            return s;
-        }
-        const auto &views = guard.views();
+        uint64_t routed_flops = static_cast<uint64_t>(K) * (2ull * I * H + H * I) * 2ull;
+        uint64_t routed_bytes = static_cast<uint64_t>(E) * layout.total_bytes +
+                                static_cast<uint64_t>(K) * H * sizeof(float) * 2ull;
         Status wave_s = Status::success();
-        QWEN4_BENCH_GPU_CALL(
-            engine.bench_context(), stream, cmd, "mtp_moe_routed_wave", kQwen4BenchGlobalLayer,
-            static_cast<uint64_t>(assignments) * (2ull * I * H + H * I) * 2ull,
-            static_cast<uint64_t>(assignments) * 2ull * H * sizeof(float), wave_s,
-            [&]() -> Status {
-                for (size_t vi = 0u; vi < views.size(); ++vi)
-                {
-                    const uint32_t offset = _host_expert_offset[vi];
-                    const uint32_t count =
-                        (vi + 1u < views.size() ? _host_expert_offset[vi + 1u] : assignments) - offset;
-                    if (count == 0u) { continue; }
-                    if (auto st = _ops->moe_expert_forward(
-                            cmd,
-                            _moe_x_grouped.subview(static_cast<size_t>(offset) * H, static_cast<size_t>(count) * H),
-                            views[vi].gate_up, _view_or_dummy(views[vi].scales_gate_up),
-                            views[vi].down, _view_or_dummy(views[vi].scales_down),
-                            _moe_gate_up_scratch.subview(0u, static_cast<size_t>(count) * 2u * I),
-                            _moe_act_scratch.subview(0u, static_cast<size_t>(count) * I),
-                            _moe_y_grouped.subview(static_cast<size_t>(offset) * H, static_cast<size_t>(count) * H),
-                            count, H, I
-                        );
-                        !st.ok())
-                    {
-                        return st;
-                    }
-                }
-                return _ops->moe_scatter_to_slots(
-                    cmd, _moe_y_grouped.subview(0u, static_cast<size_t>(assignments) * H),
-                    _wave_token_perm_dev.subview(0u, assignments),
-                    _wave_slot_ids_dev.subview(0u, assignments), _moe_slot_outs, assignments,
-                    H, K
-                );
-            }()
-        );
+        QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_routed_wave",
+                             kQwen4BenchGlobalLayer, routed_flops, routed_bytes, wave_s,
+                             [&]() -> Status {
+                                 if (auto st = _ops->moe_grouped_gate_up_swiglu(
+                                         cmd, *engine.expert_directory(), x_in, _router_indices,
+                                         _moe_grouped_act, compute::BufferView<uint32_t>{}, 1u, K,
+                                         H, I, E, slot_base, gate_up_wo, scales_gu_wo, down_wo,
+                                         scales_down_wo, 0u);
+                                     !st.ok())
+                                 {
+                                     return st;
+                                 }
+                                 return _ops->moe_grouped_down_slot(
+                                     cmd, *engine.expert_directory(), _moe_grouped_act,
+                                     _router_indices, _moe_slot_outs,
+                                     compute::BufferView<uint32_t>{}, 1u, K, H, I, E, slot_base,
+                                     gate_up_wo, scales_gu_wo, down_wo, scales_down_wo, 0u);
+                             }());
         if (!wave_s.ok()) { return wave_s; }
-        // CRITICAL WAVE INVARIANT (Plan 01 section 3.4): the wave's commands
-        // are submitted BEFORE the ExpertWaveGuard is destroyed.
-        if (!cmd.empty())
+    }
+    else
+    {
+        // ---- download the compact routing result (K * 4 bytes) ---------------------
+        cmd << _router_indices.copy_to(
+            luisa::span<uint32_t>{ _host_router_indices.data(), K }
+        );
+        stream << cmd.commit();
+        cmd.clear();
+        // PR-7B router copy wait: an event recorded right after the compact
+        // download is waited instead of a full-stream synchronize; the shared
+        // expert work recorded before the copy stays eligible to overlap.
+        ++_router_download_count;
+        if (_router_copy_event)
         {
-            if (wave_end == unique_experts.size())
+            auto sig = _router_copy_event.signal();
+            const uint64_t router_fence = sig.fence;
+            stream << std::move(sig);
+            _router_copy_event.synchronize(router_fence);
+        }
+        else
+        {
+            // Fail safe without the timeline handle: never consume host
+            // router IDs before the copy completes.
+            stream.synchronize();
+        }
+
+        // ---- host expert grouping & resident-first wave partitioning ---------------
+        luisa::vector_resize(_host_expert_counts, E);
+        std::fill(_host_expert_counts.begin(), _host_expert_counts.end(), 0u);
+        for (uint32_t i = 0u; i < K; ++i)
+        {
+            const uint32_t e = _host_router_indices[i];
+            if (e >= E)
             {
-                // LAST wave of the step: submit WITHOUT draining the pipeline.
-                // The stream is in-order, so every queued command (including
-                // this wave's pinned-expert reads) still completes before
-                // anything the caller submits next; ReadOnlyBufferManager
-                // synchronizes the stream before any later eviction; and
-                // _host_wave_* is not overwritten before the next step's router
-                // D2H synchronize, so the async permutation uploads stay alive.
-                stream << cmd.commit();
+                return err_internal("MTP router produced an out-of-range expert id", "moe_router_topk");
+            }
+            ++_host_expert_counts[e];
+        }
+        auto &unique_experts = _host_unique_experts;
+        unique_experts.clear();
+        for (uint32_t e = 0u; e < E; ++e)
+        {
+            if (_host_expert_counts[e] != 0u) { unique_experts.emplace_back(e); }
+        }
+        std::stable_sort(unique_experts.begin(), unique_experts.end(), [&](uint32_t a, uint32_t b) {
+            const bool ra = engine.weights()->is_expert_resident(0u, true, a);
+            const bool rb = engine.weights()->is_expert_resident(0u, true, b);
+            return ra != rb ? ra : a < b;
+        });
+
+        const uint32_t W = std::max<uint32_t>(1u, engine.weights()->max_wave_experts());
+        uint32_t wave_idx = 0u;
+        uint64_t covered = 0u;
+        for (size_t wave_begin = 0u; wave_begin < unique_experts.size(); wave_begin += W, ++wave_idx)
+        {
+            const size_t wave_end = std::min(unique_experts.size(), wave_begin + W);
+            const luisa::span<const uint32_t> wave_ids{unique_experts.data() + wave_begin,
+                                                       wave_end - wave_begin};
+            luisa::Clock prepare_clock;
+            prepare_clock.tic();
+            auto guard_res = engine.weights()->acquire_expert_wave(0u, /*is_mtp=*/true, wave_ids);
+            const double prepare_ms = prepare_clock.toc();
+            if (!guard_res.ok()) { return std::move(guard_res.status); }
+            auto guard = std::move(*guard_res.value);
+            QWEN4_BENCH_OFFLOAD_SAMPLE(engine.bench_context(), 0u, true, wave_idx, guard.cache_hits(), guard.cache_misses(), guard.evictions_delta(), guard.upload_bytes_delta(), prepare_ms);
+
+            if (grouped)
+            {
+                // PR-6A: two grouped kernels filtered to this wave's expert ids.
+                const uint32_t wcount = static_cast<uint32_t>(wave_ids.size());
+                luisa::vector_resize(_host_wave_ids, wcount);
+                std::memcpy(_host_wave_ids.data(), wave_ids.data(),
+                            static_cast<size_t>(wcount) * sizeof(uint32_t));
+                for (const auto id : wave_ids)
+                {
+                    covered += _host_expert_counts[id];
+                }
+                cmd << _wave_ids_dev.subview(0u, wcount)
+                           .copy_from(luisa::span<const uint32_t>{_host_wave_ids.data(), wcount});
+                Status wave_s = Status::success();
+                QWEN4_BENCH_GPU_CALL(
+                    engine.bench_context(), stream, cmd, "mtp_moe_routed_wave",
+                    kQwen4BenchGlobalLayer,
+                    static_cast<uint64_t>(K) * (2ull * I * H + H * I) * 2ull,
+                    static_cast<uint64_t>(K) * 2ull * H * sizeof(float) +
+                        static_cast<uint64_t>(E) * layout.total_bytes,
+                    wave_s, [&]() -> Status {
+                        if (auto st = _ops->moe_grouped_gate_up_swiglu(
+                                cmd, *engine.expert_directory(), x_in, _router_indices,
+                                _moe_grouped_act, _wave_ids_dev.subview(0u, wcount), 1u, K, H, I,
+                                E, slot_base, gate_up_wo, scales_gu_wo, down_wo, scales_down_wo,
+                                wcount);
+                            !st.ok())
+                        {
+                            return st;
+                        }
+                        return _ops->moe_grouped_down_slot(
+                            cmd, *engine.expert_directory(), _moe_grouped_act, _router_indices,
+                            _moe_slot_outs, _wave_ids_dev.subview(0u, wcount), 1u, K, H, I, E,
+                            slot_base, gate_up_wo, scales_gu_wo, down_wo, scales_down_wo, wcount);
+                    }());
+                if (!wave_s.ok()) { return wave_s; }
             }
             else
             {
-                // Every non-last wave keeps the full drain: its host
-                // permutation staging is overwritten immediately below.
-                stream << cmd.commit() << compute::synchronize();
+                // ---- legacy per-expert path (oracle / unaligned geometry) ----------
+                _host_wave_token_perm.clear();
+                _host_wave_slot_ids.clear();
+                _host_expert_offset.clear();
+                for (const auto& view : guard.views())
+                {
+                    _host_expert_offset.emplace_back(static_cast<uint32_t>(_host_wave_token_perm.size()));
+                    const uint32_t e = view.expert_id;
+                    for (uint32_t k = 0u; k < K; ++k)
+                    {
+                        if (_host_router_indices[k] == e)
+                        {
+                            _host_wave_token_perm.emplace_back(0u);
+                            _host_wave_slot_ids.emplace_back(k);
+                        }
+                    }
+                }
+                const uint32_t assignments = static_cast<uint32_t>(_host_wave_token_perm.size());
+                if (assignments == 0u) { continue; }
+                covered += assignments;
+                cmd << _wave_token_perm_dev.subview(0u, assignments)
+                           .copy_from(luisa::span<const uint32_t>{_host_wave_token_perm.data(), assignments})
+                    << _wave_slot_ids_dev.subview(0u, assignments)
+                           .copy_from(luisa::span<const uint32_t>{_host_wave_slot_ids.data(), assignments});
+                if (auto s = _ops->moe_gather_tokens(cmd, x_in, _wave_token_perm_dev.subview(0u, assignments), _moe_x_grouped.subview(0u, static_cast<size_t>(assignments) * H), assignments, H);
+                    !s.ok())
+                {
+                    return s;
+                }
+                const auto &views = guard.views();
+                Status wave_s = Status::success();
+                QWEN4_BENCH_GPU_CALL(
+                    engine.bench_context(), stream, cmd, "mtp_moe_routed_wave", kQwen4BenchGlobalLayer,
+                    static_cast<uint64_t>(assignments) * (2ull * I * H + H * I) * 2ull,
+                    static_cast<uint64_t>(assignments) * 2ull * H * sizeof(float), wave_s,
+                    [&]() -> Status {
+                        for (size_t vi = 0u; vi < views.size(); ++vi)
+                        {
+                            const uint32_t offset = _host_expert_offset[vi];
+                            const uint32_t count =
+                                (vi + 1u < views.size() ? _host_expert_offset[vi + 1u] : assignments) - offset;
+                            if (count == 0u) { continue; }
+                            if (auto st = _ops->moe_expert_forward(
+                                    cmd,
+                                    _moe_x_grouped.subview(static_cast<size_t>(offset) * H, static_cast<size_t>(count) * H),
+                                    views[vi].gate_up, _view_or_dummy(views[vi].scales_gate_up),
+                                    views[vi].down, _view_or_dummy(views[vi].scales_down),
+                                    _moe_gate_up_scratch.subview(0u, static_cast<size_t>(count) * 2u * I),
+                                    _moe_act_scratch.subview(0u, static_cast<size_t>(count) * I),
+                                    _moe_y_grouped.subview(static_cast<size_t>(offset) * H, static_cast<size_t>(count) * H),
+                                    count, H, I
+                                );
+                                !st.ok())
+                            {
+                                return st;
+                            }
+                        }
+                        return _ops->moe_scatter_to_slots(
+                            cmd, _moe_y_grouped.subview(0u, static_cast<size_t>(assignments) * H),
+                            _wave_token_perm_dev.subview(0u, assignments),
+                            _wave_slot_ids_dev.subview(0u, assignments), _moe_slot_outs, assignments,
+                            H, K
+                        );
+                    }()
+                );
+                if (!wave_s.ok()) { return wave_s; }
             }
-            cmd.clear();
+            // CRITICAL WAVE INVARIANT (Plan 01 section 3.4 + PR-7B): the wave's
+            // commands are submitted BEFORE the ExpertWaveGuard is destroyed and
+            // the guard records the reader fence for its units right after that
+            // submit. No wave drains the stream here: the manager's evict_units
+            // waits only on the victim's last-reader fence, and the next draft
+            // step / router copy wait / end-of-step synchronize orders the rest.
+            if (!cmd.empty())
+            {
+                stream << cmd.commit();
+                cmd.clear();
+            }
+            guard.mark_submitted();
+        }
+        if (covered != K)
+        {
+            return err_internal("MTP MoE wave partition did not cover every (t, k) assignment",
+                                "moe_routed_wave_coverage");
+        }
+        // Dynamic importance EMA update AFTER the draft layer's waves (Rule 1).
+        if (auto s = engine.weights()->record_router_hits(0u, true, unique_experts); !s.ok())
+        {
+            return s;
         }
     }
-    // Dynamic importance EMA update AFTER the draft layer's waves (Rule 1).
-    if (auto s = engine.weights()->record_router_hits(0u, true, unique_experts); !s.ok())
-    {
-        return s;
-    }
 
-    // ---- deterministic K-slot reduction + shared expert ------------------------------
+    // ---- deterministic K-slot reduction + shared expert ----------------------------
     Status red_s = Status::success();
-    QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_reduce_add_shared", kQwen4BenchGlobalLayer, static_cast<uint64_t>(H) * (2ull * K + 3ull), static_cast<uint64_t>(H) * (K + 2ull) * sizeof(float), red_s, _ops->moe_reduce_add_shared(cmd, _moe_slot_outs, _router_weights, _shared_out, _shared_gate_logit, _block_out_buf.view(), 1u, K, H));
+    // PR-4B: fold the MTP MoE HC post-injection into the deterministic reduce
+    // (one launch instead of reduce + standalone inject), same reduction order.
+    QWEN4_BENCH_GPU_CALL(engine.bench_context(), stream, cmd, "mtp_moe_reduce_inject_fused", kQwen4BenchGlobalLayer, static_cast<uint64_t>(H) * (2ull * K + 3ull) + static_cast<uint64_t>(C) * H * 3ull, (static_cast<uint64_t>(H) * (K + 2ull) + static_cast<uint64_t>(C) * H * 2ull) * sizeof(float), red_s, _ops->moe_reduce_inject_fused(cmd, _moe_slot_outs, _router_weights, _shared_out, _shared_gate_logit, _hc_inj_buf.view(), _x_mtp_buf.view(), _block_out_buf.view(), 1u, K, H, C));
     return red_s;
 }
 
@@ -1299,7 +1601,6 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept
     luisa::Clock draft_clock;
     draft_clock.tic();
     QWEN4_BENCH_PHASE_BEGIN(engine.bench_context(), Qwen4BenchPhase::mtp_draft, _round_idx, K);
-    luisa::vector_resize(_host_draft_logits, static_cast<size_t>(K) * vocab);
     // Best-effort draft-side cleanup on a pre-verify failure: the target is
     // untouched, so restoring the draft QSA snapshot keeps _mtp_pos in sync
     // and the session usable.
@@ -1311,30 +1612,63 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept
         }
     };
     uint32_t tok = _pending_token;
+    // PR-10B: greedy draft co-design. When the sample options select greedy
+    // (temperature == 0) and no deterministic override hook is installed, the
+    // draft LM head runs the fused checked argmax and only the 8-byte result
+    // is downloaded. Generic stochastic runs and the override hook keep the
+    // full draft logits path (the acceptance engine then uses the same
+    // legacy logits as before).
+    const bool greedy_draft = _cfg.sample_options.temperature == 0.0f && _override_fn == nullptr;
+    if (!greedy_draft) {
+        luisa::vector_resize(_host_draft_logits, static_cast<size_t>(K) * vocab);
+    }
     for (uint32_t j = 0u; j < K; ++j)
     {
         const auto hidden_in =
             (j == 0u) ? _pending_hidden_buf.view() : _draft_chain_buf.view();
-        if (auto s = _draft->step_draft(tok, hidden_in, _mtp_pos + j, _draft_chain_buf.view(), _draft_step_logits);
-            !s.ok())
+        uint32_t d = 0u;
+        if (greedy_draft)
         {
-            QWEN4_BENCH_PHASE_END(engine.bench_context());
-            restore_draft_quiet();
-            return R::failure(std::move(s));
+            if (auto s = _draft->step_draft_greedy(tok, hidden_in, _mtp_pos + j,
+                                                   _draft_chain_buf.view(), _draft_greedy_result);
+                !s.ok())
+            {
+                QWEN4_BENCH_PHASE_END(engine.bench_context());
+                restore_draft_quiet();
+                return R::failure(std::move(s));
+            }
+            d = _draft_greedy_result.token_id;
+            // The greedy proposal is deterministic. Acceptance at temperature
+            // 0 only compares draft token ids against the target argmax and
+            // never reads the draft logits rows, so no full-vocabulary draft
+            // logits are materialized here (the caller-visible contract is
+            // documented in qwen4_mtp.h; a future debug dump can switch back
+            // by installing the draft override hook).
         }
-        auto sampled = engine.sample_next_token(
-            _draft_step_logits, _cfg.sample_options, _round_idx * kQwen4MtpDrawStride + j
-        );
-        if (!sampled.ok())
+        else
         {
-            QWEN4_BENCH_PHASE_END(engine.bench_context());
-            restore_draft_quiet();
-            return R::failure(std::move(sampled.status));
-        }
-        uint32_t d = *sampled.value;
-        if (_override_fn != nullptr)
-        {
-            _override_fn(_override_ctx, j, d, luisa::span<float>{ _draft_step_logits.data(), _draft_step_logits.size() });
+            if (auto s = _draft->step_draft(tok, hidden_in, _mtp_pos + j, _draft_chain_buf.view(), _draft_step_logits);
+                !s.ok())
+            {
+                QWEN4_BENCH_PHASE_END(engine.bench_context());
+                restore_draft_quiet();
+                return R::failure(std::move(s));
+            }
+            auto sampled = engine.sample_next_token(
+                _draft_step_logits, _cfg.sample_options, _round_idx * kQwen4MtpDrawStride + j
+            );
+            if (!sampled.ok())
+            {
+                QWEN4_BENCH_PHASE_END(engine.bench_context());
+                restore_draft_quiet();
+                return R::failure(std::move(sampled.status));
+            }
+            d = *sampled.value;
+            if (_override_fn != nullptr)
+            {
+                _override_fn(_override_ctx, j, d, luisa::span<float>{ _draft_step_logits.data(), _draft_step_logits.size() });
+            }
+            std::memcpy(_host_draft_logits.data() + static_cast<size_t>(j) * vocab, _draft_step_logits.data(), static_cast<size_t>(vocab) * sizeof(float));
         }
         if (d >= vocab)
         {
@@ -1343,10 +1677,11 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept
             return R::failure(err_invalid("draft override produced an out-of-vocabulary token", "draft_override"));
         }
         _draft_tokens[j] = d;
-        std::memcpy(_host_draft_logits.data() + static_cast<size_t>(j) * vocab, _draft_step_logits.data(), static_cast<size_t>(vocab) * sizeof(float));
         tok = d;
     }
     result.draft_ms = draft_clock.toc();
+    result.draft_result_download_bytes = static_cast<uint64_t>(K) *
+        (greedy_draft ? 8ull : static_cast<uint64_t>(vocab) * sizeof(float));
     QWEN4_BENCH_PHASE_END(engine.bench_context());
 
     // ---- 3. target verify ([pending, d_1..d_K], all-row logits + hiddens) ---------
@@ -1377,8 +1712,9 @@ Result<Qwen4MtpRoundResult> Qwen4MtpExecutor::step_round() noexcept
     // ---- 4. speculative acceptance (NO double-sampling of the bonus) ----------------
     luisa::qwen::QwenSpeculativeInput accept_in;
     accept_in.draft_tokens = luisa::span<const uint32_t>{_draft_tokens.data(), K};
-    accept_in.draft_logits =
-        luisa::qwen::QwenSpeculativeLogits{_host_draft_logits.data(), K, vocab, vocab};
+    accept_in.draft_logits = greedy_draft
+        ? luisa::qwen::QwenSpeculativeLogits{}
+        : luisa::qwen::QwenSpeculativeLogits{_host_draft_logits.data(), K, vocab, vocab};
     accept_in.target_logits =
         luisa::qwen::QwenSpeculativeLogits{_host_verify_logits.data(), K + 1u, vocab, vocab};
     accept_in.options = _cfg.sample_options;

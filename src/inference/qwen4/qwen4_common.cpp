@@ -502,6 +502,19 @@ namespace
     {
         return bad("host_cache_bytes");
     }
+    if (!std::isfinite(dynamic_resident_ratio) || dynamic_resident_ratio < 0.0f ||
+        dynamic_resident_ratio > 1.0f)
+    {
+        return bad("dynamic_resident_ratio");
+    }
+    if (factory_inflight_bytes_limit > (1ull << 40))
+    {
+        return bad("factory_inflight_bytes_limit");
+    }
+    if (host_content_cache_bytes > (1ull << 40))
+    {
+        return bad("host_content_cache_bytes");
+    }
     return Status::success();
 }
 

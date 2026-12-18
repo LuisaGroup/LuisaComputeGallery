@@ -790,7 +790,7 @@ Qwen4HostScope::~Qwen4HostScope() noexcept {
         row("VRAM peak_tracked", snapshot.vram_peak_tracked);
         row("VRAM backend_free", snapshot.vram_backend_free);
         row("VRAM backend_total", snapshot.vram_backend_total);
-        row("Host offload_weights", snapshot.host_offload_weights);
+        row("Host offload_retained", snapshot.host_offload_weights);
         row("Host ngram_table", snapshot.host_ngram_table);
         row("Host pinned_staging", snapshot.host_pinned_staging);
         row("Host workspace", snapshot.host_workspace);

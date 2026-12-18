@@ -141,20 +141,14 @@ void append_zero(luisa::vector<std::byte> &out, size_t bytes)
                                     cols, rows, group, words, scales);
 }
 
-// Raw GGUF payload read helper: zero-copy from the reader's mmap when mapped,
-// else a bounded read into `out`.
+// Raw GGUF payload read helper: bounds-checked through the reader's payload
+// path so Windows can route multi-page reads through its concurrent positional
+// reader while POSIX keeps the zero-copy mapping copy.
 [[nodiscard]] Status read_raw_slice(Inkling2Model &model,
                                     const luisa::inference::GgufTensorInfo &tensor,
                                     uint64_t byte_offset, size_t byte_count,
                                     luisa::vector<std::byte> &scratch) noexcept
 {
-    const auto mapped = model.gguf().mapped_bytes(tensor.data_offset + byte_offset, byte_count);
-    if (mapped.size() == byte_count && byte_count != 0u)
-    {
-        scratch.resize(byte_count);
-        std::memcpy(scratch.data(), mapped.data(), byte_count);
-        return Status::success();
-    }
     scratch.resize(byte_count);
     if (byte_count == 0u) { return Status::success(); }
     return const_cast<luisa::inference::GgufReader &>(model.gguf())

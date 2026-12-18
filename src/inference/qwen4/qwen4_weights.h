@@ -23,8 +23,13 @@
 // expert list (first-seen order), checks the wave fits max_wave_experts()
 // BEFORE evicting anything, counts exact cache hits/misses, prepares the whole
 // wave atomically through the manager, pins every expert, and resolves the
-// sub-region views. Destroying the guard unpins; the manager synchronizes the
-// stream before any later eviction, so submitted wave work is race-free.
+// sub-region views. Destroying the guard unpins. PR-7B: after the wave's
+// grouped G1/G2 commands were submitted on the main stream the caller must
+// call guard.mark_submitted() BEFORE destroying the guard; that signals the
+// manager reader timeline and assigns the returned fence to every unit of the
+// wave. Any later eviction waits on the maximum victim reader fence (or keeps
+// the conservative full-stream synchronize fallback when a unit is untracked),
+// so submitted wave work is race-free without a blind drain.
 
 #include <cstdint>
 
@@ -147,11 +152,21 @@ public:
         [[nodiscard]] uint32_t layer() const noexcept { return _layer; }
         [[nodiscard]] bool is_mtp() const noexcept { return _is_mtp; }
 
+        // PR-7B: the wave's grouped G1/G2 commands were submitted on the main
+        // stream; signal the manager reader timeline after them and assign the
+        // returned fence to every unit of this wave (replacing the untracked
+        // state set by prepare/pin/view acquisition). Must be called on every
+        // wave path before this guard is destroyed; a moved-from or already
+        // marked guard is a no-op returning 0. Returns the assigned fence.
+        [[nodiscard]] uint64_t mark_submitted() noexcept;
+
     private:
         friend class Qwen4WeightStore;
         Qwen4WeightStore *_store{nullptr};
         luisa::vector<luisa::qwen::ReadOnlyBufferManager::ScopedPin> _pins;
         luisa::vector<Qwen4ExpertViews> _views;
+        luisa::vector<uint32_t> _unit_indices;
+        bool _submitted{false};
         uint64_t _cache_hits{0};
         uint64_t _cache_misses{0};
         uint64_t _evictions_delta{0};
@@ -194,6 +209,27 @@ public:
         uint32_t layer, bool is_mtp, luisa::span<const uint32_t> expert_ids
     ) noexcept;
     [[nodiscard]] bool     is_expert_resident(uint32_t layer, bool is_mtp, uint32_t expert_id) const noexcept;
+    // PR-6A: STABLE VIRTUAL VIEW of one expert's whole blob [total_bytes]
+    // WITHOUT forcing residency and WITHOUT updating the LRU/access counters.
+    // The address is stable for the whole schedule lifetime (dense Persistent
+    // arenas never move; sparse Offload arenas keep their reserved virtual
+    // range across map/unmap), which is what the expert device directory needs
+    // to reference every blob once. `device_address` is the blob's first-byte
+    // native device address on CUDA (0 on DX/VK).
+    // DEREFERENCING REQUIRES AN EXTERNAL RESIDENCY GUARANTEE: the caller must
+    // hold an acquired wave (or the expert must be Persistent) for the whole
+    // time any command reading it is in flight. This is NOT a replacement for
+    // acquire_expert_wave / get_buffer_view, which enforce residency.
+    // Fails closed (invalid_argument for a bad layer/expert id or an absent MTP
+    // channel; not_found from the manager when the name is unknown).
+    struct ExpertVirtualView {
+        compute::BufferView<uint32_t> view{};
+        uint64_t device_address{0u};
+        uint64_t byte_size{0u};
+    };
+    [[nodiscard]] Result<ExpertVirtualView> expert_virtual_view(
+        uint32_t layer, bool is_mtp, uint32_t expert_id
+    ) const noexcept;
     [[nodiscard]] uint32_t max_wave_experts() const noexcept { return _max_wave_experts; }
     // Dynamic importance heuristic (Plan 01 section 3.4): EMA-update the hit
     // score of every expert of the layer and push it to the manager.
@@ -210,9 +246,35 @@ public:
     [[nodiscard]] uint64_t cache_hits() const noexcept { return _cache_hits; }
     [[nodiscard]] uint64_t cache_misses() const noexcept { return _cache_misses; }
 
+    // PR-9A: cumulative unique router hit counts per expert (canonical order:
+    // trunk layers then the MTP layer; one increment per unique selected
+    // expert per layer/forward, alongside the EMA).
+    [[nodiscard]] luisa::span<const uint64_t> expert_hit_counts() const noexcept { return _expert_hit_counts; }
+    // PR-9A: hot-expert pin selection. `profile_hits` is the canonical hit
+    // table (trunk layers then optional MTP layer). Returns the feasible hot
+    // prefix per group (round-robin across groups, ranked by hits desc then
+    // expert_id asc) while reserving `dynamic_reserve_ratio` of the non-pinned
+    // pages and at least one maximum decode wave (`moe_top_k` experts).
+    // Fails closed (out_of_memory, detail "min_dynamic_pages") when pins plus
+    // the reserve cannot fit the budget.
+    struct ResidencyPlan {
+        luisa::vector<Qwen4ExpertPin> pins;
+        uint32_t pages_per_expert{0u};
+        uint32_t max_physical_pages{0u};
+        uint32_t pinned_pages{0u};
+        uint32_t reserve_pages{0u};
+        uint32_t wave_pages{0u};
+    };
+    [[nodiscard]] static Result<ResidencyPlan> plan_hot_expert_pins(
+        const Qwen4Geometry& geometry, bool has_mtp,
+        luisa::span<const uint64_t> profile_hits,
+        uint64_t page_bytes, uint64_t expert_blob_bytes,
+        uint64_t max_physical_pages, float dynamic_reserve_ratio
+    ) noexcept;
+
 private:
     Qwen4WeightStore() noexcept = default;
-    [[nodiscard]] Status schedule_impl(compute::Device& device, compute::Stream& stream, luisa::vector<luisa::qwen::ReadOnlyBufferRequest>&& requests, const Qwen4WeightConfig& config, uint64_t persistent_bytes, uint64_t expert_blob_bytes) noexcept;
+    [[nodiscard]] Status schedule_impl(compute::Device& device, compute::Stream& stream, luisa::vector<luisa::qwen::ReadOnlyBufferRequest>&& requests, const Qwen4WeightConfig& config, uint64_t persistent_bytes, uint64_t expert_blob_bytes, const luisa::qwen::ReadOnlyBufferScheduleConfig* schedule_override = nullptr) noexcept;
     // O(1) persistent() lookup: one slot per (layer slot, role). The layer slot
     // is `layer`, with kQwen4GlobalLayer mapped to `num_layers`; the role count
     // is derived from the roles actually registered, so a new Qwen4TensorRole
@@ -245,6 +307,8 @@ private:
     // Expert names indexed by (is_mtp ? trunk_count + e : layer * experts + e).
     luisa::vector<luisa::string> _expert_names;
     luisa::vector<float> _expert_importance_ema;
+    // PR-9A: cumulative unique hit count per expert (canonical order).
+    luisa::vector<uint64_t> _expert_hit_counts;
     // Reuse-only scratch of acquire_expert_wave (no per-wave heap traffic and
     // no per-wave O(experts) clear: _wave_seen_stamp holds a call stamp).
     luisa::vector<uint32_t> _wave_unique_ids;

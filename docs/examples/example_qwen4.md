@@ -5,7 +5,7 @@ Qwen4-35B-A3B hybrid MoE+GDN+QSA+PLE+MTP inference front-end (Plans 01-04B): N-f
 | | |
 |---|---|
 | Group | qwen |
-| Sources | src/inference/qwen4/example_qwen4.cpp, src/inference/qwen4/{qwen4_common,qwen4_model,qwen4_mock,qwen4_weights,qwen4_ngram,qwen4_qsa_cache,qwen4_state,qwen4_dsl_ops,qwen4_nvrtc_ops,qwen4_backend_ops,qwen4_engine,qwen4_mtp,qwen4_tokenizer,qwen4_benchmark}.{h,cpp} |
+| Sources | src/inference/qwen4/example_qwen4.cpp, src/inference/qwen4/{qwen4_common,qwen4_model,qwen4_mock,qwen4_weights,qwen4_ngram,qwen4_qsa_cache,qwen4_state,qwen4_dsl_ops,qwen4_nvrtc_ops,qwen4_backend_ops,qwen4_engine,qwen4_mtp,qwen4_profile,qwen4_tokenizer,qwen4_benchmark}.{h,cpp} |
 | Backends | cuda, dx, vk (DSL); cuda additionally cuda_nvrtc |
 | Build | xmake build example_qwen4 |
 | Run | example_qwen4 --list-modes (offline) / example_qwen4 --mock --backend cuda / example_qwen4 --mock --backend cuda --mtp / example_qwen4 --model <split1.gguf> [--ple table.gguf] [--mtp --mtp-file mtp.gguf] |
@@ -44,6 +44,31 @@ CLI flags
 - --temperature <f> / --top-k <N> / --top-p <f> / --seed <u64>: sampling (defaults 0.0 = greedy, 20, 0.95, 42).
 - --bench-mode <async_phase|sync_per_kernel>: profiler timing mode (default async_phase).
 - --bench-out <dir>: with a QWEN4_ENABLE_BENCHMARK=1 build, exports steps.csv, kernels.csv, memory.csv, summary.json and trace.json and prints the roofline console summary; with a =0 build it prints a clear note and still reports throughput + the memory snapshot.
+- --allow-requant: explicit opt-in for Q8_0 source -> non-Q8 destination (lossy dequantize + requantize). Default rejects Q8_0 sources on a non-Q8 destination; a loud warning is printed and W4 quality is reported separately from the exact-token golden matrix (never add W4 to the golden 12-case matrix).
+- --cuda-graph: opt-in CUDA graph replay for the decode path. Eligible ONLY for CUDA + DSL + R1 (--no-offload) + a successful instantiate/replay probe. Requesting it with cuda_nvrtc, DX, VK, R2 (offload), or a failed probe fails closed with StatusCode::unsupported (creation returns an itemized error). With --bench-mode sync_per_kernel the flag is a deliberate bypass: the run succeeds, no graph is captured, and metadata records graph_replay=false, graph_reason=sync_per_kernel. Graph replay currently covers ordinary T=1 decode; MTP draft/verify and rollback/replay remain on the direct CommandList path.
+- --prefetch-on-create: eager pre-upload of unpinned pre-allocated experts at schedule time (default off; pinned experts always upload at create).
+- --host-cache-mib <MiB>: reusable factory host-block pool cap (default 256, 0 disables pooling).
+- --no-parallel-repack: pack expert matrices serially (A/B; default parallel three-matrix fan-out).
+- --expert-profile <json>: load a versioned routing-frequency profile and pin the hottest feasible expert prefix per layer. Validated against the checkpoint fingerprint (canonical tensor names/types/shapes), geometry and layer/expert counts; malformed, unsupported-version or mismatched profiles fail closed. Requires --model (a mock checkpoint cannot verify a file fingerprint).
+- --expert-profile-out <json>: write the updated (cumulative hits, merged with any loaded profile) profile after a successful synchronized run via a temporary file + atomic replace; a failed run never overwrites the previous profile.
+- --dynamic-resident-ratio <f>: dynamic reserve fraction in [0, 1] left outside static preallocation on top of the pinned pages; default 0.25 when profile-guided residency is active.
+- --host-content-cache-mib <MiB>: optional packed-content host cache keyed by (checkpoint fingerprint, expert index, destination format/group). Default 0 (off). When > 0, materialized factory payloads are released after upload and held in a bounded LRU cache (hit lookup/insert/eviction under a small mutex; concurrent misses deduplicated); host memory accounting includes the cache.
+- --factory-inflight-mib <MiB>: cap on bytes of concurrently materialized factory payloads (0 = unlimited). At least one job always proceeds; jobs are produced on a bounded fiber worker loop and committed transactionally (any failure recycles uncommitted blocks and leaves residency unchanged). The cap accounts for produced payloads; temporary GGUF decode/repack scratch is additional transient host memory.
+- --async-prefetch: opt-in dedicated upload stream (copy stream tag) + per-wave readiness event. Map lists and H2D copies of a wave are submitted on the upload stream; the main stream waits on the ready event before consuming the wave. Evictions submit their pure-unmap list on the upload stream after the reader-fence wait. Restricted to the Qwen4 wave protocol; fails closed (unsupported) when the backend cannot create the upload stream/event. Default off keeps the single-stream behavior.
+
+Planner and residency notes (PR-9/PR-10)
+
+- Planner policy: Qwen4 uses ReadOnlyBufferManager's balanced_groups policy with unit group_id = layer (the MTP channel is its own group). Pinned units come first, then the unpinned preallocation budget is water-filled fairly across groups (round-robin, ties by ascending group_id), and leftover pages follow global value density. Whole allocation units are never split.
+- Dynamic reserve: at least ceil(non_pinned_pages * dynamic_reserve_ratio) pages (and at least one maximum decode wave when profile-guided) remain outside static preallocation; a budget that cannot hold pinned + reserve fails closed with out_of_memory (detail min_dynamic_pages).
+- Profile-guided cold/warm runs are distinct: without a profile balanced preallocation is used with no hot pins (steady-state hit rate is uncalibrated); the profile JSON records cumulative unique hit counts per expert alongside the runtime EMA.
+- Host content cache is optional and default-off; release_factory_host_data_after_upload is only enabled when the cache is on.
+
+Memory gauge definitions (memory_snapshot / memory_host)
+
+- vram_total = persistent + offload_resident + qsa_kv + gdn + ple + act + mtp_state (all MiB; tracked device bytes, not driver-reported).
+- offload_resident: mapped sparse expert pages at the current moment; offload_logical_pool (metadata) is the full virtual expert pool size (total_experts * expert blob bytes) and is NOT a host RAM gauge.
+- host_table: host PLE table RAM (mmap-backed counts 0 retained); host_offload_retained = retained host offload payload + idle factory pool + detached in-flight upload payload (+ packed content cache when enabled). host_inflight_factory_bytes is the detached-after-upload subset; host_workspace is the routing/staging host workspace.
+- Profiler caveats: async_phase host record time is not GPU busy time; sync_per_kernel is never a valid throughput measurement and bypasses CUDA graphs; Nsight supplies true kernel times and launch counts.
 
 Output
 
@@ -70,3 +95,12 @@ Tests
 - tests/integration/qwen4/test_qwen4_offload_e2e.cpp (dx|vk|cuda): end-to-end engine parity vs the FP64 oracle, chunked prefill, ngram modes, dsl vs cuda_nvrtc, all weight formats, GGUF split + --ple override, offload stress.
 - tests/integration/qwen4/test_qwen4_mtp.cpp (dx|vk|cuda, plus cuda_nvrtc on cuda): Plan-04B MTP regression — disabled-mode isolation, greedy equivalence at draft depth 1/3/5, forced rejection at every a in {0..K} via the deterministic draft-override hook, QSA 4-token / PLE-EOS boundary rollback, fixed-seed stochastic acceptance, session poisoning.
 - scripts/test_qwen4_real_inference.py: opt-in real-checkpoint regression over dx/vk/cuda × BF16/Q8_0 × baseline/MTP (12 serial cases). It requires the supplied GGUF files, checks exact greedy token IDs against independent llama.cpp BF16 and Q8_0 references, requires MTP==baseline and cross-backend identity, and writes per-case logs plus summary.json. Use --list for the offline plan, --backend/--format/--mode/--only for subsets, --build to build example_qwen4 first, and scripts/test_qwen4_real_inference_unit.py for the GPU-free parser/gate tests.
+
+Measured results (valid cases only; separate from aspirational targets)
+
+- Mock full-resident, CUDA DSL, R1 (--no-offload), 32 greedy tokens, same process conditions: direct 1182.9 tok/s vs --cuda-graph 2388.4 tok/s; exact same TOKENS line. The canonical Q8 persistent set (~36.7 GiB) does not fit the 16 GiB RTX 4080 SUPER, so no canonical CUDA-graph throughput is claimed; graph correctness uses the mock full-resident fixture.
+- Final real-checkpoint correctness matrix, CUDA + DX × BF16/Q8_0 × baseline/MTP, 16 greedy tokens: 8/8 cases and 16/16 comparisons passed. Both BF16 and Q8_0 baselines matched their llama.cpp golden IDs; every MTP run matched its baseline; CUDA/DX token IDs matched in every format/mode.
+- Real Q8_0 CUDA NVRTC and DSL with --async-prefetch --host-content-cache-mib 512 each reproduced all 16 DSL/golden token IDs exactly.
+- A separate real Q8_0 -> W4A16 group-64 --allow-requant smoke completed 16 tokens, but matched the Q8 reference at only 3/16 positions and first diverged at zero-based token index 3. This is a lossy-quality observation, not an exact-parity pass or a quality acceptance threshold; W4 remains excluded from the golden matrix.
+- Hardware/driver: RTX 4080 SUPER 16 GiB, CUDA 13.5, driver 13050.
+- Vulkan (vk): the native XIR->SPIR-V scheduling regression present at LuisaCompute 49b4c5584 is fixed locally (patches/luisa-vk-spirv-composed-bitfield-scheduling.patch). Strict native-XIR suites pass: DSL 7028, weights 792, offload E2E 323, MTP 402, buffer manager 692 and N-gram/PLE 313. The real Vulkan BF16/Q8 baseline/MTP matrix passes 4/4 cases and 6/6 internal/golden comparisons; all four Vulkan outputs also match both CUDA and DX exactly (8/8 cross-backend token/text comparisons).

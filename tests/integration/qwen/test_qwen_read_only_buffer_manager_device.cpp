@@ -44,8 +44,13 @@
 #include <luisa/dsl/sugar.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+
+#include <marl/scheduler.h>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -1208,6 +1213,1064 @@ int main(int argc, char** argv)
         check(unscheduled.set_importance_by_index(0u, 1.0f).code == StatusCode::invalid_argument && unscheduled.set_importance_by_index(luisa::span<const uint32_t>{}, luisa::span<const float>{}).code == StatusCode::invalid_argument, "stage11 unscheduled manager rejects index importance");
         stream.synchronize();
     }
+
+    // Stage 12 (PR-1B): retained-host offload gauge.
+    // host_retained_offload_bytes covers eager/factory Offload payload + idle
+    // factory pool capacity + detached in-flight upload payload. It never
+    // counts Persistent staging or the virtual pool size, and never underflows
+    // across reset/teardown with in-flight detached callbacks.
+    {
+        auto cfg = make_pool_config(4u, 1.0f, 2u * kSmallBytes);
+        cfg.prefetch_on_create = true;
+        cfg.release_factory_host_data_after_upload = true;
+        ReadOnlyBufferManager mgr;
+        IntoProbe probe_a, probe_b;
+        probe_a.payload = byte_payload(kSmallBytes, 93001u);
+        probe_b.payload = byte_payload(kSmallBytes, 93002u);
+        luisa::vector<ReadOnlyBufferRequest> reqs;
+        reqs.push_back(make_persistent_request("rh_persist", byte_payload(kSmallBytes, 93003u)));
+        reqs.push_back(make_request("rh_eager", byte_payload(kSmallBytes, 93004u), 1.0f));
+        reqs.push_back(make_into_request("rh_lazy_a", &probe_a, 1.0f));
+        reqs.push_back(make_into_request("rh_lazy_b", &probe_b, 1.0f));
+        auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+        check(st.ok(), "stage12 retained-host schedule", st.message);
+        // Immediately after schedule: detached payloads are in flight until the
+        // stream callback runs; eager payload is resident-owned; Persistent
+        // staging is excluded; idle pool is empty. The completion callback is
+        // stream-ordered and may already have run on another thread by the time
+        // stats() reads the gauge, so accept EITHER valid inflight state, but
+        // assert the retained-host invariant holds in both: retained ==
+        // eager entry payload + idle pool + inflight (no double count / leak).
+        const auto s_after_schedule = mgr.stats();
+        check(s_after_schedule.host_inflight_factory_bytes == 2u * kSmallBytes ||
+                  s_after_schedule.host_inflight_factory_bytes == 0u,
+              "stage12 detached payloads are either fully in flight or already released");
+        check(s_after_schedule.host_retained_offload_bytes ==
+                  kSmallBytes + s_after_schedule.factory_pool_bytes +
+                      s_after_schedule.host_inflight_factory_bytes,
+              "stage12 retained host = eager + idle pool + inflight (invariant)");
+        check(s_after_schedule.lazy_host_bytes == 0u, "stage12 detached factory entries hold no resident host_data");
+        stream.synchronize();
+        const auto s_drained = mgr.stats();
+        check(s_drained.host_inflight_factory_bytes == 0u, "stage12 stream drain clears in-flight detached payload");
+        check(s_drained.host_retained_offload_bytes == kSmallBytes, "stage12 retained host after drain = eager only (detached factory payloads released)");
+        check(s_drained.lazy_host_bytes == 0u, "stage12 detached factory entries stay empty after the callback");
+        // EAGER Offload host_data is retained for the whole schedule lifetime
+        // (eviction never frees it), so the gauge still counts the eager payload.
+        check(mgr.evict("rh_eager").ok(), "stage12 evict eager offload entry");
+        check(mgr.stats().host_retained_offload_bytes == kSmallBytes, "stage12 eager eviction keeps its schedule-lifetime host copy counted");
+        // Reset with no in-flight work: every gauge returns to zero.
+        mgr.reset();
+        const auto s_reset = mgr.stats();
+        check(s_reset.host_retained_offload_bytes == 0u && s_reset.host_inflight_factory_bytes == 0u && s_reset.factory_pool_bytes == 0u, "stage12 reset clears retained-host gauges");
+
+        // Repeated schedule/reset with in-flight callbacks never underflows the
+        // fresh accounting state.
+        for (uint32_t round = 0u; round < 4u; ++round) {
+            IntoProbe round_probe;
+            round_probe.payload = byte_payload(kSmallBytes, 93100u + round);
+            luisa::vector<ReadOnlyBufferRequest> round_reqs;
+            round_reqs.push_back(make_into_request("rh_round", &round_probe, 1.0f));
+            auto s2 = mgr.schedule(device, stream, std::move(round_reqs), cfg);
+            check(s2.ok(), "stage12 repeated schedule", s2.message);
+            // Callback may already have completed; either valid inflight state
+            // must satisfy the retained invariant (eager 0 + pool 0 + inflight).
+            const auto s3 = mgr.stats();
+            check(s3.host_inflight_factory_bytes == kSmallBytes ||
+                      s3.host_inflight_factory_bytes == 0u,
+                  "stage12 repeated detached payload is either in flight or released");
+            check(s3.host_retained_offload_bytes ==
+                      s3.factory_pool_bytes + s3.host_inflight_factory_bytes,
+                  "stage12 repeated retained invariant holds");
+            // No synchronize here: reset() must drain first, then restore zeroed state.
+            mgr.reset();
+            check(mgr.stats().host_inflight_factory_bytes == 0u && mgr.stats().host_retained_offload_bytes == 0u, "stage12 reset after in-flight detached callback leaves zeroed gauges");
+        }
+        stream.synchronize();
+    }
+    // Pool bytes are part of the retained-host gauge when factory entries keep
+    // their copy and are evicted into the reusable pool.
+    {
+        auto cfg = make_pool_config(4u, 0.0f, 2u * kSmallBytes);
+        cfg.prefetch_on_create = false;
+        IntoProbe probe;
+        probe.payload = byte_payload(kSmallBytes, 93201u);
+        ReadOnlyBufferManager mgr;
+        luisa::vector<ReadOnlyBufferRequest> reqs;
+        reqs.push_back(make_into_request("rh_pool", &probe, 1.0f));
+        auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+        check(st.ok(), "stage12 pool schedule", st.message);
+        check(mgr.stats().host_retained_offload_bytes == 0u, "stage12 nonresident factory entry contributes zero retained host bytes");
+        check(mgr.get_buffer_view<uint32_t>("rh_pool").ok(), "stage12 pool entry loads");
+        check(mgr.stats().host_retained_offload_bytes == kSmallBytes && mgr.stats().lazy_host_bytes == kSmallBytes, "stage12 resident pooled entry contributes its payload once");
+        check(mgr.evict("rh_pool").ok(), "stage12 pool entry evicts into the pool");
+        const auto s = mgr.stats();
+        check(s.lazy_host_bytes == 0u && s.factory_pool_bytes == kSmallBytes, "stage12 evicted block is now idle pool capacity");
+        check(s.host_retained_offload_bytes == s.factory_pool_bytes, "stage12 retained host counts idle pool without double counting");
+        mgr.reset();
+        check(mgr.stats().host_retained_offload_bytes == 0u, "stage12 pool reset clears retained host gauge");
+        stream.synchronize();
+    }
+
+ // Stage 13 (PR-6A): get_virtual_word_view returns the buffer's word view
+   // WITHOUT forcing residency or updating LRU/access bookkeeping.
+   {
+     ReadOnlyBufferManager mgr;
+     luisa::vector<std::byte> pa = f32_payload(page_floats, 15000.0f);
+     luisa::vector<std::byte> pb = f32_payload(page_floats, 16000.0f);
+     luisa::vector<ReadOnlyBufferRequest> reqs;
+     reqs.push_back(make_request("V0", pa, 1.0f));
+     reqs.push_back(make_request("V1", pb, 1.0f));
+     auto st = mgr.schedule(device, stream, std::move(reqs), make_config(2u * page_bytes));
+     check(st.ok(), "stage13 schedule", st.message);
+     const auto info_before = mgr.buffer_info("V0");
+     check(info_before.ok(), "stage13 V0 info");
+     const auto stats_before = mgr.stats();
+     uint64_t sz0 = 0u;
+     auto vv0 = mgr.get_virtual_word_view("V0", sz0);
+     check(vv0.ok(), "stage13 virtual view V0");
+     if (vv0.ok())
+     {
+       check(sz0 == pa.size(), "stage13 virtual view V0 byte size");
+       check(vv0.value->view.size() == pa.size() / 4u, "stage13 virtual view V0 word count");
+       check(vv0.value->view.offset_bytes() == info_before.value->byte_offset_in_arena, "stage13 virtual view offset matches placement");
+     }
+     const auto stats_after = mgr.stats();
+     check(stats_after.access_tick == stats_before.access_tick, "stage13 virtual view does not bump the access tick");
+     const auto info_after = mgr.buffer_info("V0");
+     check(info_after.ok() && info_after.value->access_count == info_before.value->access_count &&
+       info_after.value->last_access_tick == info_before.value->last_access_tick,
+       "stage13 virtual view does not update LRU/access bookkeeping");
+     uint64_t szx = 0u;
+     check(mgr.get_virtual_word_view("nope", szx).status.code == StatusCode::not_found, "stage13 unknown name is not_found");
+     mgr.reset();
+     check(mgr.get_virtual_word_view("V0", szx).status.code == StatusCode::invalid_argument, "stage13 reset manager is invalid_argument");
+     stream.synchronize();
+   }
+  // Stage 14 (PR-7B): per-unit reader fences. Ordinary view acquisition marks
+  // the unit untracked (conservative full-stream fallback on evict); a wave
+  // reader fence replaces it and the eviction wait uses ONLY the max victim
+  // fence, skipped when it already completed; freshly mapped units carry
+  // their map+upload completion fence; prepare() marks the unit untracked.
+  {
+    // 14a: view acquisition -> untracked fallback; wave fence -> fenced path.
+    {
+      ReadOnlyBufferManager mgr;
+      luisa::vector<std::byte> pa = f32_payload(page_floats, 21000.0f);
+      luisa::vector<std::byte> pb = f32_payload(page_floats, 22000.0f);
+      luisa::vector<std::byte> pc = f32_payload(page_floats, 23000.0f);
+      luisa::vector<ReadOnlyBufferRequest> reqs;
+      reqs.push_back(make_request("f0", pa, 1.0f));
+      reqs.push_back(make_request("f1", pb, 1.0f));
+      reqs.push_back(make_request("f2", pc, 1.0f));
+      auto cfg = make_config(2u * page_bytes);
+      cfg.prefetch_on_create = false;
+      auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+      check(st.ok(), "stage14a schedule", st.message);
+      check(!mgr.is_resident("f0") && !mgr.is_resident("f1") && !mgr.is_resident("f2"),
+            "stage14a entries start nonresident");
+      // Load f0: ensure_units_resident assigns the map+upload completion fence,
+      // then get_buffer_view marks the unit UNTRACKED.
+      auto v0 = mgr.get_buffer_view<float>("f0");
+      check(v0.ok(), "stage14a f0 load");
+      auto ri0 = mgr.unit_reader_info(mgr.buffer_info("f0").value->unit_index);
+      check(ri0.ok() && ri0.value->state == ReadOnlyUnitReaderState::untracked,
+            "stage14a view acquisition marks the unit untracked");
+      // Evicting an untracked unit must keep the conservative full-stream
+      // fallback (never skip the wait).
+      const auto before_untracked = mgr.stats();
+      check(mgr.evict("f0").ok(), "stage14a evict untracked f0");
+      const auto after_untracked = mgr.stats();
+      check(after_untracked.eviction_full_sync_count == before_untracked.eviction_full_sync_count + 1u,
+            "stage14a untracked eviction uses the full-stream synchronize fallback");
+      // Load f1, mark it with a wave reader fence, drain, then evict: the
+      // already-completed fence skips the wait entirely (no full sync, no wait).
+      check(mgr.get_buffer_view<float>("f1").ok(), "stage14a f1 load");
+      const auto uid1 = mgr.buffer_info("f1").value->unit_index;
+      {
+        const luisa::string_view names[1] = {"f1"};
+        auto f = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{names, 1u});
+        check(f.ok() && *f.value > 0u, "stage14a mark_buffers_reader_fenced returns a fence");
+        const auto ri = mgr.unit_reader_info(uid1);
+        check(ri.ok() && ri.value->state == ReadOnlyUnitReaderState::fenced &&
+                  ri.value->last_reader_fence == *f.value,
+              "stage14a wave fence replaces untracked");
+        stream.synchronize();
+        const auto before_done = mgr.stats();
+        check(mgr.evict("f1").ok(), "stage14a evict already-drained fenced f1");
+        const auto after_done = mgr.stats();
+        check(after_done.reader_wait_skipped_count + after_done.reader_wait_count ==
+                  before_done.reader_wait_skipped_count + before_done.reader_wait_count + 1u &&
+                  after_done.eviction_full_sync_count == before_done.eviction_full_sync_count,
+              "stage14a drained reader fence takes the reader-fence path and does not full-sync");
+      }
+      // Load f2, queue a dispatch, mark a wave fence WITHOUT draining, and
+      // evict immediately: the eviction goes through the reader-fence path
+      // (never the untracked full sync) and the queued copy stays intact.
+      {
+        auto v2 = mgr.get_buffer_view<float>("f2");
+        check(v2.ok(), "stage14a f2 view");
+        if (v2.ok())
+        {
+          stream << copy_f32(*v2.value, scratch_f32.view(), page_floats).dispatch(page_floats);
+        }
+        const luisa::string_view names[1] = {"f2"};
+        auto f = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{names, 1u});
+        check(f.ok() && *f.value > 0u, "stage14a in-flight wave fence");
+        const auto before_wait = mgr.stats();
+        check(mgr.evict("f2").ok(), "stage14a evict in-flight fenced f2");
+        const auto after_wait = mgr.stats();
+        check(after_wait.reader_wait_count + after_wait.reader_wait_skipped_count ==
+                  before_wait.reader_wait_count + before_wait.reader_wait_skipped_count + 1u,
+              "stage14a in-flight eviction goes through the reader-fence path");
+        check(after_wait.eviction_full_sync_count == before_wait.eviction_full_sync_count,
+              "stage14a fenced eviction never falls back to full-stream sync");
+        luisa::vector<float> got(page_floats);
+        stream << scratch_f32.view(0u, page_floats).copy_to(luisa::span<float>{got}) << synchronize();
+        luisa::vector<float> want(page_floats);
+        std::memcpy(want.data(), pc.data(), pc.size());
+        check_exact(got, want, "stage14a in-flight reader data intact after fenced evict");
+      }
+      // Deterministic skip: two units fenced by the SAME wave reader fence;
+      // the first eviction (in flight) waits that fence and proves it complete,
+      // so the second eviction of the same fence skips the wait entirely.
+      {
+        luisa::vector<ReadOnlyBufferRequest> reqs2;
+        luisa::vector<std::byte> pa2 = f32_payload(page_floats, 23100.0f);
+        luisa::vector<std::byte> pb2 = f32_payload(page_floats, 23200.0f);
+        reqs2.push_back(make_request("q0", pa2, 1.0f));
+        reqs2.push_back(make_request("q1", pb2, 1.0f));
+        auto cfg2 = make_config(2u * page_bytes);
+        cfg2.prefetch_on_create = false;
+        luisa::vector<std::byte> pa3 = f32_payload(page_floats, 23300.0f);
+        (void)pa3;
+        auto st2 = mgr.schedule(device, stream, std::move(reqs2), cfg2);
+        check(st2.ok(), "stage14a same-fence schedule", st2.message);
+        if (st2.ok())
+        {
+          check(mgr.prepare(luisa::span<const luisa::string_view>{}).code == StatusCode::invalid_argument,
+                "stage14a same-fence empty prepare fails closed");
+          const luisa::string_view qn[2] = {"q0", "q1"};
+          check(mgr.prepare(luisa::span<const luisa::string_view>{qn, 2u}).ok(), "stage14a same-fence prepare");
+          // Mark both units with ONE wave reader fence while a dispatch is in
+          // flight (the fresh fence has not completed yet).
+          const luisa::string_view q0[2] = {"q0", "q1"};
+          auto f = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{q0, 2u});
+          check(f.ok() && *f.value > 0u, "stage14a same-fence wave fence");
+          const auto b0 = mgr.stats();
+          check(mgr.evict("q0").ok(), "stage14a same-fence evict q0");
+          const auto a0 = mgr.stats();
+          check(a0.reader_wait_count + a0.reader_wait_skipped_count ==
+                    b0.reader_wait_count + b0.reader_wait_skipped_count + 1u &&
+                    a0.eviction_full_sync_count == b0.eviction_full_sync_count,
+                "stage14a same-fence evict q0 uses the reader-fence path");
+          const auto b1 = mgr.stats();
+          check(mgr.evict("q1").ok(), "stage14a same-fence evict q1");
+          const auto a1 = mgr.stats();
+          check(a1.reader_wait_count == b1.reader_wait_count &&
+                    a1.reader_wait_skipped_count == b1.reader_wait_skipped_count + 1u &&
+                    a1.eviction_full_sync_count == b1.eviction_full_sync_count,
+                "stage14a same-fence evict q1 skips the wait (fence already proved complete)");
+        }
+      }
+      // unit_reader_info range validation.
+      check(mgr.unit_reader_info(9999u).status.code == StatusCode::invalid_argument,
+            "stage14a unit_reader_info out of range");
+      // mark_buffers_reader_fenced fails closed on unknown names without signaling.
+      {
+        const auto before = mgr.stats();
+        const luisa::string_view bad[2] = {"f0", "nope"};
+        auto rb = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{bad, 2u});
+        check(!rb.ok() && rb.status.code == StatusCode::not_found, "stage14a unknown name fails closed");
+        check(mgr.stats().reader_fence_count == before.reader_fence_count,
+              "stage14a failed mark_buffers_reader_fenced signals nothing");
+      }
+      // Persistent-only batch: success with fence 0 (nothing to fence).
+      {
+        luisa::vector<ReadOnlyBufferRequest> preq;
+        preq.push_back(make_persistent_request("fp", byte_payload(1024u, 31u), 256u));
+        auto stp = mgr.schedule(device, stream, std::move(preq), make_config(page_bytes));
+        check(stp.ok(), "stage14a persistent-only schedule", stp.message);
+        if (stp.ok())
+        {
+          const luisa::string_view pn[1] = {"fp"};
+          auto rf = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{pn, 1u});
+          check(rf.ok() && *rf.value == 0u, "stage14a persistent-only fence returns 0");
+          check(mgr.stats().reader_fence_count == 0u, "stage14a persistent-only schedule signals nothing");
+        }
+      }
+      stream.synchronize();
+    }
+    // 14b: prepare() marks the unit untracked; a freshly mapped+uploaded unit
+    // evicted before any view acquisition uses its map+upload completion fence
+    // (never full-sync; the wait is skipped once drained).
+    {
+      ReadOnlyBufferManager mgr;
+      luisa::vector<std::byte> pa = f32_payload(page_floats, 24000.0f);
+      luisa::vector<std::byte> pb = f32_payload(page_floats, 25000.0f);
+      luisa::vector<ReadOnlyBufferRequest> reqs;
+      reqs.push_back(make_request("g0", pa, 1.0f));
+      reqs.push_back(make_request("g1", pb, 1.0f));
+      auto cfg = make_config(1u * page_bytes);
+      cfg.prefetch_on_create = false;
+      auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+      check(st.ok(), "stage14b schedule", st.message);
+      auto pr = mgr.prepare(luisa::span<const luisa::string_view>{});
+      check(!pr.ok() && pr.code == StatusCode::invalid_argument, "stage14b empty prepare fails closed");
+      const luisa::string_view n0[1] = {"g0"};
+      check(mgr.prepare(luisa::span<const luisa::string_view>{n0, 1u}).ok(), "stage14b prepare g0");
+      const auto id0 = mgr.buffer_info("g0").value->unit_index;
+      {
+        auto ri0 = mgr.unit_reader_info(id0);
+        check(ri0.ok() && ri0.value->state == ReadOnlyUnitReaderState::untracked,
+              "stage14b prepare marks the unit untracked");
+      }
+      // Wave fence for g0, drain, then load g1 under 1-page pressure: the
+      // drained fenced victim g0 skips the wait and does not full-sync.
+      auto f0 = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{n0, 1u});
+      check(f0.ok() && *f0.value > 0u, "stage14b wave fence for g0");
+      stream.synchronize();
+      const auto before = mgr.stats();
+      const luisa::string_view n1[1] = {"g1"};
+      check(mgr.prepare(luisa::span<const luisa::string_view>{n1, 1u}).ok(), "stage14b prepare g1 under pressure");
+      const auto after = mgr.stats();
+      check(after.eviction_count == before.eviction_count + 1u, "stage14b g0 evicted for g1");
+      check(after.eviction_full_sync_count == before.eviction_full_sync_count,
+            "stage14b fenced victim does not full-sync (drained fence skips the wait)");
+      check(after.reader_wait_skipped_count + after.reader_wait_count ==
+                before.reader_wait_skipped_count + before.reader_wait_count + 1u,
+            "stage14b drained g0 fence takes the reader-fence path");
+      check(mgr.is_resident("g1"), "stage14b g1 resident");
+      // A freshly loaded unit that was NOT view-acquired since its map+upload
+      // (a prefetch_on_create=true preload) carries the map+upload completion
+      // fence: evicting it right after schedule() takes the reader-fence path
+      // and skips the wait once that fence has completed.
+      stream.synchronize();
+      {
+        luisa::vector<ReadOnlyBufferRequest> preq;
+        preq.push_back(make_request("pm", pa, 1.0f));
+        auto pcfg = make_config(2u * page_bytes);
+        pcfg.prefetch_on_create = true;
+        auto stp = mgr.schedule(device, stream, std::move(preq), pcfg);
+        check(stp.ok(), "stage14b preload schedule", stp.message);
+        const auto uidp = mgr.buffer_info("pm").value->unit_index;
+        auto rip = mgr.unit_reader_info(uidp);
+        check(rip.ok() && rip.value->state == ReadOnlyUnitReaderState::fenced &&
+                  rip.value->last_reader_fence > 0u,
+              "stage14b preloaded unit carries its map+upload completion fence");
+        stream.synchronize();
+        const auto beforep = mgr.stats();
+        check(mgr.evict("pm").ok(), "stage14b evict preloaded pm");
+        const auto afterp = mgr.stats();
+        check(afterp.eviction_full_sync_count == beforep.eviction_full_sync_count,
+              "stage14b preloaded unit eviction does not full-sync");
+        check(afterp.reader_wait_count + afterp.reader_wait_skipped_count ==
+                  beforep.reader_wait_count + beforep.reader_wait_skipped_count + 1u,
+              "stage14b preloaded unit drained map+upload fence takes the reader-fence path");
+        auto rip2 = mgr.unit_reader_info(uidp);
+        check(rip2.ok() && rip2.value->state == ReadOnlyUnitReaderState::nonreader,
+              "stage14b evicted unit is nonreader");
+      }
+      stream.synchronize();
+    }
+    // 14c: multi-wave eviction stress across arenas with wave reader fences on
+    // a 1-page budget: every wave prepares, dispatches, fences (after the
+    // dispatch was queued/synchronized) and the next wave's acquisition evicts
+    // the previous one through the reader-fence path; bit-exact readback.
+    {
+      constexpr uint32_t kUnits = 6u;
+      ReadOnlyBufferManager mgr;
+      luisa::vector<luisa::vector<std::byte>> payloads(kUnits);
+      luisa::vector<ReadOnlyBufferRequest> reqs;
+      char names[kUnits][16];
+      for (uint32_t i = 0u; i < kUnits; ++i)
+      {
+        std::snprintf(names[i], sizeof(names[i]), "w%u", i);
+        payloads[i] = f32_payload(page_floats, 26000.0f + 500.0f * static_cast<float>(i));
+        reqs.push_back(make_request(names[i], payloads[i], 1.0f));
+      }
+      auto cfg = make_config(1u * page_bytes);
+      cfg.prefetch_on_create = false;
+      cfg.max_arena_bytes = 2u * page_bytes;
+      auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+      check(st.ok(), "stage14c schedule", st.message);
+      check(mgr.stats().arena_count == 3u, "stage14c three arenas");
+      for (uint32_t round = 0u; round < 2u; ++round)
+      {
+        for (uint32_t i = 0u; i < kUnits; ++i)
+        {
+          const luisa::string_view wave_names[1] = {names[i]};
+          check(mgr.prepare(luisa::span<const luisa::string_view>{wave_names, 1u}).ok(),
+                "stage14c prepare wave");
+          auto view = mgr.get_buffer_view<float>(names[i]);
+          if (!view.ok()) { check(false, "stage14c view", view.status.message); continue; }
+          stream << copy_f32(*view.value, scratch_f32.view(), page_floats).dispatch(page_floats);
+          luisa::vector<float> got(page_floats);
+          stream << scratch_f32.view(0u, page_floats).copy_to(luisa::span<float>{got}) << synchronize();
+          luisa::vector<float> want(page_floats);
+          std::memcpy(want.data(), payloads[i].data(), payloads[i].size());
+          check_exact(got, want, "stage14c wave readback bit-exact");
+          // Wave reader fence AFTER the dispatched work was submitted; the
+          // next wave's eviction must use this fence, not the full-sync
+          // fallback (the unit's view acquisition had marked it untracked).
+          auto f = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{wave_names, 1u});
+          if (!f.ok()) { check(false, "stage14c wave fence", f.status.message); continue; }
+          check(*f.value > 0u, "stage14c wave fence assigned");
+        }
+      }
+      const auto st14 = mgr.stats();
+      check(st14.eviction_count > 0u && st14.reload_count > 0u, "stage14c evictions and reloads happened");
+      check(st14.reader_fence_count >= 2u * kUnits, "stage14c every wave signaled a reader fence");
+      check(st14.eviction_full_sync_count == 0u,
+            "stage14c fenced waves never used the full-stream synchronize fallback");
+      check(st14.reader_wait_count + st14.reader_wait_skipped_count > 0u,
+            "stage14c evictions waited through the reader-fence path");
+      stream.synchronize();
+    }
+  }
+  // Stage 15 (PR-7B): repeated reset()/destruction with callbacks and
+  // in-flight fenced waves is safe and leaves no stale fence/event.
+  {
+    for (uint32_t iter = 0u; iter < 3u; ++iter)
+    {
+      ReadOnlyBufferManager mgr;
+      luisa::vector<std::byte> pa = f32_payload(page_floats, 27000.0f + static_cast<float>(iter));
+      luisa::vector<std::byte> pb = f32_payload(page_floats, 28000.0f);
+      luisa::vector<ReadOnlyBufferRequest> reqs;
+      reqs.push_back(make_request("r0", pa, 1.0f));
+      reqs.push_back(make_request("r1", pb, 1.0f));
+      auto cfg = make_config(1u * page_bytes);
+      cfg.prefetch_on_create = false;
+      auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+      check(st.ok(), "stage15 schedule", st.message);
+      if (!st.ok()) { continue; }
+      {
+        auto v0 = mgr.get_buffer_view<uint32_t>("r0");
+        check(v0.ok(), "stage15 r0 view");
+        if (v0.ok())
+        {
+          stream << copy_u32(*v0.value, scratch_u32.view(), page_floats).dispatch(page_floats);
+        }
+      }
+      const luisa::string_view n0[1] = {"r0"};
+      auto f = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{n0, 1u});
+      check(f.ok() && *f.value > 0u, "stage15 in-flight fence");
+      // reset() with the wave in flight and no stream synchronize: it must
+      // drain conservatively before tearing the arenas down.
+      mgr.reset();
+      check(!mgr.valid(), "stage15 reset invalidates the manager");
+      check(mgr.stats().reader_fence_count == 0u, "stage15 reset clears telemetry");
+      stream.synchronize();
+      // Re-schedule on the same manager and verify no stale fence blocks.
+      luisa::vector<ReadOnlyBufferRequest> reqs2;
+      reqs2.push_back(make_request("r0", pa, 1.0f));
+      auto st2 = mgr.schedule(device, stream, std::move(reqs2), cfg);
+      check(st2.ok(), "stage15 re-schedule", st2.message);
+      if (st2.ok())
+      {
+        auto v0b = mgr.get_buffer_view<uint32_t>("r0");
+        check(v0b.ok(), "stage15 r0 view after re-schedule");
+        if (v0b.ok())
+        {
+          luisa::vector<uint32_t> got(page_floats);
+          stream << copy_u32(*v0b.value, scratch_u32.view(), page_floats).dispatch(page_floats)
+                 << scratch_u32.view(0u, page_floats).copy_to(luisa::span<uint32_t>{got}) << synchronize();
+          luisa::vector<uint32_t> want(page_floats);
+          std::memcpy(want.data(), pa.data(), pa.size());
+          check_exact_u32(got, want, "stage15 re-scheduled data intact");
+        }
+      }
+      mgr.reset();
+    }
+    // Destruction directly with an in-flight fenced wave and a queued H2D.
+    {
+      ReadOnlyBufferManager mgr;
+      luisa::vector<std::byte> pa = f32_payload(page_floats, 29000.0f);
+      luisa::vector<ReadOnlyBufferRequest> reqs;
+      reqs.push_back(make_request("d0", pa, 1.0f));
+      auto cfg = make_config(1u * page_bytes);
+      cfg.prefetch_on_create = false;
+      auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+      check(st.ok(), "stage15 destroy schedule", st.message);
+      if (st.ok())
+      {
+        auto v = mgr.get_buffer_view<float>("d0");
+        check(v.ok(), "stage15 destroy view");
+        if (v.ok())
+        {
+          stream << copy_f32(*v.value, scratch_f32.view(), page_floats).dispatch(page_floats);
+        }
+        const luisa::string_view n0[1] = {"d0"};
+        (void)mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{n0, 1u});
+      }
+      // mgr destroyed here with the wave in flight and the fence unfired.
+    }
+    stream.synchronize();
+    check(true, "stage15 repeated reset/destruction with callbacks and in-flight waves");
+  }
+
+   // Offload (sparse) entry: virtual view works while nonresident, does not
+   // force residency, and resolves to the same stable address range after a
+   // load + evict cycle.
+   {
+     auto cfg = make_config(1u * page_bytes);
+     cfg.prefetch_on_create = false;
+     ReadOnlyBufferManager mgr;
+     luisa::vector<std::byte> pa = f32_payload(page_floats, 17000.0f);
+     luisa::vector<ReadOnlyBufferRequest> reqs;
+     reqs.push_back(make_request("W0", pa, 1.0f));
+     auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+     check(st.ok(), "stage13 offload schedule", st.message);
+     check(!mgr.is_resident("W0"), "stage13 prefetch_on_create=false entry starts nonresident");
+     uint64_t sz = 0u;
+     auto vv = mgr.get_virtual_word_view("W0", sz);
+     check(vv.ok() && sz == pa.size(), "stage13 nonresident offload virtual view resolves");
+     check(!mgr.is_resident("W0"), "stage13 virtual view did NOT force residency");
+     uint64_t addr_before = 0u;
+     const bool is_cuda = luisa::string_view{device.backend_name()} == "cuda";
+     if (is_cuda && vv.ok()) { addr_before = vv.value->native_device_address; }
+     check(mgr.get_buffer_view<uint32_t>("W0").ok(), "stage13 W0 load");
+     check(mgr.is_resident("W0"), "stage13 W0 resident after load");
+     check(mgr.evict("W0").ok(), "stage13 W0 evict");
+     check(!mgr.is_resident("W0"), "stage13 W0 nonresident after evict");
+     uint64_t sz2 = 0u;
+     auto vv2 = mgr.get_virtual_word_view("W0", sz2);
+     check(vv2.ok() && sz2 == sz, "stage13 post-evict virtual view resolves");
+     if (vv.ok() && vv2.ok())
+     {
+       check(vv2.value->view.handle() == vv.value->view.handle() &&
+         vv2.value->view.offset_bytes() == vv.value->view.offset_bytes() &&
+         vv2.value->view.size() == vv.value->view.size(),
+         "stage13 virtual view identity stable across load/evict");
+       if (is_cuda)
+       {
+         check(vv2.value->native_device_address == addr_before && addr_before != 0u,
+           "stage13 CUDA virtual device address stable across load/evict");
+       }
+     }
+     mgr.reset();
+     luisa::vector<ReadOnlyBufferRequest> reqs2;
+     reqs2.push_back(make_persistent_request("P0", byte_payload(1024u, 5u), 256u));
+     auto st2 = mgr.schedule(device, stream, std::move(reqs2), make_config(2u * page_bytes));
+     check(st2.ok(), "stage13 persistent schedule", st2.message);
+     uint64_t psz = 0u;
+     auto pvv = mgr.get_virtual_word_view("P0", psz);
+     check(pvv.ok() && psz == 1024u, "stage13 persistent virtual view");
+     if (pvv.ok())
+     {
+       if (is_cuda) { check(pvv.value->native_device_address != 0u, "stage13 persistent CUDA virtual address nonzero"); }
+       else { check(pvv.value->native_device_address == 0u, "stage13 persistent non-CUDA virtual address is 0"); }
+     }
+     mgr.reset();
+     stream.synchronize();
+   }
+
+   // ---------------------------------------------------------------------------
+   // Stage 15 (PR-9B/9C/10A): parallel factory production + rollback,
+   // packed-content host cache, and dedicated upload stream + readiness events.
+   // ---------------------------------------------------------------------------
+   {
+     // --- PR-9B: bounded parallel factory production + deterministic rollback.
+     // 4 one-page factory units (one per page); all must materialize with the
+     // exact payload and the transaction semantics must leave residency
+     // unchanged when one job fails.
+     {
+       ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+       cfg.prefetch_on_create = false;
+       cfg.factory_inflight_bytes_limit = 2u * page_bytes;
+       ReadOnlyBufferManager mgr;
+       luisa::vector<std::byte> expect[4];
+       luisa::vector<ReadOnlyBufferRequest> reqs;
+       for (uint32_t i = 0u; i < 4u; ++i)
+       {
+         expect[i] = byte_payload(page_bytes, 100u + i);
+         ReadOnlyBufferRequest r;
+         r.name = luisa::string{"par"} + std::to_string(i).c_str();
+         r.byte_size = page_bytes;
+         auto payload = expect[i];
+         r.host_data_factory_into = [payload = std::move(payload)](luisa::vector<std::byte>& out) noexcept {
+           out = payload;
+           return Status::success();
+         };
+         reqs.push_back(std::move(r));
+       }
+       auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+       check(st.ok(), "stage15 parallel factory schedule", st.message);
+       if (st.ok())
+       {
+         luisa::vector<luisa::string> names;
+         for (uint32_t i = 0u; i < 4u; ++i) { names.emplace_back(luisa::string{"par"} + std::to_string(i).c_str()); }
+         luisa::vector<luisa::string_view> name_views;
+         for (const auto& n : names) { name_views.emplace_back(n); }
+         auto pst = mgr.prepare(luisa::span<const luisa::string_view>{name_views.data(), name_views.size()});
+         check(pst.ok(), "stage15 parallel factory prepare", pst.message);
+         if (pst.ok())
+         {
+           for (uint32_t i = 0u; i < 4u; ++i)
+           {
+             check(verify_u32(mgr, names[i].c_str(), expect[i]), "stage15 parallel factory bytes bit-exact");
+           }
+         }
+       }
+       mgr.reset();
+       stream.synchronize();
+     }
+     // Transactional rollback: one failing factory among successes leaves the
+     // residency untouched and no partial host payload behind.
+     {
+       ReadOnlyBufferScheduleConfig cfg = make_config(2u * page_bytes);
+       cfg.prefetch_on_create = false;
+       ReadOnlyBufferManager mgr;
+       luisa::vector<ReadOnlyBufferRequest> reqs;
+       reqs.push_back(make_request("ok0", byte_payload(1024u, 5u)));
+       reqs.push_back(make_request("ok1", byte_payload(1024u, 6u)));
+       {
+         ReadOnlyBufferRequest bad;
+         bad.name = "bad";
+         bad.byte_size = page_bytes;
+         bad.host_data_factory_into = [](luisa::vector<std::byte>&) noexcept {
+           return Status::error(StatusCode::io_error, "stage15 injected failure", "bad");
+         };
+         reqs.push_back(std::move(bad));
+       }
+       auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+       check(st.ok(), "stage15 rollback schedule", st.message);
+       if (st.ok())
+       {
+         // prefetch_on_create=false starts all units nonresident; load ok0/ok1
+       // via individual pin acquisitions so later eviction is legal, then try
+       // a batch containing the failing factory.
+       check(mgr.pin("ok0").ok() && mgr.pin("ok1").ok(), "stage15 rollback preload ok units");
+       check(mgr.unpin("ok0").ok() && mgr.unpin("ok1").ok(), "stage15 rollback unpin ok units");
+       const auto before = mgr.stats();
+         check(mgr.evict("ok0").ok() && mgr.evict("ok1").ok(), "stage15 rollback evict ok units");
+         const auto mid = mgr.stats();
+         const luisa::string_view batch_arr[] = {"ok0", "ok1", "bad"};
+         auto pst = mgr.prepare(luisa::span<const luisa::string_view>{batch_arr, 3u});
+         check(!pst.ok() && pst.code == StatusCode::io_error && pst.detail == "bad",
+               "stage15 rollback returns the failing factory error");
+         check(mgr.stats().resident_pages == mid.resident_pages,
+               "stage15 rollback left residency unchanged");
+         check(mgr.stats().lazy_host_bytes == mid.lazy_host_bytes,
+               "stage15 rollback retained no partial lazy bytes");
+         (void)before;
+       }
+       mgr.reset();
+       stream.synchronize();
+     }
+     // --- PR-9C: packed-content host cache hit/miss.
+     {
+       ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+       cfg.prefetch_on_create = false;
+       cfg.host_content_cache_bytes = 2u * page_bytes;
+       ReadOnlyBufferManager mgr;
+       luisa::vector<ReadOnlyBufferRequest> reqs;
+       uint32_t calls_a = 0u, calls_b = 0u, calls_c = 0u;
+       auto make_fac_req = [&](const char* name, const char* key, uint64_t seed, uint32_t* calls) {
+         ReadOnlyBufferRequest r;
+         r.name = name;
+         r.byte_size = 4096u;
+         r.content_key = key;
+         r.host_data_factory_into = [seed, calls](luisa::vector<std::byte>& out) noexcept {
+           ++(*calls);
+           luisa::vector_resize(out, 4096u);
+           for (size_t i = 0u; i < out.size(); ++i)
+           {
+             out[i] = static_cast<std::byte>((seed + i) & 0xffu);
+           }
+           return Status::success();
+         };
+         return r;
+       };
+       reqs.push_back(make_fac_req("c0", "keyA", 11u, &calls_a));
+       reqs.push_back(make_fac_req("c1", "keyB", 22u, &calls_b));
+       reqs.push_back(make_fac_req("c2", "keyC", 33u, &calls_c));
+       auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+       check(st.ok(), "stage15 cache schedule", st.message);
+       if (st.ok())
+       {
+         auto v0 = mgr.get_buffer_view<float>("c0");
+         check(v0.ok() && calls_a == 1u, "stage15 cache miss calls factory once");
+         auto v1 = mgr.get_buffer_view<float>("c1");
+         check(v1.ok() && calls_b == 1u, "stage15 cache second miss");
+         auto v2 = mgr.get_buffer_view<float>("c2");
+         check(v2.ok() && calls_c == 1u, "stage15 cache third miss");
+         check(mgr.stats().content_cache_misses == 3u, "stage15 cache miss counter");
+         check(mgr.stats().content_cache_bytes <= 2u * page_bytes, "stage15 cache stays within its byte bound");
+         // Evict and reload the most-recently-used entry: the cache serves it
+         // (the other two keys were evicted as LRU), so its factory is not
+         // called again.
+         const uint32_t c_calls_before = calls_c;
+         check(mgr.evict("c2").ok(), "stage15 cache evict c2");
+         auto r2 = mgr.get_buffer_view<float>("c2");
+         check(r2.ok(), "stage15 cache reload c2");
+         check(calls_c == c_calls_before, "stage15 cache hit skipped the factory");
+         check(mgr.stats().content_cache_hits >= 1u, "stage15 cache hit counter");
+         mgr.reset();
+         stream.synchronize();
+       }
+     }
+     // --- PR-9B/9C: cache-enabled misses use the SAME bounded parallel
+     // production path as uncached factories (no serial fallback, no
+     // condition_variable wait on a fiber worker). Controlled-delay factories
+     // prove actual overlap with cache ON and OFF, duplicate keys invoke ONE
+     // producer, cache-on failure rolls back entries/residency/claims, a cache
+     // hit with a mismatched byte size fails closed with invalid_argument
+     // without asserting, and exact bytes + LRU stay correct.
+     {
+       // Bind a 2-worker fiber scheduler for this block when the process has
+       // none (marl allows one bound scheduler per thread; reuse an existing
+       // binding). Two workers are the minimum that lets luisa::fiber::parallel
+       // actually run two producers concurrently.
+       luisa::optional<luisa::fiber::scheduler> owned_scheduler{luisa::nullopt};
+       if (marl::Scheduler::get() == nullptr) { owned_scheduler.emplace(2u); }
+       check(luisa::fiber::worker_thread_count() >= 2u, "stage15 fiber scheduler has >= 2 workers");
+
+       // Shared across the whole batch: max_live >= 2 proves two producer
+       // invocations were actually live at the same time.
+       struct OverlapCounters {
+         std::atomic<uint32_t> live{0u};
+         std::atomic<uint32_t> max_live{0u};
+       };
+       struct ParallelProbe {
+         OverlapCounters* overlap{nullptr};
+         std::atomic<uint32_t> calls{0u};
+         uint64_t bytes{0u};
+         uint8_t seed{0u};
+         bool fail{false};
+       };
+       const auto make_parallel_req = [&](luisa::string name, ParallelProbe* probe,
+                                          const char* key = nullptr) {
+         ReadOnlyBufferRequest r;
+         r.name = std::move(name);
+         r.byte_size = probe->bytes;
+         if (key != nullptr) { r.content_key = key; }
+         r.type = ReadOnlyBufferType::Offload;
+         r.host_data_factory_into = [probe](luisa::vector<std::byte>& out) noexcept -> Status {
+           ++probe->calls;
+           auto* ov = probe->overlap;
+           const uint32_t now = ++ov->live;
+           uint32_t prev = ov->max_live.load(std::memory_order_relaxed);
+           while (now > prev &&
+                  !ov->max_live.compare_exchange_weak(prev, now, std::memory_order_relaxed)) {}
+           // Bounded wait for a peer producer so overlap is observable; a
+           // serial implementation times out with max_live == 1.
+           const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+           while (ov->live.load(std::memory_order_relaxed) < 2u &&
+                  std::chrono::steady_clock::now() < deadline) {
+             std::this_thread::yield();
+           }
+           if (probe->fail) {
+             --ov->live;
+             // Seed-tagged detail so ordering checks can identify WHICH
+             // producer's error was returned (lowest stable job index).
+             return Status::error(StatusCode::io_error, "stage15 cache-enabled injected failure",
+                                  luisa::format("cachebad-{:02x}", static_cast<unsigned>(probe->seed)));
+           }
+           luisa::vector_resize(out, static_cast<size_t>(probe->bytes));
+           for (size_t i = 0u; i < out.size(); ++i) {
+             out[i] = static_cast<std::byte>((probe->seed + i) & 0xffu);
+           }
+           --ov->live;
+           return Status::success();
+         };
+         return r;
+       };
+
+       // 1) Actual overlap with cache OFF and cache ON (bounded by the 2-worker
+       // scheduler; 2 one-page producers in one batch).
+       for (const bool cache_on : {false, true}) {
+         ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+         cfg.prefetch_on_create = false;
+         cfg.pack_small_buffers = false;
+         cfg.factory_inflight_bytes_limit = 2u * kSmallBytes;
+         if (cache_on) { cfg.host_content_cache_bytes = 4u * kSmallBytes; }
+         OverlapCounters overlap;
+         ParallelProbe probes[2];
+         luisa::vector<ReadOnlyBufferRequest> reqs;
+         for (uint32_t i = 0u; i < 2u; ++i) {
+           probes[i].overlap = &overlap;
+           probes[i].bytes = kSmallBytes;
+           probes[i].seed = static_cast<uint8_t>(0x20u + i);
+           const auto key = luisa::string{"ovk"} + std::to_string(i).c_str();
+           reqs.push_back(make_parallel_req(luisa::string{"ov"} + std::to_string(i).c_str(),
+                                            &probes[i], cache_on ? key.c_str() : nullptr));
+         }
+         ReadOnlyBufferManager mgr;
+         auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+         check(st.ok(), cache_on ? "stage15 parallel overlap (cache on) schedule"
+                                 : "stage15 parallel overlap (cache off) schedule", st.message);
+         if (st.ok()) {
+           const luisa::string_view names[2] = {"ov0", "ov1"};
+           auto pst = mgr.prepare(luisa::span<const luisa::string_view>{names, 2u});
+           check(pst.ok(), cache_on ? "stage15 parallel overlap (cache on) prepare"
+                                    : "stage15 parallel overlap (cache off) prepare", pst.message);
+           if (pst.ok()) {
+             check(overlap.max_live.load() >= 2u,
+                   cache_on ? "stage15 cache-enabled misses actually overlap (max_live >= 2)"
+                            : "stage15 uncached factories actually overlap (max_live >= 2)");
+             check(probes[0].calls.load() == 1u && probes[1].calls.load() == 1u,
+                   cache_on ? "stage15 cache-on producers invoke factories exactly once"
+                            : "stage15 cache-off producers invoke factories exactly once");
+             for (uint32_t i = 0u; i < 2u; ++i) {
+               luisa::vector<std::byte> expect(kSmallBytes);
+               for (size_t k = 0u; k < expect.size(); ++k) {
+                 expect[k] = static_cast<std::byte>((probes[i].seed + k) & 0xffu);
+               }
+               const auto n = luisa::string{"ov"} + std::to_string(i).c_str();
+               check(verify_u32(mgr, n.c_str(), expect),
+                     cache_on ? "stage15 cache-on parallel bytes bit-exact"
+                              : "stage15 cache-off parallel bytes bit-exact");
+             }
+             const auto s = mgr.stats();
+             const uint64_t owned = s.lazy_host_bytes + s.factory_pool_bytes +
+                                    s.host_inflight_factory_bytes + s.content_cache_bytes;
+             check(s.host_retained_offload_bytes == owned && owned >= 2u * kSmallBytes,
+                   "stage15 parallel retained invariant holds");
+             if (cache_on) {
+               check(s.content_cache_bytes == 2u * kSmallBytes,
+                     "stage15 cache-on parallel production inserts both blobs");
+             }
+           }
+         }
+         mgr.reset();
+       }
+
+       // 2) Duplicate key within one batch invokes ONE unique producer; both
+       // entries receive byte-identical committed bytes; a later reload after
+       // eviction is served from the cache with zero factory calls.
+       {
+         ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+         cfg.prefetch_on_create = false;
+         cfg.pack_small_buffers = false;
+         cfg.factory_inflight_bytes_limit = 2u * kSmallBytes;
+         cfg.host_content_cache_bytes = 2u * kSmallBytes;
+         OverlapCounters overlap;
+         ParallelProbe producer;
+         producer.overlap = &overlap;
+         producer.bytes = kSmallBytes;
+         producer.seed = 0x5Au;
+         luisa::vector<ReadOnlyBufferRequest> reqs;
+         reqs.push_back(make_parallel_req("dup0", &producer, "dupKey"));
+         reqs.push_back(make_parallel_req("dup1", &producer, "dupKey"));
+         ReadOnlyBufferManager mgr;
+         auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+         check(st.ok(), "stage15 duplicate-key schedule", st.message);
+         if (st.ok()) {
+           const luisa::string_view names[2] = {"dup0", "dup1"};
+           auto pst = mgr.prepare(luisa::span<const luisa::string_view>{names, 2u});
+           check(pst.ok(), "stage15 duplicate-key prepare", pst.message);
+           if (pst.ok()) {
+             check(producer.calls.load() == 1u, "stage15 duplicate key invokes one unique producer");
+             luisa::vector<std::byte> expect(kSmallBytes);
+             for (size_t k = 0u; k < expect.size(); ++k) {
+               expect[k] = static_cast<std::byte>((producer.seed + k) & 0xffu);
+             }
+             check(verify_u32(mgr, "dup0", expect) && verify_u32(mgr, "dup1", expect),
+                   "stage15 duplicate-key entries hold byte-identical committed bytes");
+             check(mgr.stats().content_cache_misses == 1u, "stage15 duplicate key records one cache miss");
+             check(mgr.evict("dup0").ok() && mgr.evict("dup1").ok(), "stage15 duplicate-key evict both");
+             const luisa::string_view one[1] = {"dup1"};
+             auto pst2 = mgr.prepare(luisa::span<const luisa::string_view>{one, 1u});
+             check(pst2.ok(), "stage15 duplicate-key second prepare", pst2.message);
+             check(producer.calls.load() == 1u, "stage15 duplicate-key reload is a cache hit with zero factory calls");
+             if (pst2.ok()) { check(verify_u32(mgr, "dup1", expect), "stage15 duplicate-key reload bytes bit-exact"); }
+           }
+         }
+         mgr.reset();
+       }
+
+       // 3) Cache-on failure rollback: one failing producer among successes
+       // leaves residency and entries unchanged, inserts NO cache entries,
+       // clears/notifies every inflight claim (a retry succeeds without
+       // hanging), and then commits exact bytes on success.
+       {
+         ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+         cfg.prefetch_on_create = false;
+         cfg.pack_small_buffers = false;
+         cfg.factory_inflight_bytes_limit = 2u * kSmallBytes;
+         cfg.host_content_cache_bytes = 4u * kSmallBytes;
+         OverlapCounters overlap;
+         ParallelProbe probes[3];
+         luisa::vector<ReadOnlyBufferRequest> reqs;
+         for (uint32_t i = 0u; i < 3u; ++i) {
+           probes[i].overlap = &overlap;
+           probes[i].bytes = kSmallBytes;
+           probes[i].seed = static_cast<uint8_t>(0x70u + i);
+           const auto key = luisa::string{"fbk"} + std::to_string(i).c_str();
+           const auto nm = luisa::string{"fb"} + std::to_string(i).c_str();
+           reqs.push_back(make_parallel_req(nm, &probes[i], key.c_str()));
+         }
+         probes[1].fail = true;
+         ReadOnlyBufferManager mgr;
+         auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+         check(st.ok(), "stage15 cache rollback schedule", st.message);
+         if (st.ok()) {
+           const luisa::string_view names[3] = {"fb0", "fb1", "fb2"};
+           auto pst = mgr.prepare(luisa::span<const luisa::string_view>{names, 3u});
+           check(!pst.ok() && pst.code == StatusCode::io_error && pst.detail == "cachebad-71",
+                 "stage15 cache rollback returns the failing factory error");
+           const auto mid = mgr.stats();
+           check(mid.resident_pages == 0u && mid.lazy_host_bytes == 0u &&
+                     !mgr.is_resident("fb0") && !mgr.is_resident("fb1") && !mgr.is_resident("fb2"),
+                 "stage15 cache rollback leaves residency and entries unchanged");
+           check(mid.content_cache_bytes == 0u, "stage15 cache rollback inserts no cache entries");
+           check(mid.host_retained_offload_bytes ==
+                     mid.factory_pool_bytes + mid.host_inflight_factory_bytes + mid.content_cache_bytes,
+                 "stage15 cache rollback retained invariant holds");
+           // Retry with the failing producer fixed: the released claims and
+           // rolled-back blocks must allow the batch to run again.
+           probes[1].fail = false;
+           auto pst2 = mgr.prepare(luisa::span<const luisa::string_view>{names, 3u});
+           check(pst2.ok(), "stage15 cache rollback retry succeeds (claims released)", pst2.message);
+           if (pst2.ok()) {
+             check(mgr.stats().content_cache_bytes == 3u * kSmallBytes,
+                   "stage15 cache rollback retry inserts all blobs on success");
+             for (uint32_t i = 0u; i < 3u; ++i) {
+               luisa::vector<std::byte> expect(kSmallBytes);
+               for (size_t k = 0u; k < expect.size(); ++k) {
+                 expect[k] = static_cast<std::byte>((probes[i].seed + k) & 0xffu);
+               }
+               const auto nm = luisa::string{"fb"} + std::to_string(i).c_str();
+               check(verify_u32(mgr, nm.c_str(), expect), "stage15 cache rollback retry bytes bit-exact");
+             }
+           }
+         }
+         mgr.reset();
+       }
+
+       // 4) Cache hit with a different declared byte size fails closed with
+       // invalid_argument (no assert/abort), does not call the factory, and
+       // leaves the cached blob and entry state intact.
+       {
+         ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+         cfg.prefetch_on_create = false;
+         cfg.pack_small_buffers = false;
+         cfg.host_content_cache_bytes = 2u * kSmallBytes;
+         OverlapCounters overlap;
+         ParallelProbe pa, pb;
+         pa.overlap = &overlap;
+         pb.overlap = &overlap;
+         pa.bytes = kSmallBytes;
+         pa.seed = 0x11u;
+         pb.bytes = kSmallBytes / 2u;
+         pb.seed = 0x22u;
+         luisa::vector<ReadOnlyBufferRequest> reqs;
+         reqs.push_back(make_parallel_req("szA", &pa, "szKey"));
+         reqs.push_back(make_parallel_req("szB", &pb, "szKey"));
+         ReadOnlyBufferManager mgr;
+         auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+         check(st.ok(), "stage15 cache size-mismatch schedule", st.message);
+         if (st.ok()) {
+           auto va = mgr.get_buffer_view<uint32_t>("szA");
+           check(va.ok() && pa.calls.load() == 1u, "stage15 cache size-mismatch first entry caches its blob");
+           const auto cached_before = mgr.stats().content_cache_bytes;
+           auto vb = mgr.get_buffer_view<uint32_t>("szB");
+           check(!vb.ok() && vb.status.code == StatusCode::invalid_argument &&
+                     vb.status.detail == "content_key",
+                 "stage15 cache-hit byte-size mismatch returns invalid_argument without asserting");
+           check(!mgr.is_resident("szB") && pb.calls.load() == 0u,
+                 "stage15 cache-hit byte-size mismatch leaves the entry nonresident and skips the factory");
+           check(mgr.stats().content_cache_bytes == cached_before && cached_before == kSmallBytes,
+                 "stage15 cache-hit byte-size mismatch leaves the cached blob intact");
+           luisa::vector<std::byte> expect(kSmallBytes);
+           for (size_t k = 0u; k < expect.size(); ++k) {
+             expect[k] = static_cast<std::byte>((pa.seed + k) & 0xffu);
+           }
+           check(verify_u32(mgr, "szA", expect), "stage15 cache-hit size-mismatch entry bytes intact");
+         }
+         mgr.reset();
+       }
+
+       // 5) Equivalent prepare() name orders select the same lowest stable
+       // failing unit (canonical sorting by unit/buffer index), with cache on.
+       {
+         ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+         cfg.prefetch_on_create = false;
+         cfg.pack_small_buffers = false;
+         cfg.host_content_cache_bytes = 4u * kSmallBytes;
+         OverlapCounters overlap;
+         ParallelProbe probes[3];
+         luisa::vector<ReadOnlyBufferRequest> reqs;
+         for (uint32_t i = 0u; i < 3u; ++i) {
+           probes[i].overlap = &overlap;
+           probes[i].bytes = kSmallBytes;
+           probes[i].seed = static_cast<uint8_t>(0x30u + i);
+           probes[i].fail = true; // every producer fails with its own detail
+           const auto key = luisa::string{"ordk"} + std::to_string(i).c_str();
+           const auto nm = luisa::string{"ord"} + std::to_string(i).c_str();
+           ReadOnlyBufferRequest r = make_parallel_req(nm, &probes[i], key.c_str());
+           reqs.push_back(std::move(r));
+         }
+         ReadOnlyBufferManager mgr;
+         auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+         check(st.ok(), "stage15 deterministic-order schedule", st.message);
+         if (st.ok()) {
+           const luisa::string_view forward_names[3] = {"ord0", "ord1", "ord2"};
+           const luisa::string_view reverse_names[3] = {"ord2", "ord0", "ord1"};
+           auto fwd = mgr.prepare(luisa::span<const luisa::string_view>{forward_names, 3u});
+           auto rev = mgr.prepare(luisa::span<const luisa::string_view>{reverse_names, 3u});
+           check(!fwd.ok() && !rev.ok() && fwd.code == rev.code &&
+                     fwd.message == rev.message && fwd.detail == rev.detail,
+                 "stage15 equivalent prepare orders select the same lowest stable failing unit");
+           check(mgr.stats().content_cache_bytes == 0u, "stage15 deterministic-order failure inserts nothing");
+         }
+         mgr.reset();
+       }
+     }
+     // --- PR-10A: dedicated upload stream + readiness event.
+     {
+       ReadOnlyBufferScheduleConfig cfg = make_config(4u * page_bytes);
+       cfg.prefetch_on_create = false;
+       cfg.enable_async_prefetch = true;
+       ReadOnlyBufferManager mgr;
+       luisa::vector<ReadOnlyBufferRequest> reqs;
+       luisa::vector<luisa::vector<std::byte>> expect(4u);
+       for (uint32_t i = 0u; i < 4u; ++i)
+       {
+         expect[i] = byte_payload(4096u, 900u + i);
+         reqs.push_back(make_request(("a" + std::to_string(i)).c_str(), expect[i]));
+       }
+       auto st = mgr.schedule(device, stream, std::move(reqs), cfg);
+       if (!st.ok())
+       {
+         check(st.code == StatusCode::unsupported, "stage15 async schedule unsupported or ok", st.message);
+       }
+       else
+       {
+         check(mgr.stats().upload_stream_enabled, "stage15 async upload stream enabled");
+         // Load all 4 units via one prepare (a wave): maps + uploads happen on
+         // the upload stream, the main stream waits on the ready event, and the
+         // kernel readback through the main stream must see the exact bytes.
+         luisa::vector<luisa::string> names;
+         for (uint32_t i = 0u; i < 4u; ++i) { names.emplace_back(luisa::string{"a"} + std::to_string(i).c_str()); }
+         luisa::vector<luisa::string_view> name_views;
+         for (const auto& n : names) { name_views.emplace_back(n); }
+         auto pst = mgr.prepare(luisa::span<const luisa::string_view>{name_views.data(), name_views.size()});
+         check(pst.ok(), "stage15 async prepare", pst.message);
+         if (pst.ok())
+         {
+           check(mgr.stats().upload_stream_wait_count >= 1u, "stage15 main stream waited on the ready event");
+           for (uint32_t i = 0u; i < 4u; ++i)
+           {
+             check(verify_u32(mgr, names[i].c_str(), expect[i]), "stage15 async uploaded bytes readable on main stream");
+           }
+           // Fenced eviction via the wave reader fence (upload stream unmap).
+           auto f = mgr.mark_buffers_reader_fenced(luisa::span<const luisa::string_view>{name_views.data(), name_views.size()});
+           check(f.ok(), "stage15 async wave fence");
+           check(mgr.evict("a0").ok(), "stage15 async evict a0");
+           // Reload after eviction (new map/upload on the upload stream).
+           auto r0 = mgr.get_buffer_view<float>("a0");
+           check(r0.ok(), "stage15 async reload a0");
+           if (r0.ok()) { check(verify_u32(mgr, "a0", expect[0]), "stage15 async reload bytes intact"); }
+           stream.synchronize();
+         }
+         mgr.reset();
+         check(!mgr.stats().upload_stream_enabled, "stage15 reset clears async state");
+         stream.synchronize();
+       }
+     }
+   }
 
     return summarize("qwen read-only buffer manager", argv[1]);
 }

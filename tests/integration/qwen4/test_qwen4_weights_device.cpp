@@ -24,6 +24,7 @@
 #include "inference/qwen4/qwen4_mock.h"
 #include "inference/qwen4/qwen4_model.h"
 #include "inference/qwen4/qwen4_weights.h"
+#include "inference/qwen4/qwen4_expert_directory.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -427,6 +428,308 @@ void run_offload_stress(Device& device, Stream& stream, uint32_t tile_bytes)
     (void)tile_bytes;
 }
 
+// PR-7B: ExpertWaveGuard::mark_submitted() reader-fence contract and the
+// manager's fenced eviction path under a tight budget (no full-stream
+// synchronize fallback once every unit has a wave fence).
+void run_wave_fence_tests(Device& device, Stream& stream)
+{
+    const auto g = Qwen4Geometry::mock_offload_stress(false);
+    auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+    check(mock.ok(), "fence: mock generate");
+    if (!mock.ok()) { return; }
+    Qwen4WeightConfig cfg;
+    cfg.format = Qwen4WeightFormat::bf16;
+    cfg.max_reserved_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+    auto probe = Qwen4WeightStore::create_from_mock(device, stream, *mock.value, cfg);
+    check(probe.ok(), "fence: probe create");
+    if (!probe.ok()) { return; }
+    const uint64_t persistent_bytes = (**probe.value).persistent_bytes();
+    const uint64_t page_bytes = (**probe.value).buffer_stats().page_size_bytes;
+    cfg.max_reserved_bytes = persistent_bytes + 8ull * page_bytes;
+    auto store = Qwen4WeightStore::create_from_mock(device, stream, *mock.value, cfg);
+    check(store.ok(), "fence: tight store create");
+    if (!store.ok()) { return; }
+    auto &s = **store.value;
+    check(s.max_wave_experts() == 8u, "fence: max_wave_experts == 8");
+    const uint32_t ids_a[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    const uint32_t ids_b[8] = {8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u};
+    const uint32_t ids_c[8] = {16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u};
+    {
+        auto wave = s.acquire_expert_wave(0u, false, ids_a);
+        check(wave.ok(), "fence: wave a acquire");
+        if (!wave.ok()) { return; }
+        // A never-submitted guard has no fence; the first mark_submitted()
+        // signals the reader timeline and returns the assigned fence, and a
+        // second call is a no-op returning 0.
+        check(wave.value->mark_submitted() > 0u, "fence: mark_submitted returns a fence");
+        check(wave.value->mark_submitted() == 0u, "fence: second mark_submitted is a no-op");
+        auto moved = std::move(*wave.value);
+        check(moved.mark_submitted() == 0u, "fence: moved-from mark_submitted is a no-op");
+        verify_wave(stream, moved, *mock.value, Qwen4WeightFormat::bf16, 64u, true, "fence: wave a bytes");
+    }
+    const auto after_a = s.buffer_stats();
+    check(after_a.reader_fence_count >= 1u, "fence: wave a signaled a reader fence");
+    check(after_a.eviction_full_sync_count == 0u,
+          "fence: wave a acquisition did not use the untracked full-stream fallback");
+    // Second wave (8 more experts) still fits the 8-page budget: no eviction,
+    // every unit carries its map+upload fence until the wave fences it.
+    {
+        auto wave = s.acquire_expert_wave(0u, false, ids_b);
+        check(wave.ok(), "fence: wave b acquire");
+        if (!wave.ok()) { return; }
+        const auto mid = s.buffer_stats();
+        check(mid.eviction_count == after_a.eviction_count, "fence: wave b fits without eviction");
+        check(wave.value->mark_submitted() > 0u, "fence: wave b mark_submitted");
+        verify_wave(stream, *wave.value, *mock.value, Qwen4WeightFormat::bf16, 64u, true,
+                    "fence: wave b bytes");
+    }
+    const auto after_b = s.buffer_stats();
+    // Third wave under the same 8-page budget must evict wave a's units; the
+    // eviction waits on their reader fence, never on a full-stream synchronize.
+    {
+        auto wave = s.acquire_expert_wave(0u, false, ids_c);
+        check(wave.ok(), "fence: wave c acquire");
+        if (!wave.ok()) { return; }
+        const auto mid = s.buffer_stats();
+        check(mid.eviction_count > after_b.eviction_count, "fence: wave c evicted earlier units");
+        check(mid.eviction_full_sync_count == after_b.eviction_full_sync_count,
+              "fence: fenced victims evict without the full-stream fallback");
+        check(mid.reader_wait_count + mid.reader_wait_skipped_count >
+                  after_b.reader_wait_count + after_b.reader_wait_skipped_count,
+              "fence: eviction went through the reader-fence path");
+        check(wave.value->mark_submitted() > 0u, "fence: wave c mark_submitted");
+        verify_wave(stream, *wave.value, *mock.value, Qwen4WeightFormat::bf16, 64u, true,
+                    "fence: wave c bytes");
+    }
+    // Reload wave a (evicted units remap and are uploaded again): the fresh
+    // map+upload fence is assigned before any view acquisition, so the next
+    // acquisition does not full-sync.
+    {
+        auto wave = s.acquire_expert_wave(0u, false, ids_a);
+        check(wave.ok(), "fence: wave a reload acquire");
+        if (wave.ok())
+        {
+            wave.value->mark_submitted();
+            verify_wave(stream, *wave.value, *mock.value, Qwen4WeightFormat::bf16, 64u, true,
+                        "fence: wave a reloaded bytes");
+        }
+    }
+    const auto final_stats = s.buffer_stats();
+    check(final_stats.eviction_full_sync_count == 0u,
+          "fence: all three waves used the reader-fence path only");
+    check(final_stats.reload_count > 0u, "fence: reloads happened");
+    s.trim_free_heaps();
+    stream.synchronize();
+}
+
+// PR-6A: expert device directory tests (persistent, sparse-resident,
+// evicted/remapped VAs, MTP channel, invalid/zero addresses, slot mapping,
+// bindless cleanliness after build).
+void run_directory_tests(Device& device, Stream& stream)
+{
+    const bool is_cuda = luisa::string_view{device.backend_name()} == "cuda";
+    // ---- (a) persistent store (disable_offload): all slots valid & stable --
+    {
+        const auto g = Qwen4Geometry::mock_small(false);
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+        check(mock.ok(), "dir: mock generate");
+        if (!mock.ok()) { return; }
+        Qwen4WeightConfig cfg;
+        cfg.format = Qwen4WeightFormat::bf16;
+        cfg.disable_offload = true;
+        cfg.max_reserved_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+        auto store = Qwen4WeightStore::create_from_mock(device, stream, *mock.value, cfg);
+        check(store.ok(), "dir: persistent store create");
+        if (!store.ok()) { return; }
+        auto dir = Qwen4ExpertDirectory::build(device, stream, **store.value);
+        check(dir.ok(), "dir: persistent build");
+        if (!dir.ok())
+        {
+            std::printf("  dir build failed: %s : %s\n", dir.status.message.c_str(),
+                        dir.status.detail.c_str());
+            return;
+        }
+        auto &d = **dir.value;
+        const uint32_t E = g.moe_num_experts;
+        const uint32_t L = g.num_layers;
+        check(d.slot_count() == L * E, "dir: persistent slot count == layers*experts (no MTP)");
+        check(!d.has_mtp(), "dir: persistent has_mtp false");
+        check(d.slot_of(0u, false, 0u) == 0u, "dir: slot_of layer0 e0");
+        check(d.slot_of(2u, false, 3u) == 2u * E + 3u, "dir: slot_of layer2 e3");
+        check(d.entries().size() == d.slot_count(), "dir: entries sized");
+        check(!d.bindless().dirty(), "dir: bindless clean after build");
+        for (uint32_t layer = 0u; layer < L; ++layer)
+        {
+            for (uint32_t e = 0u; e < E; ++e)
+            {
+                const auto &ent = d.entries()[d.slot_of(layer, false, e)];
+                check((ent.flags & 1u) != 0u, "dir: entry valid flag");
+                check((ent.flags & 2u) == 0u, "dir: entry trunk flag");
+                if (is_cuda)
+                {
+                    check(ent.device_address != 0u, "dir: persistent CUDA address nonzero");
+                }
+                else
+                {
+                    check(ent.device_address == 0u, "dir: non-CUDA device_address is 0");
+                }
+            }
+        }
+        if (is_cuda)
+        {
+            check(d.has_cuda_address_table(), "dir: CUDA address table present");
+            check(d.address_table().size() == d.slot_count(), "dir: CUDA address table size");
+            check(d.host_address_table().size() == d.slot_count(), "dir: host address table size");
+            auto dev_addrs = download_view(stream, d.address_table());
+            check(dev_addrs.size() == d.host_address_table().size(), "dir: downloaded address size");
+            bool same = dev_addrs.size() == d.host_address_table().size();
+            for (size_t i = 0u; same && i < dev_addrs.size(); ++i)
+            {
+                same = dev_addrs[i] == d.host_address_table()[i];
+            }
+            check(same, "dir: device address table == host table");
+            auto vv = (**store.value).expert_virtual_view(1u, false, 2u);
+            check(vv.ok(), "dir: store virtual view");
+            if (vv.ok())
+            {
+                check(vv.value->device_address == d.host_address_table()[d.slot_of(1u, false, 2u)],
+                      "dir: persistent address matches store virtual view");
+            }
+            check(d.tracked_device_bytes() == static_cast<uint64_t>(d.slot_count()) * sizeof(uint64_t),
+                  "dir: tracked bytes == address table bytes");
+        }
+        else
+        {
+            check(!d.has_cuda_address_table(), "dir: non-CUDA has no address table");
+            check(d.tracked_device_bytes() == 0u, "dir: non-CUDA tracked bytes 0");
+        }
+    }
+    // ---- (b) MTP channel: slots include trunk + MTP, MTP flag set ----------
+    {
+        const auto g = Qwen4Geometry::mock_small(true);
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+        check(mock.ok(), "dir mtp: mock generate");
+        if (!mock.ok()) { return; }
+        Qwen4WeightConfig cfg;
+        cfg.format = Qwen4WeightFormat::bf16;
+        cfg.disable_offload = true;
+        cfg.enable_mtp = true;
+        cfg.max_reserved_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+        auto store = Qwen4WeightStore::create_from_mock(device, stream, *mock.value, cfg);
+        check(store.ok(), "dir mtp: store create");
+        if (!store.ok()) { return; }
+        auto dir = Qwen4ExpertDirectory::build(device, stream, **store.value);
+        check(dir.ok(), "dir mtp: build");
+        if (!dir.ok()) { return; }
+        auto &d = **dir.value;
+        const uint32_t E = g.moe_num_experts;
+        const uint32_t L = g.num_layers;
+        check(d.has_mtp(), "dir mtp: has_mtp true");
+        check(d.trunk_slot_count() == L * E, "dir mtp: trunk slot count");
+        check(d.slot_count() == (L + 1u) * E, "dir mtp: total slots == (layers+1)*experts");
+        check(d.slot_of(0u, true, 3u) == L * E + 3u, "dir mtp: mtp slot mapping");
+        const auto &ment = d.entries()[d.slot_of(0u, true, 3u)];
+        check((ment.flags & 1u) != 0u && (ment.flags & 2u) != 0u, "dir mtp: mtp entry flags");
+        check(ment.layer == 0u && ment.expert_id == 3u, "dir mtp: mtp entry layer/expert");
+    }
+    // ---- (c) sparse Offload store: evicted/remapped VAs stay stable --------
+    {
+        const auto g = Qwen4Geometry::mock_offload_stress(false);
+        auto mock = Qwen4MockCheckpoint::generate(g, 0x5157454E34ull, Qwen4PleFormat::bf16);
+        check(mock.ok(), "dir sparse: mock generate");
+        if (!mock.ok()) { return; }
+        Qwen4WeightConfig cfg;
+        cfg.format = Qwen4WeightFormat::bf16;
+        cfg.max_reserved_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+        auto probe = Qwen4WeightStore::create_from_mock(device, stream, *mock.value, cfg);
+        check(probe.ok(), "dir sparse: probe create");
+        if (!probe.ok()) { return; }
+        const uint64_t persistent_bytes = (**probe.value).persistent_bytes();
+        const uint64_t page_bytes = (**probe.value).buffer_stats().page_size_bytes;
+        cfg.max_reserved_bytes = persistent_bytes + 8ull * page_bytes;
+        auto store = Qwen4WeightStore::create_from_mock(device, stream, *mock.value, cfg);
+        check(store.ok(), "dir sparse: tight store create");
+        if (!store.ok()) { return; }
+        auto &s = **store.value;
+        auto dir = Qwen4ExpertDirectory::build(device, stream, s);
+        check(dir.ok(), "dir sparse: build on tight store");
+        if (!dir.ok()) { return; }
+        auto &d = **dir.value;
+        check(d.slot_count() == g.num_layers * g.moe_num_experts, "dir sparse: slot count");
+        luisa::vector<uint64_t> addr_before;
+        if (is_cuda) { addr_before = d.host_address_table(); }
+        for (uint32_t w = 0u; w < 6u; ++w)
+        {
+            const uint32_t layer = w < 4u ? 0u : 1u;
+            const uint32_t base = (w % 4u) * 8u;
+            uint32_t ids[8];
+            for (uint32_t i = 0u; i < 8u; ++i) { ids[i] = base + i; }
+            auto wave = s.acquire_expert_wave(layer, false, ids);
+            check(wave.ok(), "dir sparse: wave acquire during churn");
+            if (!wave.ok()) { continue; }
+            verify_wave(stream, *wave.value, *mock.value, Qwen4WeightFormat::bf16, 64u, true, "dir sparse: wave bytes after build");
+        }
+        stream.synchronize();
+        check(s.buffer_stats().eviction_count > 0u, "dir sparse: churn evicted pages");
+        if (is_cuda)
+        {
+            check(d.host_address_table() == addr_before, "dir sparse: address table stable across eviction/remap");
+            auto dev_addrs = download_view(stream, d.address_table());
+            check(dev_addrs == addr_before, "dir sparse: device address table stable across eviction/remap");
+        }
+        auto dir2 = Qwen4ExpertDirectory::build(device, stream, s);
+        check(dir2.ok(), "dir sparse: rebuild");
+        if (dir2.ok())
+        {
+            check((*dir2.value)->slot_count() == d.slot_count(), "dir sparse: rebuild slot count");
+            if (is_cuda)
+            {
+                check((*dir2.value)->host_address_table() == d.host_address_table(),
+                      "dir sparse: rebuild address table identical");
+            }
+        }
+    }
+    // ---- (d) invalid / zero address validation + bad blob views -----------
+    {
+        uint64_t good[4] = {0x1000ull, 0x2000ull, 0x3000ull, 0x4000ull};
+        check(Qwen4ExpertDirectory::validate_address_table(luisa::span<const uint64_t>{good, 4u}, 256u).ok(),
+              "dir: valid address table accepted");
+        uint64_t zero[4] = {0x1000ull, 0x0ull, 0x3000ull, 0x4000ull};
+        auto rz = Qwen4ExpertDirectory::validate_address_table(luisa::span<const uint64_t>{zero, 4u}, 256u);
+        check(!rz.ok() && rz.code == StatusCode::internal_error, "dir: zero address rejected");
+        uint64_t overflow[2] = {0xFFFFFFFFFFFFFF00ull, 0x1000ull};
+        auto ro = Qwen4ExpertDirectory::validate_address_table(luisa::span<const uint64_t>{overflow, 2u}, 512u);
+        check(!ro.ok(), "dir: 64-bit offset overflow rejected");
+        auto re = Qwen4ExpertDirectory::validate_address_table(luisa::span<const uint64_t>{}, 256u);
+        check(!re.ok() && re.code == StatusCode::invalid_argument, "dir: empty address table rejected");
+        auto rb = Qwen4ExpertDirectory::validate_address_table(luisa::span<const uint64_t>{good, 4u}, 0u);
+        check(!rb.ok() && rb.code == StatusCode::invalid_argument, "dir: zero blob size rejected");
+        auto buf = device.create_buffer<uint32_t>(64u);
+        compute::BufferView<uint32_t> views[2] = {buf.view(), buf.view()};
+        auto bad_count = Qwen4ExpertDirectory::build_from_blobs(device, stream, 256u, 1u, 2u, false,
+                                                                luisa::span<const compute::BufferView<uint32_t>>{views, 1u},
+                                                                luisa::span<const uint64_t>{});
+        check(!bad_count.ok() && bad_count.status.code == StatusCode::invalid_argument,
+              "dir: blob view count mismatch rejected");
+        compute::BufferView<uint32_t> small[2] = {buf.view(0u, 64u), buf.view(0u, 64u)};
+        auto bad_size = Qwen4ExpertDirectory::build_from_blobs(device, stream, 512u, 1u, 2u, false,
+                                                               luisa::span<const compute::BufferView<uint32_t>>{small, 2u},
+                                                               luisa::span<const uint64_t>{});
+        check(!bad_size.ok() && bad_size.status.code == StatusCode::invalid_argument,
+              "dir: blob view size mismatch rejected");
+        if (is_cuda)
+        {
+            uint64_t zero2[2] = {0u, 0u};
+            auto bad_addr = Qwen4ExpertDirectory::build_from_blobs(
+                device, stream, 256u, 1u, 2u, false,
+                luisa::span<const compute::BufferView<uint32_t>>{views, 2u},
+                luisa::span<const uint64_t>{zero2, 2u});
+            check(!bad_addr.ok() && bad_addr.status.code == StatusCode::internal_error,
+                  "dir: CUDA zero address build rejected");
+        }
+    }
+}
+
 }// namespace
 
 int main(int argc, char** argv)
@@ -460,6 +763,8 @@ int main(int argc, char** argv)
     run_format(device, stream, Qwen4WeightFormat::q8_0, 32u, "create q8_0");
     run_format(device, stream, Qwen4WeightFormat::w4_a16, 32u, "create w4_a16");
     run_offload_stress(device, stream, 0u);
+    run_wave_fence_tests(device, stream);
+    run_directory_tests(device, stream);
     stream.synchronize();
     return summarize("qwen4 weights device", argv[1]);
 }

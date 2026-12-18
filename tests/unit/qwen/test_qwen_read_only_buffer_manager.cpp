@@ -444,6 +444,162 @@ void test_preallocation() {
 }
 
 // ---------------------------------------------------------------------------
+// PR-9A planner policy: balanced_groups + dynamic reserve + min_dynamic_pages
+// ---------------------------------------------------------------------------
+void test_planner_balanced_groups() {
+    // 4 groups, 4 one-page units each, budget 8 pages: round-robin gives every
+    // group 2 pages even though group 0 has the highest importance (the global
+    // value-density policy would give group 0 all 4 pages).
+    {
+        ReadOnlyBufferPlanInput in[16];
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const float imp = g == 0u ? 100.0f - static_cast<float>(e) * 0.1f
+                                          : 1.0f + static_cast<float>(g) * 0.1f;
+                in[g * 4u + e] = make_input(kPage, imp, 1u, 256u, g, false);
+            }
+        }
+        auto c = make_config(8u * kPage);
+        c.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+        c.preallocate_budget_ratio = 1.0f;
+        auto r = plan(in, c);
+        expect(r.ok());
+        expect(r.value->preallocated_pages == 8u);
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            uint32_t pages = 0u;
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                if (r.value->placements[g * 4u + e].preallocated) { ++pages; }
+            }
+            expect(pages == 2u);
+        }
+        // The default policy is unchanged: group 0 (importance 100) takes all 4
+        // pages of its own, then the remaining 4 pages go to the highest of the
+        // other groups (group 3).
+        auto c_default = make_config(8u * kPage);
+        c_default.preallocate_budget_ratio = 1.0f;
+        auto rd = plan(in, c_default);
+        expect(rd.ok());
+        expect(rd.value->preallocated_pages == 8u);
+        uint32_t g0 = 0u;
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            if (rd.value->placements[e].preallocated) { ++g0; }
+        }
+        expect(g0 == 4u);
+    }
+    // Unequal group sizes / multi-page units: whole units are never split and
+    // the round-robin finishes with density assignment for leftover pages.
+    {
+        ReadOnlyBufferPlanInput in[] = {
+            make_input(kPage, 1.0f, 1u, 256u, 0u, false),
+            make_input(3u * kPage, 1.0f, 1u, 256u, 0u, false),// 3 pages, group 0
+            make_input(kPage, 1.0f, 1u, 256u, 1u, false),
+            make_input(kPage, 1.0f, 1u, 256u, 2u, false),
+        };
+        auto c = make_config(4u * kPage);
+        c.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+        c.preallocate_budget_ratio = 1.0f;
+        auto r = plan(in, c);
+        expect(r.ok());
+        // Round 1: group 0 picks unit 0 (1 page), group 1 picks unit 2 (1 page),
+        // group 2 picks unit 3 (1 page); remaining 1 page; group 1/2 exhausted,
+        // group 0's next unit is 3 pages (does not fit) -> density fallback finds
+        // nothing -> 3 preallocated pages total (no split of unit 1).
+        expect(r.value->preallocated_pages == 3u);
+        expect(r.value->placements[0].preallocated);
+        expect(!r.value->placements[1].preallocated);
+        expect(r.value->placements[2].preallocated);
+        expect(r.value->placements[3].preallocated);
+    }
+    // Dynamic reserve: ratio 0.25 on 8 non-pinned pages leaves 2 pages outside
+    // static preallocation, so only 6 are preallocated even at budget ratio 1.
+    {
+        ReadOnlyBufferPlanInput in[8];
+        for (uint32_t i = 0u; i < 8u; ++i) { in[i] = make_input(kPage, 1.0f + static_cast<float>(i)); }
+        auto c = make_config(8u * kPage);
+        c.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+        c.preallocate_budget_ratio = 1.0f;
+        c.dynamic_reserve_ratio = 0.25f;
+        auto r = plan(in, c);
+        expect(r.ok());
+expect(r.value->preallocated_pages == 6u);
+ }
+ // The preallocation and dynamic-reserve ratios compose on the non-pinned
+ // budget exactly once (100 * 0.5 * 0.75 = 37 whole pages), independently of
+ // the four-page minimum wave reserve.
+ {
+ ReadOnlyBufferPlanInput in[100];
+ for (uint32_t i = 0u; i < 100u; ++i) { in[i] = make_input(kPage, 1.0f); }
+ auto c = make_config(100u * kPage);
+ c.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+ c.preallocate_budget_ratio = 0.5f;
+ c.dynamic_reserve_ratio = 0.25f;
+ c.min_dynamic_pages = 4u;
+ auto r = plan(in, c);
+ expect(r.ok());
+ expect(r.value->preallocated_pages == 37u);
+ c.dynamic_reserve_ratio = 0.0f;
+ c.preallocate_budget_ratio = 1.0f;
+ c.min_dynamic_pages = 30u;
+ r = plan(in, c);
+ expect(r.ok());
+ expect(r.value->preallocated_pages == 70u);
+ }
+ // min_dynamic_pages: keeps at least one maximum wave of pages outside
+    // static preallocation and fails closed when pinned + wave cannot fit.
+    {
+        ReadOnlyBufferPlanInput in[8];
+        for (uint32_t i = 0u; i < 8u; ++i) { in[i] = make_input(kPage, 1.0f); }
+        auto c = make_config(8u * kPage);
+        c.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+        c.preallocate_budget_ratio = 1.0f;
+        c.min_dynamic_pages = 3u;
+        auto r = plan(in, c);
+        expect(r.ok());
+        expect(r.value->preallocated_pages == 5u);
+        // Pinned 6 pages + min_dynamic 3 pages > 8-page budget -> out_of_memory.
+        ReadOnlyBufferPlanInput pinned_in[8];
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            pinned_in[i] = make_input(kPage, 1.0f, 1u, 256u, 0u, i < 6u);
+        }
+        c.min_dynamic_pages = 3u;
+        auto bad = plan(pinned_in, c);
+        expect(!bad.ok() && bad.status.code == StatusCode::out_of_memory &&
+               bad.status.detail == "min_dynamic_pages");
+    }
+    // Invalid policy / reserve values fail closed.
+    {
+        const ReadOnlyBufferPlanInput in[] = {make_input(kPage)};
+        auto c = make_config(4u * kPage);
+        c.dynamic_reserve_ratio = -0.1f;
+        expect(plan(in, c).status.code == StatusCode::invalid_argument);
+        c.dynamic_reserve_ratio = 1.1f;
+        expect(plan(in, c).status.code == StatusCode::invalid_argument);
+        c.dynamic_reserve_ratio = std::numeric_limits<float>::quiet_NaN();
+        expect(plan(in, c).status.code == StatusCode::invalid_argument);
+        c.dynamic_reserve_ratio = 0.0f;
+        c.planner_policy = static_cast<ReadOnlyBufferPlannerPolicy>(7u);
+        expect(plan(in, c).status.code == StatusCode::invalid_argument);
+    }
+    // Deterministic: identical inputs produce identical plans.
+    {
+        ReadOnlyBufferPlanInput in[6];
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            in[i] = make_input(kPage, 1.0f, 1u, 256u, i % 3u, false);
+        }
+        auto c = make_config(6u * kPage);
+        c.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+        c.preallocate_budget_ratio = 0.5f;
+        auto a = plan(in, c);
+        auto b = plan(in, c);
+        expect(a.ok() && b.ok());
+        expect(a.value->preallocated_pages == b.value->preallocated_pages);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            expect(a.value->placements[i].preallocated == b.value->placements[i].preallocated);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Eviction scoring
 // ---------------------------------------------------------------------------
 EvictionCandidate cand(uint32_t unit, uint32_t pages, uint64_t tick, double imp) {
@@ -717,6 +873,7 @@ static auto test_qwen_read_only_buffer_manager_registration = [] {
     "qwen_robuf_packing"_test = [] { test_packing(); };
     "qwen_robuf_multi_arena"_test = [] { test_multi_arena(); };
     "qwen_robuf_preallocation"_test = [] { test_preallocation(); };
+    "qwen_robuf_planner_balanced_groups"_test = [] { test_planner_balanced_groups(); };
     "qwen_robuf_eviction_scoring"_test = [] { test_eviction_scoring(); };
     "qwen_robuf_persistent_and_offload"_test = [] { test_persistent_and_offload(); };
     return 0;

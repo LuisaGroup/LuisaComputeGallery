@@ -2,10 +2,12 @@
 // Rule 1: only routed MoE experts are offloadable; everything else is
 // persistent. No exceptions, no RTTI.
 #include "inference/qwen4/qwen4_weights.h"
+#include "inference/qwen4/qwen4_profile.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -19,9 +21,9 @@ namespace luisa::qwen4
 {
 
 // Host-side resources of the raw Q8_0 expert repack (W1):
-// - raw[3]: one reusable GGUF read scratch per matrix worker (grow-only, so a
-//   miss reuses capacity across chunks, sources and experts instead of
-//   allocating a fresh multi-MiB vector per matrix);
+// - raw[3]: one reusable GGUF read scratch per matrix worker (grow-only across
+//   chunks and sources within one expert job). Concurrent expert jobs own
+//   independent resources so their scratch can never alias;
 // - read_mutex: serializes the non-mmap GGUF stdio fallback, whose FILE* is
 //   shared; mapped readers are lock-free and concurrent;
 // - owned_scheduler: bound lazily only when parallel repacking is requested
@@ -33,6 +35,13 @@ struct Qwen4RawPackResources {
     std::mutex                              read_mutex;
     luisa::optional<luisa::fiber::scheduler> owned_scheduler{luisa::nullopt};
     std::thread::id                         scheduler_thread{};
+    // Per-expert jobs own their raw[] scratch, but non-mapped GGUF readers
+    // still share FILE state across jobs. The request factory points this at
+    // the context-wide mutex; standalone/eager packing keeps the local mutex.
+    std::mutex                             *read_mutex_override{nullptr};
+    [[nodiscard]] std::mutex *read_mutex_for_io() noexcept {
+        return read_mutex_override != nullptr ? read_mutex_override : &read_mutex;
+    }
 
     // True when the caller may dispatch fibers for the three matrix jobs.
     // Binds the owned 3-worker scheduler on first use when no scheduler is
@@ -58,7 +67,12 @@ struct Qwen4LazyExpertContext {
     Qwen4ExpertLayout             layout{};
     luisa::vector<Qwen4TensorRef> refs; // parallel to model.expert_tensors()
     bool                          parallel_expert_repack{true};
+    uint64_t                      fingerprint_hash{0u}; // PR-9C content-cache key prefix
     Qwen4RawPackResources         raw_pack;
+    // The manager may produce different experts concurrently. Mapped GGUF
+    // reads are independent; a non-mapped stdio fallback is serialized as a
+    // whole factory so its shared reader state cannot race between experts.
+    std::mutex                   nonmapped_factory_mutex;
 };
 
 Qwen4WeightStore::~Qwen4WeightStore() noexcept = default;
@@ -67,6 +81,7 @@ namespace
 {
 
 using luisa::qwen::ReadOnlyBufferManager;
+using luisa::qwen::ReadOnlyBufferPlannerPolicy;
 using luisa::qwen::ReadOnlyBufferRequest;
 using luisa::qwen::ReadOnlyBufferScheduleConfig;
 using luisa::qwen::ReadOnlyBufferType;
@@ -695,13 +710,13 @@ struct ExpertBlobPacking {
         {
         case 0u:
             return pack_q8_matrix_raw_impl(gguf, geometry, refs[0], p.gate_rows, p.gate_cols,
-                                           gate_words, gate_scales, resources.raw[0], &resources.read_mutex);
+                                           gate_words, gate_scales, resources.raw[0], resources.read_mutex_for_io());
         case 1u:
             return pack_q8_matrix_raw_impl(gguf, geometry, refs[1], p.gate_rows, p.gate_cols,
-                                           up_words, up_scales, resources.raw[1], &resources.read_mutex);
+                                           up_words, up_scales, resources.raw[1], resources.read_mutex_for_io());
         default:
             return pack_q8_matrix_raw_impl(gguf, geometry, refs[2], p.down_rows, p.down_cols,
-                                           down_words, down_scales, resources.raw[2], &resources.read_mutex);
+                                           down_words, down_scales, resources.raw[2], resources.read_mutex_for_io());
         }
     };
     Status results[3];
@@ -927,9 +942,11 @@ struct PersistentBuild {
 // alignment gap is overwritten, so stale bytes from a previous tenant are
 // fully replaced.
 [[nodiscard]] Status build_lazy_expert_blob_into(
-    Qwen4LazyExpertContext& ctx, uint64_t expert_index, luisa::vector<std::byte>& blob
+    Qwen4LazyExpertContext& ctx, uint64_t expert_index, luisa::vector<std::byte>& blob,
+    Qwen4RawPackResources* job_resources = nullptr
 ) noexcept
 {
+    auto &resources = job_resources != nullptr ? *job_resources : ctx.raw_pack;
     if (expert_index >= ctx.refs.size() / 3u) [[unlikely]]
     {
         return Status::error(StatusCode::internal_error, "lazy expert index is out of range", "expert_index");
@@ -950,7 +967,7 @@ struct PersistentBuild {
             return build_q8_expert_blob_raw(
                 ctx.gguf, ctx.geometry, ctx.layout,
                 luisa::span<const Qwen4TensorRef>{ r0, 3u }, blob,
-                ctx.parallel_expert_repack, ctx.raw_pack
+                ctx.parallel_expert_repack, resources
             );
         }
         if (any_q8) [[unlikely]]
@@ -999,7 +1016,7 @@ struct PersistentBuild {
     };
     Status     results[3];
     const bool parallel =
-        ctx.parallel_expert_repack && gguf_all_mapped(ctx.gguf) && ctx.raw_pack.parallel_ready();
+        ctx.parallel_expert_repack && gguf_all_mapped(ctx.gguf) && resources.parallel_ready();
     if (parallel)
     {
         luisa::fiber::parallel(3u, [&](uint32_t part) noexcept { results[part] = pack_part(part); });
@@ -1179,7 +1196,6 @@ void add_expert_request(StoreBuild& build, luisa::string name, luisa::vector<std
 [[nodiscard]] Result<ReadOnlyBufferScheduleConfig>
 Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry& geom, const Qwen4WeightConfig& cfg, uint32_t tile_size_bytes, uint64_t persistent_bytes, uint64_t expert_blob_bytes, bool is_vulkan) noexcept
 {
-    (void)geom;
     if (auto s = cfg.validate(); !s.ok())
     {
         return Result<ReadOnlyBufferScheduleConfig>::failure(std::move(s));
@@ -1208,6 +1224,22 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry& geom, const Qwen4
     out.pack_small_buffers = true;
     out.factory_host_cache_bytes = cfg.host_cache_bytes;
     out.prefetch_on_create = cfg.prefetch_on_create;
+    // PR-9A: Qwen4 always uses the balanced_groups planner policy with the
+    // layer as group_id (MTP its own group). The dynamic reserve leaves
+    // (ratio or the profile-guided default 0.25) of the non-pinned pages
+    // outside static preallocation plus at least one maximum decode wave
+    // (one page per selected top-k expert, conservatively pages_per_expert
+    // pages each).
+    out.planner_policy = ReadOnlyBufferPlannerPolicy::balanced_groups;
+    const float reserve_ratio =
+        cfg.dynamic_resident_ratio > 0.0f
+            ? cfg.dynamic_resident_ratio
+            : (cfg.profile_guided_residency ? 0.25f : 0.0f);
+    out.dynamic_reserve_ratio = reserve_ratio;
+    out.factory_inflight_bytes_limit = cfg.factory_inflight_bytes_limit;
+    out.release_factory_host_data_after_upload = cfg.host_content_cache_bytes > 0u;
+    out.host_content_cache_bytes = cfg.host_content_cache_bytes;
+    out.enable_async_prefetch = cfg.enable_async_prefetch;
     if (cfg.disable_offload)
     {
         // Persistent-only mode: no sparse pages are planned at all.
@@ -1290,16 +1322,331 @@ Qwen4WeightStore::compute_schedule_config(const Qwen4Geometry& geom, const Qwen4
     }
     out.page_bytes_hint = page;
     out.max_arena_bytes = std::max<uint64_t>(out.max_arena_bytes, page);
+    // PR-9A: profile-guided mode reserves at least one maximum decode wave
+    // (moe_top_k experts) of non-pinned pages outside static preallocation.
+    if (cfg.profile_guided_residency || !cfg.profile_hits.empty())
+    {
+        const uint64_t pages_per_expert = std::max<uint64_t>(1u, ceil_div_u64(expert_blob_bytes, page));
+        const uint64_t wave_pages = pages_per_expert * std::max<uint32_t>(geom.moe_top_k, 1u);
+        if (wave_pages > pages)
+        {
+            return Result<ReadOnlyBufferScheduleConfig>::failure(
+                StatusCode::out_of_memory,
+                luisa::format("profile-guided residency needs {} expert pages for one maximum wave, "
+                              "but the budget buys only {}",
+                              wave_pages, pages),
+                "min_dynamic_pages"
+            );
+        }
+        out.min_dynamic_pages = static_cast<uint32_t>(wave_pages);
+    }
     return Result<ReadOnlyBufferScheduleConfig>::success(out);
 }
 
-void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blob_bytes, Qwen4LazyExpertContext* context, uint64_t expert_index, uint32_t group_id)
+// PR-9A: choose the largest feasible hot-expert prefix per group from a
+// canonical hit table, leaving the dynamic reserve (ratio + one maximum wave)
+// for runtime waves. Groups are trunk layers (0..num_layers-1) plus the MTP
+// channel (index num_layers). Round-robin across groups, each group ranked by
+// (hits desc, expert_id asc), skipping zero-hit experts.
+[[nodiscard]] Result<Qwen4WeightStore::ResidencyPlan> Qwen4WeightStore::plan_hot_expert_pins(
+    const Qwen4Geometry& geometry, bool has_mtp,
+    luisa::span<const uint64_t> profile_hits,
+    uint64_t page_bytes, uint64_t expert_blob_bytes,
+    uint64_t max_physical_pages, float dynamic_reserve_ratio
+) noexcept
+{
+    ResidencyPlan plan;
+    const uint64_t experts = geometry.moe_num_experts;
+    if (page_bytes == 0u || expert_blob_bytes == 0u || experts == 0u)
+    {
+        return Result<ResidencyPlan>::failure(
+            Status::error(StatusCode::invalid_argument, "hot-expert planning needs a nonzero page and expert geometry", "geometry")
+        );
+    }
+    const uint64_t pages_per_expert = std::max<uint64_t>(1u, ceil_div_u64(expert_blob_bytes, page_bytes));
+    if (pages_per_expert > UINT32_MAX)
+    {
+        return Result<ResidencyPlan>::failure(
+            Status::error(StatusCode::invalid_argument, "expert blob is too many pages", "expert_blob_bytes")
+        );
+    }
+    plan.pages_per_expert = static_cast<uint32_t>(pages_per_expert);
+    plan.max_physical_pages = static_cast<uint32_t>(std::min<uint64_t>(max_physical_pages, UINT32_MAX));
+    const uint64_t wave_pages = pages_per_expert * std::max<uint32_t>(geometry.moe_top_k, 1u);
+    if (wave_pages > max_physical_pages)
+    {
+        return Result<ResidencyPlan>::failure(
+            Status::error(StatusCode::out_of_memory,
+                          "the residency budget cannot hold one maximum expert wave",
+                          "min_dynamic_pages")
+        );
+    }
+    if (!std::isfinite(dynamic_reserve_ratio) || dynamic_reserve_ratio < 0.0f ||
+        dynamic_reserve_ratio > 1.0f)
+    {
+        return Result<ResidencyPlan>::failure(Status::error(
+            StatusCode::invalid_argument, "dynamic reserve ratio must be finite and in [0, 1]",
+            "dynamic_reserve_ratio"));
+    }
+    const double ratio = dynamic_reserve_ratio > 0.0f
+                             ? static_cast<double>(dynamic_reserve_ratio)
+                             : 0.25;
+    plan.wave_pages = static_cast<uint32_t>(std::min<uint64_t>(wave_pages, UINT32_MAX));
+    const uint32_t group_count = geometry.num_layers + (has_mtp ? 1u : 0u);
+    const uint64_t expected_hits = static_cast<uint64_t>(group_count) * experts;
+    if (profile_hits.size() != expected_hits)
+    {
+        return Result<ResidencyPlan>::failure(
+            Status::error(StatusCode::invalid_argument,
+                          "profile hit table size does not match the geometry",
+                          "profile_hits")
+        );
+    }
+    // Per-group ranked expert lists (hits > 0 only).
+    struct GroupRank
+    {
+        luisa::vector<uint32_t> ids;
+    };
+    luisa::vector<GroupRank> ranks(static_cast<size_t>(group_count));
+    for (uint32_t gi = 0u; gi < group_count; ++gi)
+    {
+        const bool is_mtp = gi == geometry.num_layers;
+        luisa::vector<Qwen4HotExpertRank> list;
+        list.reserve(static_cast<size_t>(experts));
+        for (uint32_t e = 0u; e < experts; ++e)
+        {
+            const uint64_t h = profile_hits[static_cast<size_t>(gi) * experts + e];
+            if (h > 0u) { list.push_back(Qwen4HotExpertRank{e, h}); }
+        }
+        std::sort(list.begin(), list.end(), [](const Qwen4HotExpertRank& a, const Qwen4HotExpertRank& b) noexcept {
+            if (a.hits != b.hits) { return a.hits > b.hits; }
+            return a.expert_id < b.expert_id;
+        });
+        ranks[gi].ids.reserve(list.size());
+        for (const auto& r : list) { ranks[gi].ids.push_back(r.expert_id); }
+    }
+    luisa::vector<size_t> cursor(static_cast<size_t>(group_count), 0u);
+    luisa::vector<uint32_t> group_pages(static_cast<size_t>(group_count), 0u);
+    uint64_t pinned_pages = 0u;
+    while (true)
+    {
+        size_t best = group_count;
+        uint32_t best_pages = UINT32_MAX;
+        for (uint32_t gi = 0u; gi < group_count; ++gi)
+        {
+            if (cursor[gi] >= ranks[gi].ids.size()) { continue; }
+            if (group_pages[gi] < best_pages)
+            {
+                best_pages = group_pages[gi];
+                best = gi;
+            }
+        }
+        if (best == group_count) { break; }
+        const uint64_t candidate_pinned = pinned_pages + pages_per_expert;
+        if (candidate_pinned > max_physical_pages) { break; }
+        const uint64_t candidate_non_pinned = max_physical_pages - candidate_pinned;
+        const uint64_t candidate_ratio_reserve = static_cast<uint64_t>(std::ceil(
+            static_cast<double>(candidate_non_pinned) * ratio));
+        const uint64_t candidate_reserve =
+            std::max<uint64_t>(wave_pages, candidate_ratio_reserve);
+        // Use the same non-pinned base as plan_read_only_buffers. A candidate
+        // is feasible only when the pages left after pinning can themselves
+        // hold both the fractional reserve and one maximum wave.
+        if (candidate_reserve > candidate_non_pinned) { break; }
+        const uint32_t e = ranks[best].ids[cursor[best]++];
+        group_pages[best] += static_cast<uint32_t>(pages_per_expert);
+        pinned_pages += pages_per_expert;
+        Qwen4ExpertPin pin;
+        pin.is_mtp = best == geometry.num_layers;
+        pin.layer = pin.is_mtp ? 0u : best;
+        pin.expert_id = e;
+        plan.pins.push_back(pin);
+    }
+    const uint64_t final_non_pinned = max_physical_pages - pinned_pages;
+    const uint64_t final_ratio_reserve = static_cast<uint64_t>(std::ceil(
+        static_cast<double>(final_non_pinned) * ratio));
+    const uint64_t final_reserve = std::max<uint64_t>(wave_pages, final_ratio_reserve);
+    plan.reserve_pages = static_cast<uint32_t>(std::min<uint64_t>(final_reserve, UINT32_MAX));
+    plan.pinned_pages = static_cast<uint32_t>(std::min<uint64_t>(pinned_pages, UINT32_MAX));
+    return Result<ResidencyPlan>::success(std::move(plan));
+}
+
+// PR-9A: resolve the hot-expert pin set for one schedule AFTER the request
+// vector is built (it needs the exact persistent footprint for the page
+// geometry). Explicit config.pinned_experts entries are validated and used
+// directly; otherwise a non-empty config.profile_hits table runs
+// plan_hot_expert_pins against the real page geometry and updates the
+// schedule config's dynamic reserve / minimum wave. Matching expert requests
+// get pinned=true (always uploaded at create, never evicted).
+[[nodiscard]] Status resolve_store_pins(
+    luisa::vector<ReadOnlyBufferRequest>& requests, const Qwen4Geometry& geometry, bool has_mtp,
+    const Qwen4WeightConfig& config, uint64_t persistent_bytes, uint64_t expert_blob_bytes,
+    uint32_t tile_bytes, bool is_vulkan, ReadOnlyBufferScheduleConfig* schedule_config
+) noexcept
+{
+    const uint64_t experts = geometry.moe_num_experts;
+    if (config.disable_offload || experts == 0u) { return Status::success(); }
+    luisa::vector<uint64_t> pinned;
+    const bool has_explicit_pins = !config.pinned_experts.empty();
+    const bool has_profile_hits = !config.profile_hits.empty();
+    uint64_t page = 0u;
+    uint64_t max_pages = 0u;
+    uint64_t pages_per_expert = 0u;
+    uint64_t wave_pages = 0u;
+    float ratio = 0.0f;
+    if (has_explicit_pins || has_profile_hits)
+    {
+        auto sched = Qwen4WeightStore::compute_schedule_config(
+            geometry, config, tile_bytes, persistent_bytes, expert_blob_bytes, is_vulkan);
+        if (!sched.ok()) { return std::move(sched.status); }
+        page = sched.value->page_bytes_hint;
+        if (page == 0u || config.max_reserved_bytes < persistent_bytes)
+        {
+            return Status::error(StatusCode::out_of_memory,
+                                 "cannot size the hot-expert pins", "max_reserved_bytes");
+        }
+        max_pages = (config.max_reserved_bytes - persistent_bytes) / page;
+        pages_per_expert = std::max<uint64_t>(1u, ceil_div_u64(expert_blob_bytes, page));
+        wave_pages = pages_per_expert * std::max<uint32_t>(geometry.moe_top_k, 1u);
+        if (wave_pages > max_pages)
+        {
+            return Status::error(StatusCode::out_of_memory,
+                                 "pinned experts plus one maximum wave exceed the residency budget",
+                                 has_explicit_pins ? "pinned_experts" : "min_dynamic_pages");
+        }
+        ratio = config.dynamic_resident_ratio > 0.0f ? config.dynamic_resident_ratio : 0.25f;
+    }
+    if (has_explicit_pins)
+    {
+        for (const auto& pin : config.pinned_experts)
+        {
+            const bool valid_mtp_layer = pin.layer == 0u || pin.layer == kQwen4GlobalLayer;
+            if ((pin.is_mtp && (!has_mtp || !valid_mtp_layer || pin.expert_id >= experts)) ||
+                (!pin.is_mtp && (pin.layer >= geometry.num_layers || pin.expert_id >= experts)))
+            {
+                return Status::error(StatusCode::invalid_argument,
+                                     "explicit expert pin is outside the store geometry",
+                                     "pinned_experts");
+            }
+            pinned.push_back(pin.is_mtp
+                                 ? static_cast<uint64_t>(geometry.num_layers) * experts + pin.expert_id
+                                 : static_cast<uint64_t>(pin.layer) * experts + pin.expert_id);
+        }
+    }
+    else if (has_profile_hits)
+    {
+        auto plan = Qwen4WeightStore::plan_hot_expert_pins(
+            geometry, has_mtp,
+            luisa::span<const uint64_t>{config.profile_hits.data(), config.profile_hits.size()},
+            page, expert_blob_bytes, max_pages, ratio);
+        if (!plan.ok()) { return std::move(plan.status); }
+        const uint64_t trunk = static_cast<uint64_t>(geometry.num_layers) * experts;
+        for (const auto& pin : plan.value->pins)
+        {
+            pinned.push_back(pin.is_mtp ? trunk + pin.expert_id
+                                        : static_cast<uint64_t>(pin.layer) * experts + pin.expert_id);
+        }
+    }
+    if (schedule_config != nullptr && (has_explicit_pins || has_profile_hits))
+    {
+        schedule_config->dynamic_reserve_ratio = ratio;
+        schedule_config->min_dynamic_pages = std::max<uint32_t>(
+            schedule_config->min_dynamic_pages,
+            static_cast<uint32_t>(std::min<uint64_t>(wave_pages, UINT32_MAX)));
+    }
+    if (pinned.empty()) { return Status::success(); }
+    std::sort(pinned.begin(), pinned.end());
+    pinned.erase(std::unique(pinned.begin(), pinned.end()), pinned.end());
+    if (has_explicit_pins)
+    {
+        if (pinned.size() > max_pages / pages_per_expert)
+        {
+            return Status::error(StatusCode::out_of_memory,
+                                 "explicit expert pins exceed the residency budget",
+                                 "pinned_experts");
+        }
+        const uint64_t pinned_pages = static_cast<uint64_t>(pinned.size()) * pages_per_expert;
+        const uint64_t non_pinned = max_pages - pinned_pages;
+        const uint64_t ratio_pages = static_cast<uint64_t>(std::ceil(
+            static_cast<double>(non_pinned) * static_cast<double>(ratio)));
+        const uint64_t required_dynamic = std::max<uint64_t>(wave_pages, ratio_pages);
+        if (required_dynamic > non_pinned)
+        {
+            return Status::error(StatusCode::out_of_memory,
+                                 "explicit expert pins leave insufficient pages for the dynamic reserve and one maximum wave",
+                                 "pinned_experts");
+        }
+    }
+    for (auto& req : requests)
+    {
+        if (req.type != ReadOnlyBufferType::Offload || req.pinned) { continue; }
+        // Parse the canonical expert name "L<layer>.E<id>" / "MTP.E<id>".
+        const bool is_mtp = req.name.rfind("MTP.E", 0u) == 0u;
+        uint64_t canonical = UINT64_MAX;
+        if (is_mtp)
+        {
+            const char* p = req.name.data() + 5u;
+            char* end = nullptr;
+            const unsigned long id = std::strtoul(p, &end, 10);
+            if (end != p && *end == '\0' && id < experts)
+            {
+                canonical = static_cast<uint64_t>(geometry.num_layers) * experts + id;
+            }
+        }
+        else if (!req.name.empty() && req.name[0] == 'L')
+        {
+            const char* dot = std::strchr(req.name.data() + 1u, '.');
+            if (dot != nullptr && dot[1] == 'E')
+            {
+                char* end = nullptr;
+                const unsigned long layer = std::strtoul(req.name.data() + 1u, &end, 10);
+                if (end == dot)
+                {
+                    char* end2 = nullptr;
+                    const unsigned long id = std::strtoul(dot + 2u, &end2, 10);
+                    if (end2 != dot + 2u && *end2 == '\0' && layer < geometry.num_layers && id < experts)
+                    {
+                        canonical = static_cast<uint64_t>(layer) * experts + id;
+                    }
+                }
+            }
+        }
+        if (canonical != UINT64_MAX &&
+            std::binary_search(pinned.begin(), pinned.end(), canonical))
+        {
+            req.pinned = true;
+        }
+    }
+    return Status::success();
+}
+
+void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blob_bytes, Qwen4LazyExpertContext* context, uint64_t expert_index, uint32_t group_id, bool with_content_key = false)
 {
     ReadOnlyBufferRequest req;
     req.name                   = std::move(name);
     req.byte_size              = blob_bytes;
+    if (with_content_key && context != nullptr)
+    {
+        // PR-9C: packed-content cache key = checkpoint fingerprint + expert
+        // index + destination format/group (layout generation is implicit in
+        // the blob size/format). Empty only when caching is disabled.
+        req.content_key = luisa::format("e{:016x}:{}:{}:{}",
+                                        static_cast<unsigned long long>(context->fingerprint_hash),
+                                        static_cast<unsigned long long>(expert_index),
+                                        static_cast<unsigned>(context->layout.format),
+                                        static_cast<unsigned>(context->layout.scale_group));
+    }
     req.host_data_factory_into = [context, expert_index](luisa::vector<std::byte>& out) noexcept {
-        return build_lazy_expert_blob_into(*context, expert_index, out);
+        // raw_pack.raw[] is per-job scratch: sharing it between concurrent
+        // experts corrupts their GGUF reads and can also free the same buffer
+        // storage from multiple fibers. Only the fallback FILE lock is shared.
+        Qwen4RawPackResources job_resources;
+        job_resources.read_mutex_override = &context->raw_pack.read_mutex;
+        if (!gguf_all_mapped(context->gguf)) {
+            std::lock_guard<std::mutex> fallback_lock{context->nonmapped_factory_mutex};
+            return build_lazy_expert_blob_into(*context, expert_index, out, &job_resources);
+        }
+        return build_lazy_expert_blob_into(*context, expert_index, out, &job_resources);
     };
     req.type       = ReadOnlyBufferType::Offload;
     req.alignment  = static_cast<uint32_t>(kBlobAlignment);
@@ -1319,7 +1666,7 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     if (auto s = config.validate(); !s.ok()) { return Result<Ptr>::failure(std::move(s)); }
     // Fail closed BEFORE any device work when the requested destination format
     // would silently dequantize a Q8_0 checkpoint (bf16/fp8/w4 from Q8_0).
-    if (auto s = qwen4_validate_checkpoint_weight_format(model, config.format); !s.ok())
+    if (auto s = qwen4_validate_checkpoint_weight_format(model, config.format, config.allow_lossy_requant); !s.ok())
     {
         return Result<Ptr>::failure(std::move(s));
     }
@@ -1445,6 +1792,7 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         lazy_context->geometry = g;
         lazy_context->layout   = layout;
         lazy_context->parallel_expert_repack = config.parallel_expert_repack;
+        lazy_context->fingerprint_hash = qwen4_checkpoint_fingerprint_from_model(model).hash;
         lazy_context->refs.reserve(expert_refs.size());
         for (const auto& ref : expert_refs)
         {
@@ -1461,7 +1809,8 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         expert_names[static_cast<size_t>(idx)] = name;
         if (lazy_context)
         {
-            add_lazy_expert_request(build, name, layout.total_bytes, lazy_context.get(), idx, is_mtp ? 0x40000000u : layer);
+            add_lazy_expert_request(build, name, layout.total_bytes, lazy_context.get(), idx, is_mtp ? 0x40000000u : layer,
+                                    config.host_content_cache_bytes > 0u);
             return Status::success();
             }
         if (config.format == Qwen4WeightFormat::q8_0)
@@ -1543,12 +1892,48 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     store->_experts_per_layer = g.moe_num_experts;
     store->_expert_names = std::move(expert_names);
     store->_expert_importance_ema.assign(static_cast<size_t>(total_experts), 1.0f);
+    store->_expert_hit_counts.assign(static_cast<size_t>(total_experts), 0u);
     // Factory callbacks capture this context; it must outlive the manager.
     store->_lazy_experts = std::move(lazy_context);
-    if (auto s = store->schedule_impl(device, stream, std::move(build.requests), config, build.persistent_bytes, layout.total_bytes);
-        !s.ok())
     {
-        return Result<Ptr>::failure(std::move(s));
+        const bool is_vulkan = luisa::string_view{device.backend_name()} == "vk";
+        uint32_t tile_bytes = static_cast<uint32_t>(kMinPageBytes);
+        bool has_offload_request = false;
+        for (const auto& r : build.requests)
+        {
+            if (r.type == ReadOnlyBufferType::Offload) { has_offload_request = true; break; }
+        }
+        if (has_offload_request)
+        {
+            auto probe = device.create_sparse_buffer<uint32_t>(1u);
+            if (!probe)
+            {
+                return Result<Ptr>::failure(StatusCode::unsupported,
+                    "backend has no sparse-buffer support; pass --no-offload to host every expert "
+                    "persistently (fails closed when they do not fit)",
+                    "create_sparse_buffer<uint32_t>");
+            }
+            tile_bytes = static_cast<uint32_t>(probe.tile_size_bytes());
+        }
+        ReadOnlyBufferScheduleConfig sched_cfg{};
+        if (auto ps = compute_schedule_config(g, config, tile_bytes, build.persistent_bytes, layout.total_bytes, is_vulkan); ps.ok())
+        {
+            sched_cfg = *ps.value;
+        }
+        else
+        {
+            return Result<Ptr>::failure(std::move(ps.status));
+        }
+        if (auto s = resolve_store_pins(build.requests, g, include_mtp, config, build.persistent_bytes, layout.total_bytes,
+                                        tile_bytes, is_vulkan, &sched_cfg); !s.ok())
+        {
+            return Result<Ptr>::failure(std::move(s));
+        }
+        if (auto s = store->schedule_impl(device, stream, std::move(build.requests), config, build.persistent_bytes, layout.total_bytes, &sched_cfg);
+            !s.ok())
+        {
+            return Result<Ptr>::failure(std::move(s));
+        }
     }
     // Resolve the persistent views (always resident; stable until reset()).
     store->_persistent.reserve(build.persistent.size());
@@ -1656,10 +2041,46 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
     store->_experts_per_layer = g.moe_num_experts;
     store->_expert_names = std::move(expert_names);
     store->_expert_importance_ema.assign(static_cast<size_t>(total_experts), 1.0f);
-    if (auto s = store->schedule_impl(device, stream, std::move(build.requests), config, build.persistent_bytes, layout.total_bytes);
-        !s.ok())
+    store->_expert_hit_counts.assign(static_cast<size_t>(total_experts), 0u);
     {
-        return Result<Ptr>::failure(std::move(s));
+        const bool is_vulkan = luisa::string_view{device.backend_name()} == "vk";
+        uint32_t tile_bytes = static_cast<uint32_t>(kMinPageBytes);
+        bool has_offload_request = false;
+        for (const auto& r : build.requests)
+        {
+            if (r.type == ReadOnlyBufferType::Offload) { has_offload_request = true; break; }
+        }
+        if (has_offload_request)
+        {
+            auto probe = device.create_sparse_buffer<uint32_t>(1u);
+            if (!probe)
+            {
+                return Result<Ptr>::failure(StatusCode::unsupported,
+                    "backend has no sparse-buffer support; pass --no-offload to host every expert "
+                    "persistently (fails closed when they do not fit)",
+                    "create_sparse_buffer<uint32_t>");
+            }
+            tile_bytes = static_cast<uint32_t>(probe.tile_size_bytes());
+        }
+        ReadOnlyBufferScheduleConfig sched_cfg{};
+        if (auto ps = compute_schedule_config(g, config, tile_bytes, build.persistent_bytes, layout.total_bytes, is_vulkan); ps.ok())
+        {
+            sched_cfg = *ps.value;
+        }
+        else
+        {
+            return Result<Ptr>::failure(std::move(ps.status));
+        }
+        if (auto s = resolve_store_pins(build.requests, g, include_mtp, config, build.persistent_bytes, layout.total_bytes,
+                                        tile_bytes, is_vulkan, &sched_cfg); !s.ok())
+        {
+            return Result<Ptr>::failure(std::move(s));
+        }
+        if (auto s = store->schedule_impl(device, stream, std::move(build.requests), config, build.persistent_bytes, layout.total_bytes, &sched_cfg);
+            !s.ok())
+        {
+            return Result<Ptr>::failure(std::move(s));
+        }
     }
     store->_persistent.reserve(build.persistent.size());
     store->_persistent_roles.reserve(build.persistent.size());
@@ -1708,7 +2129,8 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
 [[nodiscard]] Status Qwen4WeightStore::schedule_impl(
     compute::Device &device, compute::Stream &stream,
     luisa::vector<ReadOnlyBufferRequest> &&requests, const Qwen4WeightConfig &config,
-    uint64_t persistent_bytes, uint64_t expert_blob_bytes
+    uint64_t persistent_bytes, uint64_t expert_blob_bytes,
+    const luisa::qwen::ReadOnlyBufferScheduleConfig* schedule_override
 ) noexcept
 {
     bool has_offload = false;
@@ -1737,9 +2159,18 @@ void add_lazy_expert_request(StoreBuild& build, luisa::string name, uint64_t blo
         probe = compute::SparseBuffer<uint32_t>{};
     }
     const bool is_vulkan = luisa::string_view{device.backend_name()} == "vk";
-    auto       sched     = compute_schedule_config(_geometry, config, tile_bytes, persistent_bytes, expert_blob_bytes, is_vulkan);
-    if (!sched.ok()) { return std::move(sched.status); }
-    if (auto s = _manager.schedule(device, stream, std::move(requests), *sched.value); !s.ok())
+    ReadOnlyBufferScheduleConfig sched_value{};
+    if (schedule_override != nullptr)
+    {
+        sched_value = *schedule_override;
+    }
+    else
+    {
+        auto sched = compute_schedule_config(_geometry, config, tile_bytes, persistent_bytes, expert_blob_bytes, is_vulkan);
+        if (!sched.ok()) { return std::move(sched.status); }
+        sched_value = *sched.value;
+    }
+    if (auto s = _manager.schedule(device, stream, std::move(requests), sched_value); !s.ok())
     {
         return s;
     }
@@ -1860,6 +2291,46 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
     return _manager.is_resident(expert_name(layer, is_mtp, expert_id));
 }
 
+// PR-6A: stable virtual view of one expert blob (no residency force, no LRU).
+[[nodiscard]] Result<Qwen4WeightStore::ExpertVirtualView> Qwen4WeightStore::expert_virtual_view(
+    uint32_t layer, bool is_mtp, uint32_t expert_id
+) const noexcept
+{
+    if (is_mtp && !_has_mtp)
+    {
+        return Result<ExpertVirtualView>::failure(
+            StatusCode::invalid_argument, "MTP expert requested but the store has no MTP", "is_mtp"
+        );
+    }
+    if (!is_mtp && layer >= _geometry.num_layers)
+    {
+        return Result<ExpertVirtualView>::failure(
+            StatusCode::invalid_argument, "expert layer out of range", "layer"
+        );
+    }
+    if (expert_id >= _experts_per_layer)
+    {
+        return Result<ExpertVirtualView>::failure(
+            StatusCode::invalid_argument, "expert id out of range", "expert_id"
+        );
+    }
+    const auto& name = expert_name(layer, is_mtp, expert_id);
+    if (name.empty())
+    {
+        return Result<ExpertVirtualView>::failure(
+            StatusCode::not_found, "expert blob is absent from the store", name
+        );
+    }
+    uint64_t byte_size = 0u;
+    auto vv = _manager.get_virtual_word_view(name, byte_size);
+    if (!vv.ok()) { return Result<ExpertVirtualView>::failure(std::move(vv.status)); }
+    ExpertVirtualView out;
+    out.view = vv.value->view;
+    out.device_address = vv.value->native_device_address;
+    out.byte_size = byte_size;
+    return Result<ExpertVirtualView>::success(out);
+}
+
 [[nodiscard]] Result<Qwen4WeightStore::ExpertWaveGuard> Qwen4WeightStore::acquire_expert_wave(
     uint32_t layer, bool is_mtp, luisa::span<const uint32_t> expert_ids
 ) noexcept
@@ -1929,6 +2400,7 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
     guard._is_mtp = is_mtp;
     guard._pins.reserve(unique_ids.size());
     guard._views.reserve(unique_ids.size());
+    guard._unit_indices.reserve(unique_ids.size());
     for (const uint32_t e : unique_ids)
     {
         const auto &name = expert_name(layer, is_mtp, e);
@@ -1937,6 +2409,23 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
         guard._pins.emplace_back(std::move(*pin.value));
         auto blob = _manager.get_buffer_view<uint32_t>(name);
         if (!blob.ok()) { return Result<ExpertWaveGuard>::failure(std::move(blob.status)); }
+        // PR-7B: the manager unit of this expert, so mark_submitted() can
+        // assign the wave reader fence to every unit of the wave.
+        if (auto info = _manager.buffer_info(name); info.ok())
+        {
+            // Persistent experts have no sparse unit (kInvalidUnitIndex): they
+            // are never evicted, so they carry no reader fence.
+            if (info.value->unit_index != luisa::qwen::kInvalidUnitIndex &&
+                std::find(guard._unit_indices.begin(), guard._unit_indices.end(),
+                          info.value->unit_index) == guard._unit_indices.end())
+            {
+                guard._unit_indices.emplace_back(info.value->unit_index);
+            }
+        }
+        else
+        {
+            return Result<ExpertWaveGuard>::failure(std::move(info.status));
+        }
         Qwen4ExpertViews v;
         v.layer = layer;
         v.expert_id = e;
@@ -1965,6 +2454,15 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
     _cache_hits += hits;
     _cache_misses += unique_ids.size() - hits;
     return Result<ExpertWaveGuard>::success(std::move(guard));
+}
+
+uint64_t Qwen4WeightStore::ExpertWaveGuard::mark_submitted() noexcept
+{
+    if (_store == nullptr || _submitted || _unit_indices.empty()) { return 0u; }
+    _submitted = true;
+    return _store->_manager.mark_units_reader_fenced(
+        luisa::span<const uint32_t>{_unit_indices.data(), _unit_indices.size()}
+    );
 }
 
 [[nodiscard]] Status Qwen4WeightStore::record_router_hits(
@@ -2010,6 +2508,13 @@ void Qwen4WeightStore::init_hot_scratch() noexcept
     for (uint32_t e = 0u; e < _experts_per_layer; ++e)
     {
         const bool hit = _hit_stamp[e] == epoch;
+        if (hit && base + e < _expert_hit_counts.size())
+        {
+            // PR-9A: cumulative unique hit count (one increment per forward
+            // in which the expert was selected, independent of the EMA).
+            auto& hc = _expert_hit_counts[static_cast<size_t>(base + e)];
+            if (hc != UINT64_MAX) { ++hc; }
+        }
         auto &ema = _expert_importance_ema[static_cast<size_t>(base + e)];
         ema = 0.95f * ema + 0.05f * (hit ? 1.0f : 0.0f);
         const float importance = std::min(10.0f, std::max(0.05f, ema));

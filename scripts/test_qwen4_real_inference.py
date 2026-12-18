@@ -601,10 +601,16 @@ _PATTERNS = {
         rf"ple=(?P<ple>{_FLOAT}) act=(?P<act>{_FLOAT}) "
         rf"mtp_state=(?P<mtp_state>{_FLOAT})\) "
         rf"host_table=(?P<host_table>{_FLOAT}) MiB$", re.M),
+    # Separate host-gauge line (PR-1B): optional for compatibility with older
+    # captured logs; when present both values must be finite and >= 0.
+    "memory_host": re.compile(
+        rf"^memory_host: offload_retained=(?P<offload_retained>{_FLOAT}) MiB "
+        rf"offload_logical_pool=(?P<offload_logical_pool>{_FLOAT}) MiB$", re.M),
 }
 
 _MEMORY_FIELDS = ("total", "persistent", "offload_resident", "qsa_kv", "gdn",
                   "ple", "act", "mtp_state", "host_table")
+_MEMORY_HOST_FIELDS = ("offload_retained", "offload_logical_pool")
 _MEMORY_COMPONENTS = ("persistent", "offload_resident", "qsa_kv", "gdn", "ple",
                       "act", "mtp_state")
 
@@ -769,7 +775,14 @@ def parse_case_stdout(stdout: str) -> dict:
     memory = _one(_PATTERNS["memory"], text, "memory", problems)
     if memory is not None:
         parsed["memory"] = {key: float(memory[key]) for key in _MEMORY_FIELDS}
-
+    memory_host = _optional_one(_PATTERNS["memory_host"], text, "memory_host", problems)
+    if memory_host is not None:
+        parsed["memory_host"] = {key: float(memory_host[key]) for key in _MEMORY_HOST_FIELDS}
+    elif "memory_host:" in text:
+        # A malformed/absent-value memory_host line must not be silently
+        # ignored as "older capture without the line".
+        parsed["memory_host_malformed"] = True
+        problems.append("malformed 'memory_host:' line")
     return parsed
 
 
@@ -839,6 +852,16 @@ def _check_memory(parsed: dict, expectation: CaseExpectation) -> tuple[bool, str
     if expectation.mode == "baseline" and memory["mtp_state"] != 0.0:
         return False, (f"baseline (Rule 3) must allocate zero MTP state, "
                        f"got {memory['mtp_state']} MiB")
+    memory_host = parsed.get("memory_host")
+    if memory_host is not None:
+        bad = [key for key in _MEMORY_HOST_FIELDS if not _finite(memory_host.get(key))]
+        if bad:
+            return False, f"non-finite memory_host fields: {bad}"
+        negative = [key for key in _MEMORY_HOST_FIELDS if memory_host[key] < 0.0]
+        if negative:
+            return False, f"negative memory_host fields: {negative}"
+    elif parsed.get("memory_host_malformed"):
+        return False, "malformed 'memory_host:' line"
     return True, (f"vram_total={memory['total']} MiB, "
                   f"mtp_state={memory['mtp_state']} MiB, "
                   f"host_table={memory['host_table']} MiB")

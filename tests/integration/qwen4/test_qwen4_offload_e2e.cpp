@@ -610,9 +610,535 @@ void test_offload_stress(Device &dev, Stream &stream) {
     check(snap.vram_total_tracked > 0u, "mem snapshot vram_total_tracked > 0");
     check(snap.vram_peak_tracked >= snap.vram_total_tracked, "mem snapshot peak >= total");
     check(snap.host_offload_weights > 0u, "mem snapshot host_offload_weights > 0");
-    check(snap.host_ngram_table > 0u, "mem snapshot host_ngram_table > 0");
+      // PR-1B: host_offload_weights is the retained-host gauge (owned Offload
+    // payload + idle factory pool + detached in-flight payload), bounded by the
+    // Offload fixture inventory plus pool/in-flight. It equals the TIGHT run's
+    // resident-expert host payloads (the fully resident run keeps all experts
+    // resident, so its host bytes naturally cover the whole offload inventory,
+    // which the mock fixture builds EAGERLY); it is derived from the manager's
+    // own stats rather than offload_logical_bytes().
+    {
+        const auto stats_probe = eng2.weights()->buffer_stats();
+        const uint64_t retained = snap.host_offload_weights;
+        check(retained == stats_probe.host_retained_offload_bytes,
+              "mem snapshot host_offload_weights matches manager host_retained_offload_bytes");
+        check(stats_probe.host_inflight_factory_bytes == 0u,
+              "retained-host gauge has no in-flight detached bytes after the run");
+        const uint64_t blob = eng2.weights()->expert_layout().total_bytes;
+        const uint64_t max_inventory =
+            eng2.weights()->total_expert_count() * blob +
+            stats_probe.factory_pool_bytes + stats_probe.host_inflight_factory_bytes;
+        check(retained <= max_inventory,
+              "mem snapshot retained host bytes bounded by fixture inventory + pool + in-flight");
+        check(retained > 0u, "retained host bytes are positive");
+        const uint64_t logical = eng2.weights()->offload_logical_bytes();
+        check(logical == eng2.weights()->total_expert_count() * blob && logical > 0u,
+              "offload_logical_bytes is the virtual pool size (total experts * blob)");
+    }
+  check(snap.host_ngram_table > 0u, "mem snapshot host_ngram_table > 0");
     check(snap.host_process_rss > 0u, "mem snapshot host_process_rss > 0");
     check(snap.host_peak_rss >= snap.host_process_rss, "mem snapshot peak rss >= rss");
+}
+
+// ---------------------------------------------------------------------------
+// 9. PR-7A: R1 (disable_offload) zero-router-download path
+// ---------------------------------------------------------------------------
+void test_r1_zero_router_sync(Device &dev, Stream &stream, const Qwen4MockCheckpoint &mock) {
+    // Engine R1: every routed expert Persistent, grouped MoE unfiltered with
+    // NO router D2H. Engine R2: the ordinary dynamic-offload path.
+    auto info_r1 = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+    info_r1.options.weights.disable_offload = true;
+    auto r1_r = Qwen4Engine::create_from_mock(dev, stream, mock, info_r1);
+    check(r1_r.ok(), "r1 engine create (disable_offload)",
+          r1_r.ok() ? "" : r1_r.status.message);
+    if (!r1_r.ok()) { return; }
+    auto &r1 = **r1_r.value;
+    auto info_r2 = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+    auto r2_r = Qwen4Engine::create_from_mock(dev, stream, mock, info_r2);
+    check(r2_r.ok(), "r2 engine create (offload)");
+    if (!r2_r.ok()) { return; }
+    auto &r2 = **r2_r.value;
+    check(r1.grouped_moe_r1() && r1.grouped_moe_supported(), "r1 engine admits zero-router-sync R1");
+    check(!r2.grouped_moe_r1() && r2.grouped_moe_supported(), "r2 engine stays on dynamic offload");
+    check(r1.router_download_count() == 0u && r2.router_download_count() == 0u,
+          "fresh engines have zero router downloads");
+    // R1 needs no routing host staging: host_workspace is only token-id staging
+    // (max_prefill_chunk * 4 bytes); R2 allocates the routing staging vectors.
+    const auto snap_r1 = r1.memory_snapshot();
+    const auto snap_r2 = r2.memory_snapshot();
+    check(snap_r1.host_workspace == uint64_t{64u} * 4u,
+          "r1 host_workspace is only the token-id staging (no routing staging)");
+    check(snap_r2.host_workspace > snap_r1.host_workspace,
+          "r2 host_workspace includes the routing staging vectors");
+
+    // Prefill (T = 10) + greedy decodes: R1 must record ZERO router downloads
+    // (not merely zero full-stream syncs), and tokens/logits must match R2.
+    auto got_r1 = run_engine(r1, kPrompt, 3u);
+    check(r1.router_download_count() == 0u,
+          "r1 prefill+decode recorded zero router-index downloads");
+    auto got_r2 = run_engine(r2, kPrompt, 3u);
+    check(r2.router_download_count() == mock.geometry.num_layers * 4u,
+          "r2 prefill+3 decodes downloaded one router slice per layer per forward");
+    compare_runs(got_r1, got_r2, 1e-5f, 1e-4f, "r1 vs r2 prefill+decode");
+    auto want = run_reference(mock, Qwen4WeightFormat::bf16, 64u, kPrompt, 3u);
+    compare_runs(got_r1, want, 1e-4f, 1e-3f, "r1 vs FP64 oracle");
+
+    // T = 1 path via decode() after reset (no prefill).
+    {
+        auto st = r1.reset();
+        check(st.ok(), "r1 reset", st.message);
+        luisa::vector<float> logits;
+        st = r1.decode(kPrompt[0], &logits);
+        check(st.ok(), "r1 T=1 decode", st.message);
+        check(r1.router_download_count() == 0u, "r1 T=1 decode recorded zero router downloads");
+        luisa::vector<float> logits_r2;
+        check(r2.reset().ok(), "r2 reset");
+        check(r2.decode(kPrompt[0], &logits_r2).ok(), "r2 T=1 decode");
+        close_report(logits, logits_r2, 1e-5f, 1e-4f, "r1 vs r2 T=1 decode logits");
+        check(r2.router_download_count() == mock.geometry.num_layers * 5u,
+              "r2 T=1 decode added one router download per layer");
+    }
+    // Duplicate router IDs across tokens: R1 correctness does not depend on
+    // unique experts (a repeated 10-token prefill already exercises duplicate
+    // top-k picks across rows; grouped-kernel duplicate coverage lives in
+    // test_qwen4_ops_dsl / test_qwen4_nvrtc).
+    {
+        const uint32_t repeat_tokens[10] = {42u, 42u, 42u, 42u, 42u, 42u, 42u, 42u, 42u, 42u};
+        check(r1.reset().ok(), "r1 duplicate-token reset");
+        luisa::vector<float> l1;
+        auto st = r1.prefill(luisa::span<const uint32_t>{repeat_tokens, 10u}, &l1);
+        check(st.ok(), "r1 duplicate-token prefill", st.message);
+        check(r1.router_download_count() == 0u, "r1 duplicate-token prefill recorded zero router downloads");
+        check(r2.reset().ok(), "r2 duplicate-token reset");
+        luisa::vector<float> l2;
+        check(r2.prefill(luisa::span<const uint32_t>{repeat_tokens, 10u}, &l2).ok(), "r2 duplicate-token prefill");
+        close_report(l1, l2, 1e-5f, 1e-4f, "r1 vs r2 duplicate-token prefill logits");
+    }
+    // R2 still records router hits / profile samples and stays correct.
+    const auto stats = r2.weights()->buffer_stats();
+    check(stats.eviction_count >= 0u, "r2 stats accessible");
+    // R1 (all Persistent): zero evictions ever.
+    check(r1.weights()->buffer_stats().eviction_count == 0u, "r1 all-persistent: zero evictions");
+}
+
+// ---------------------------------------------------------------------------
+// 10. PR-8: CUDA graph eligibility + replay parity (R1/DSL/CUDA only)
+// ---------------------------------------------------------------------------
+void test_cuda_graph(Device &dev, Stream &stream, const Qwen4MockCheckpoint &mock,
+                     const char *backend) {
+    const bool is_cuda = luisa::string_view{backend} == "cuda";
+    // Eligibility matrix (plan 02 section 4):
+    //  - NVRTC + graph requested => unsupported (fail closed)
+    //  - R2 offload + graph requested => unsupported
+    //  - DX/VK + graph requested => unsupported
+    {
+        auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+        info.options.weights.disable_offload = true;
+        info.options.caps.enable_cuda_graphs = true;
+        info.options.kernel_mode = Qwen4KernelMode::cuda_nvrtc;
+        auto r = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r.ok() && r.status.code == StatusCode::unsupported,
+              "cuda_nvrtc + --cuda-graph fails closed (unsupported)",
+              r.ok() ? "create succeeded" : r.status.message);
+        // Static unsupported checks run before the sync_per_kernel bypass.
+        info.bench_mode = Qwen4BenchTimingMode::sync_per_kernel;
+        auto r2 = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r2.ok() && r2.status.code == StatusCode::unsupported,
+              "cuda_nvrtc + --cuda-graph fails closed even with sync_per_kernel (static check before bypass)",
+              r2.ok() ? "create succeeded" : r2.status.message);
+    }
+    {
+        auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+        info.options.caps.enable_cuda_graphs = true; // R2 (offload enabled)
+        auto r = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r.ok() && r.status.code == StatusCode::unsupported,
+              "R2 offload + --cuda-graph fails closed (unsupported)",
+              r.ok() ? "create succeeded" : r.status.message);
+        info.bench_mode = Qwen4BenchTimingMode::sync_per_kernel;
+        auto r2 = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r2.ok() && r2.status.code == StatusCode::unsupported,
+              "R2 offload + --cuda-graph fails closed even with sync_per_kernel (static check before bypass)",
+              r2.ok() ? "create succeeded" : r2.status.message);
+    }
+    if (!is_cuda) {
+        auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+        info.options.weights.disable_offload = true;
+        info.options.caps.enable_cuda_graphs = true;
+        auto r = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r.ok() && r.status.code == StatusCode::unsupported,
+              "DX/VK + --cuda-graph fails closed (unsupported)",
+              r.ok() ? "create succeeded" : r.status.message);
+        info.bench_mode = Qwen4BenchTimingMode::sync_per_kernel;
+        auto r2 = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r2.ok() && r2.status.code == StatusCode::unsupported,
+              "DX/VK + --cuda-graph fails closed even with sync_per_kernel (static check before bypass)",
+              r2.ok() ? "create succeeded" : r2.status.message);
+        (void)stream;
+        return;
+    }
+    // Graph-unsafe QSA geometry / KV dtype fail closed at creation, also
+    // before the sync_per_kernel bypass.
+    {
+        auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+        info.options.weights.disable_offload = true;
+        info.options.caps.enable_cuda_graphs = true;
+        info.kv_dtype = QwenKvDType::fp8_e4m3;
+        auto r = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r.ok() && r.status.code == StatusCode::unsupported,
+              "fp8_e4m3 KV cache + --cuda-graph fails closed (unsupported)",
+              r.ok() ? "create succeeded" : r.status.message);
+        info.bench_mode = Qwen4BenchTimingMode::sync_per_kernel;
+        auto r2 = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(!r2.ok() && r2.status.code == StatusCode::unsupported,
+              "fp8_e4m3 KV cache + --cuda-graph fails closed before sync_per_kernel bypass",
+              r2.ok() ? "create succeeded" : r2.status.message);
+    }
+    {
+        auto big_topk = mock;
+        big_topk.geometry.qsa_top_k_blocks = 513u;
+        auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+        info.options.weights.disable_offload = true;
+        info.options.caps.enable_cuda_graphs = true;
+        auto r = Qwen4Engine::create_from_mock(dev, stream, big_topk, info);
+        check(!r.ok() && r.status.code == StatusCode::unsupported,
+              "qsa_top_k_blocks=513 + --cuda-graph fails closed (unsupported)",
+              r.ok() ? "create succeeded" : r.status.message);
+    }
+    {
+        auto geom5 = Qwen4Geometry::mock_small(false);
+        geom5.qsa_idx_q_heads = 5u;
+        auto mock5_r = Qwen4MockCheckpoint::generate(geom5, 0x5157454E34ull,
+                                                     Qwen4PleFormat::bf16,
+                                                     Qwen4NormConvention::one_plus_w);
+        check(mock5_r.ok(), "qsa_idx_q_heads=5 fixture generate",
+              mock5_r.ok() ? "" : mock5_r.status.message);
+        if (mock5_r.ok()) {
+            auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+            info.options.weights.disable_offload = true;
+            info.options.caps.enable_cuda_graphs = true;
+            auto r = Qwen4Engine::create_from_mock(dev, stream, *mock5_r.value, info);
+            check(!r.ok() && r.status.code == StatusCode::unsupported,
+                  "qsa_idx_q_heads=5 + --cuda-graph fails closed (unsupported)",
+                  r.ok() ? "create succeeded" : r.status.message);
+        }
+    }
+    // sync_per_kernel deliberate bypass (not an error; no capture).
+    {
+        auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+        info.options.weights.disable_offload = true;
+        info.options.caps.enable_cuda_graphs = true;
+        info.bench_mode = Qwen4BenchTimingMode::sync_per_kernel;
+        auto r = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+        check(r.ok(), "sync_per_kernel + --cuda-graph is a bypass, not an error",
+              r.ok() ? "" : r.status.message);
+        if (r.ok()) {
+            auto &e = **r.value;
+            check(!e.graph_replay_active(), "sync_per_kernel bypass does not replay graphs");
+            check(e.graph_reason() == "sync_per_kernel",
+                  "sync_per_kernel bypass records graph_reason=sync_per_kernel");
+            check(!e.graphs_captured(), "sync_per_kernel bypass captures no graph");
+        }
+    }
+    // CUDA + DSL + R1 + graph requested => two-segment replay.
+    auto info = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+    info.options.weights.disable_offload = true;
+    info.options.caps.enable_cuda_graphs = true;
+    auto g_r = Qwen4Engine::create_from_mock(dev, stream, mock, info);
+    check(g_r.ok(), "cuda dsl R1 graph engine create", g_r.ok() ? "" : g_r.status.message);
+    if (!g_r.ok()) { return; }
+    auto &ge = **g_r.value;
+    check(ge.graph_request_validation().ok(), "graph request validates");
+    check(ge.router_download_count() == 0u, "graph engine R1 fresh download count 0");
+
+    // Direct reference engine (same R1 config, graph flag off).
+    auto info_d = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::host_fiber);
+    info_d.options.weights.disable_offload = true;
+    auto d_r = Qwen4Engine::create_from_mock(dev, stream, mock, info_d);
+    check(d_r.ok(), "direct reference R1 engine create");
+    if (!d_r.ok()) { return; }
+    auto &de = **d_r.value;
+
+    // Prefill (direct) -> 20 greedy decode steps (graph replay).
+    // First decode at pos0 >= num_layers. kPrompt has 10 tokens + 1 greedy.
+    auto got_d = run_engine(de, kPrompt, 20u);
+    luisa::vector<float> g_prefill;
+    check(ge.prefill(kPrompt, &g_prefill).ok(), "graph engine prefill");
+    close_report(g_prefill, got_d.prefill_logits, 1e-5f, 1e-4f, "graph prefill logits vs direct");
+    uint32_t next = argmax_of(g_prefill);
+    luisa::vector<uint32_t> g_tokens;
+    for (uint32_t i = 0u; i < 20u; ++i) {
+        g_tokens.push_back(next);
+        luisa::vector<float> logits;
+        auto st = ge.decode(next, &logits);
+        check(st.ok(), "graph decode step", st.message);
+        if (!st.ok()) { break; }
+        close_report(logits, got_d.decode_logits[i], 2e-5f, 2e-4f, "graph replay vs direct logits");
+        if (i > 0u) {
+            check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u,
+                  "graph decode step reports 2-segment replay");
+            check(ge.graph_reason() == "graph_replay", "graph_reason graph_replay");
+        }
+        next = argmax_of(logits);
+    }
+    check(g_tokens == got_d.tokens, "graph replay token IDs identical to direct over 20 steps");
+    check(ge.router_download_count() == 0u, "graph R1 replay keeps zero router downloads");
+    check(ge.graphs_captured(), "graphs are captured");
+    // Greedy-only decode (8-byte D2H) == full-logits decode token IDs.
+    {
+        check(ge.reset().ok(), "graph engine reset");
+        check(!ge.graphs_captured(), "reset tears down captured graphs");
+        check(ge.graph_reason() == "direct", "reset reports graph_reason=direct");
+        check(ge.last_forward_graph_segments() == 0u, "reset reports zero graph segments");
+        auto gp = ge.prefill_greedy(kPrompt);
+        check(gp.ok(), "graph engine prefill_greedy", gp.ok() ? "" : gp.status.message);
+        if (gp.ok()) {
+            uint32_t t = gp.value->token_id;
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                check(t == got_d.tokens[i], "greedy replay token matches direct full-logits token");
+                auto dt = ge.decode_greedy(t);
+                check(dt.ok(), "graph decode_greedy", dt.ok() ? "" : dt.status.message);
+                if (!dt.ok()) { break; }
+                t = dt.value->token_id;
+            }
+        }
+        check(ge.last_forward_graph_segments() == 2u, "greedy replay uses both segments");
+    }
+    // Reset + restart (re-arm) parity.
+    {
+        check(ge.reset().ok(), "graph engine reset 2");
+        check(de.reset().ok(), "direct engine reset 2");
+        auto direct4 = run_engine(de, kPrompt, 4u);
+        auto got2 = run_engine(ge, kPrompt, 4u);
+        compare_runs(got2, direct4, 1e-5f, 1e-4f, "graph replay after reset vs direct");
+        check(ge.graph_replay_active(), "re-armed graph replays after reset");
+    }
+    // Greedy <-> full-logits mode switching WITHOUT reset: every mode switch
+    // must recapture segment B (a stale captured mode must never be replayed).
+    {
+        const uint32_t vocab = mock.geometry.vocab_size;
+        check(ge.reset().ok(), "mode-switch graph reset");
+        check(de.reset().ok(), "mode-switch direct reset");
+        luisa::vector<float> pref_g, pref_d;
+        check(ge.prefill(kPrompt, &pref_g).ok(), "mode-switch graph prefill");
+        check(de.prefill(kPrompt, &pref_d).ok(), "mode-switch direct prefill");
+        close_report(pref_g, pref_d, 1e-5f, 1e-4f, "mode-switch prefill parity");
+        uint32_t t = argmax_of(pref_g);
+        luisa::vector<float> lg, ld;
+        // Step 0: full logits (capture full-logits mode: greedy=false, want_logits=true).
+        check(ge.decode(t, &lg).ok(), "mode-switch step0 full-logits decode");
+        check(de.decode(t, &ld).ok(), "mode-switch step0 direct decode");
+        close_report(lg, ld, 2e-5f, 2e-4f, "mode-switch step0 full-logits vs direct");
+        check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u &&
+                  ge.graph_reason() == "graph_replay",
+              "mode-switch step0 replays 2 segments");
+        check(ge.last_greedy_rows() == 0u && ge.last_greedy_result(0) == nullptr,
+              "full-logits graph step exposes no greedy rows");
+        t = argmax_of(lg);
+        // Step 1: greedy-only (recapture greedy=true, want_logits=false).
+        auto dg = ge.decode_greedy(t);
+        check(dg.ok(), "mode-switch step1 greedy decode", dg.ok() ? "" : dg.status.message);
+        check(de.decode(t, &ld).ok(), "mode-switch step1 direct decode");
+        check(dg.ok() && dg.value->token_id == argmax_of(ld),
+              "mode-switch step1 greedy replay token matches direct");
+        check(ge.last_greedy_rows() == 1u && ge.last_greedy_result(0) != nullptr &&
+                  ge.last_greedy_result(0)->token_id == argmax_of(ld) &&
+                  ge.last_greedy_result(0)->nan_flag == 0u,
+              "greedy graph step exposes one matching checked row");
+        check(ge.logits_device_view().size() == 0u,
+              "greedy-only graph step clears last logits row state");
+        check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u &&
+                  ge.graph_reason() == "graph_replay",
+              "mode-switch step1 greedy replays 2 segments");
+        t = argmax_of(ld);
+        // Step 2: full logits again (recapture greedy=false, want_logits=true).
+        check(ge.decode(t, &lg).ok(), "mode-switch step2 full-logits decode");
+        check(de.decode(t, &ld).ok(), "mode-switch step2 direct decode");
+        close_report(lg, ld, 2e-5f, 2e-4f, "mode-switch step2 full-logits vs direct");
+        check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u &&
+                  ge.graph_reason() == "graph_replay",
+              "mode-switch step2 full-logits replays 2 segments");
+        check(ge.last_greedy_rows() == 0u && ge.last_greedy_result(0) == nullptr,
+              "post-greedy full-logits graph step clears greedy rows");
+        check(ge.logits_device_view().size() == vocab,
+              "full-logits graph step exposes one logits row");
+        t = argmax_of(lg);
+        // Step 3: greedy + full logits together (greedy=true, want_logits=true).
+        {
+            Qwen4ForwardOptions fwd;
+            fwd.compute_logits = true;
+            fwd.greedy_argmax = true;
+            fwd.all_row_logits = false;
+            fwd.bench_phase = Qwen4BenchPhase::decode;
+            fwd.bench_step_idx = ge.state()->pos();
+            luisa::vector<float> both;
+            auto st = ge.forward_tokens(luisa::span<const uint32_t>{&t, 1u}, fwd, &both);
+            check(st.ok(), "mode-switch step3 greedy+logits decode", st.message);
+            check(de.decode(t, &ld).ok(), "mode-switch step3 direct decode");
+            close_report(both, ld, 2e-5f, 2e-4f, "mode-switch step3 greedy+logits vs direct");
+            check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u &&
+                      ge.graph_reason() == "graph_replay",
+                  "mode-switch step3 greedy+logits replays 2 segments");
+            check(ge.last_greedy_rows() == 1u && ge.last_greedy_result(0) != nullptr &&
+                      ge.last_greedy_result(0)->token_id == argmax_of(ld) &&
+                      ge.last_greedy_result(0)->nan_flag == 0u,
+                  "greedy+logits graph step exposes the matching checked row");
+            t = argmax_of(ld);
+        }
+        // Step 4: greedy-only once more after the greedy+logits capture.
+        dg = ge.decode_greedy(t);
+        check(dg.ok(), "mode-switch step4 greedy decode", dg.ok() ? "" : dg.status.message);
+        check(de.decode(t, &ld).ok(), "mode-switch step4 direct decode");
+        check(dg.ok() && dg.value->token_id == argmax_of(ld),
+              "mode-switch step4 greedy replay token matches direct");
+        check(ge.graphs_captured(), "mode-switch keeps graphs captured");
+    }
+    // Direct multi-row / all-row-logits / MTP-like growth followed by graph
+    // replay: every reallocation of a graph-referenced buffer must invalidate
+    // the captured graphs (epoch bump) so replay never runs against stale
+    // captured addresses.
+    {
+        const uint32_t vocab = mock.geometry.vocab_size;
+        check(ge.reset().ok(), "growth graph reset");
+        check(de.reset().ok(), "growth direct reset");
+        luisa::vector<float> pref_g, pref_d;
+        check(ge.prefill(kPrompt, &pref_g).ok(), "growth graph prefill");
+        check(de.prefill(kPrompt, &pref_d).ok(), "growth direct prefill");
+        uint32_t t = argmax_of(pref_g);
+        // Initial graph capture (one row) before any growth.
+        luisa::vector<float> lg, ld;
+        check(ge.decode(t, &lg).ok(), "growth initial graph decode");
+        check(de.decode(t, &ld).ok(), "growth initial direct decode");
+        close_report(lg, ld, 2e-5f, 2e-4f, "growth initial decode vs direct");
+        check(ge.graphs_captured() && ge.last_forward_graph_segments() == 2u,
+              "growth initial decode captured graphs");
+        t = argmax_of(ld);
+        // (a) 5-row greedy all-row direct forward (MTP-verify-like): grows
+        // _logits_dev, _greedy_id_dev/_greedy_nan_dev and _greedy_cand_*.
+        {
+            const uint32_t rows_tokens[5] = {t, kPrompt[1], kPrompt[2], t, kPrompt[3]};
+            Qwen4ForwardOptions rows;
+            rows.compute_logits = true;
+            rows.all_row_logits = true;
+            rows.greedy_argmax = true;
+            rows.bench_phase = Qwen4BenchPhase::mtp_verify;
+            rows.bench_step_idx = ge.state()->pos();
+            luisa::vector<float> gg, gd;
+            auto st = ge.forward_tokens(rows_tokens, rows, &gg);
+            check(st.ok(), "growth 5-row greedy all-row graph engine", st.message);
+            rows.bench_step_idx = de.state()->pos();
+            st = de.forward_tokens(rows_tokens, rows, &gd);
+            check(st.ok(), "growth 5-row greedy all-row direct engine", st.message);
+            check(gg.size() == 5u * vocab && gd.size() == 5u * vocab,
+                  "growth 5-row all-row logits shape");
+            close_report(gg, gd, 2e-5f, 2e-4f, "growth 5-row all-row vs direct");
+            check(ge.last_greedy_rows() == 5u, "growth 5-row greedy exposes 5 rows");
+            bool rows_match = ge.last_greedy_rows() == 5u;
+            for (uint32_t r = 0u; rows_match && r < 5u; ++r) {
+                const auto *gr = ge.last_greedy_result(r);
+                const auto want_id = argmax_of(
+                    luisa::span<const float>{gd.data() + static_cast<size_t>(r) * vocab, vocab});
+                rows_match = gr != nullptr && gr->token_id == want_id && gr->nan_flag == 0u;
+            }
+            check(rows_match, "growth 5-row greedy rows match direct argmax");
+            check(!ge.graph_replay_active() && ge.last_forward_graph_segments() == 0u &&
+                      ge.graph_reason() == "direct",
+                  "direct all-row forward reports direct metadata");
+            t = argmax_of(luisa::span<const float>{gd.data() + 4u * vocab, vocab});
+        }
+        // Graph full-logits decode after the growth must recapture and match.
+        check(ge.decode(t, &lg).ok(), "growth graph decode after 5-row");
+        check(de.decode(t, &ld).ok(), "growth direct decode after 5-row");
+        close_report(lg, ld, 2e-5f, 2e-4f, "graph replay after 5-row growth vs direct");
+        check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u &&
+                  ge.graph_reason() == "graph_replay" && ge.graphs_captured(),
+              "graph replay re-armed after 5-row growth");
+        t = argmax_of(ld);
+        // (b) 7-row non-greedy all-row direct forward: grows _logits_dev again.
+        {
+            const uint32_t rows_tokens[7] = {t, kPrompt[1], kPrompt[2], t,
+                                             kPrompt[3], kPrompt[4], t};
+            Qwen4ForwardOptions rows;
+            rows.compute_logits = true;
+            rows.all_row_logits = true;
+            rows.bench_phase = Qwen4BenchPhase::mtp_verify;
+            rows.bench_step_idx = ge.state()->pos();
+            luisa::vector<float> gg, gd;
+            auto st = ge.forward_tokens(rows_tokens, rows, &gg);
+            check(st.ok(), "growth 7-row full-logits graph engine", st.message);
+            rows.bench_step_idx = de.state()->pos();
+            st = de.forward_tokens(rows_tokens, rows, &gd);
+            check(st.ok(), "growth 7-row full-logits direct engine", st.message);
+            check(gg.size() == 7u * vocab && gd.size() == 7u * vocab,
+                  "growth 7-row all-row logits shape");
+            close_report(gg, gd, 2e-5f, 2e-4f, "growth 7-row all-row vs direct");
+            check(ge.last_greedy_rows() == 0u, "7-row full-logits clears greedy rows");
+            t = argmax_of(luisa::span<const float>{gd.data() + 6u * vocab, vocab});
+        }
+        luisa::vector<float> ggd, gdd;
+        auto dt = ge.decode_greedy(t);
+        check(dt.ok(), "growth greedy decode after 7-row", dt.ok() ? "" : dt.status.message);
+        check(de.decode(t, &gdd).ok(), "growth direct decode after 7-row");
+        check(dt.ok() && dt.value->token_id == argmax_of(gdd),
+              "graph greedy replay after 7-row growth matches direct");
+        check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u,
+              "graph greedy replay re-armed after 7-row growth");
+        t = argmax_of(gdd);
+        // (c) 9-row greedy all-row direct forward without logits: exceeds the
+        // fused m_logits <= 8 envelope, grows _greedy_id_dev and the logits
+        // fallback buffer.
+        {
+            const uint32_t rows_tokens[9] = {t, kPrompt[1], kPrompt[2], t, kPrompt[3],
+                                             kPrompt[4], t, kPrompt[5], t};
+            Qwen4ForwardOptions rows;
+            rows.compute_logits = true;
+            rows.all_row_logits = true;
+            rows.greedy_argmax = true;
+            rows.bench_phase = Qwen4BenchPhase::mtp_verify;
+            rows.bench_step_idx = ge.state()->pos();
+            auto st = ge.forward_tokens(rows_tokens, rows, nullptr);
+            check(st.ok(), "growth 9-row greedy no-logits graph engine", st.message);
+            rows.bench_step_idx = de.state()->pos();
+            luisa::vector<float> gd;
+            st = de.forward_tokens(rows_tokens, rows, &gd);
+            check(st.ok(), "growth 9-row greedy direct engine", st.message);
+            check(ge.last_greedy_rows() == 9u, "growth 9-row greedy exposes 9 rows");
+            bool rows_match = ge.last_greedy_rows() == 9u;
+            for (uint32_t r = 0u; rows_match && r < 9u; ++r) {
+                const auto *gr = ge.last_greedy_result(r);
+                const auto want_id = argmax_of(
+                    luisa::span<const float>{gd.data() + static_cast<size_t>(r) * vocab, vocab});
+                rows_match = gr != nullptr && gr->token_id == want_id && gr->nan_flag == 0u;
+            }
+            check(rows_match, "growth 9-row greedy rows match direct argmax");
+            t = argmax_of(luisa::span<const float>{gd.data() + 8u * vocab, vocab});
+        }
+        dt = ge.decode_greedy(t);
+        check(dt.ok(), "growth greedy decode after 9-row", dt.ok() ? "" : dt.status.message);
+        check(de.decode(t, &gdd).ok(), "growth direct decode after 9-row");
+        check(dt.ok() && dt.value->token_id == argmax_of(gdd),
+              "graph greedy replay after 9-row fallback growth matches direct");
+        check(ge.graph_replay_active() && ge.last_forward_graph_segments() == 2u,
+              "graph greedy replay re-armed after 9-row growth");
+        t = argmax_of(gdd);
+        check(ge.decode(t, &lg).ok(), "growth full-logits decode after 9-row");
+        check(de.decode(t, &ld).ok(), "growth direct full decode after 9-row");
+        close_report(lg, ld, 2e-5f, 2e-4f, "graph full-logits after 9-row growth vs direct");
+        (void)ggd;
+    }
+    // Device-shader PLE mode also works with graph replay.
+    {
+        check(de.reset().ok(), "direct engine reset 3");
+        auto direct4 = run_engine(de, kPrompt, 4u);
+        auto info_s = make_info(Qwen4WeightFormat::bf16, 64u, Qwen4NgramMode::device_shader);
+        info_s.options.weights.disable_offload = true;
+        info_s.options.caps.enable_cuda_graphs = true;
+        auto r = Qwen4Engine::create_from_mock(dev, stream, mock, info_s);
+        check(r.ok(), "graph device_shader engine create", r.ok() ? "" : r.status.message);
+        if (r.ok()) {
+            auto got = run_engine(**r.value, kPrompt, 4u);
+            compare_runs(got, direct4, 1e-5f, 1e-4f, "graph device_shader replay vs direct");
+        }
+    }
 }
 
 }// namespace
@@ -650,6 +1176,8 @@ int main(int argc, char *argv[]) {
     test_weight_formats(dev, stream, mock);
     test_gguf_roundtrip(dev, stream);
     test_offload_stress(dev, stream);
+    test_r1_zero_router_sync(dev, stream, mock);
+    test_cuda_graph(dev, stream, mock, argv[1]);
 
     return summarize("qwen4 offload e2e", argv[1]);
 }

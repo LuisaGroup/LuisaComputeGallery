@@ -2836,10 +2836,13 @@ resolve_source(GgufSplitSet& gguf, const Qwen4TensorSource& source)
     return Result<Qwen4Model>::success(std::move(model));
 }
 
-[[nodiscard]] Status qwen4_validate_checkpoint_weight_format(const Qwen4Model& model, Qwen4WeightFormat format) noexcept
+[[nodiscard]] Status qwen4_validate_checkpoint_weight_format(const Qwen4Model& model, Qwen4WeightFormat format, bool allow_lossy_requant) noexcept
 {
     if (format == Qwen4WeightFormat::q8_0) { return Status::success(); }
-    const auto q8    = static_cast<uint32_t>(GgufTensorType::q8_0);
+    // PR-2: the explicit opt-in only lifts the Q8_0-source rejection; the
+    // BF16/F32 source behavior (accepted for every destination) is unchanged.
+    if (allow_lossy_requant) { return Status::success(); }
+    const auto q8 = static_cast<uint32_t>(GgufTensorType::q8_0);
     const auto check = [format](const Qwen4TensorRef& ref) -> Status {
         if (ref.gguf_type != static_cast<uint32_t>(GgufTensorType::q8_0))
         {

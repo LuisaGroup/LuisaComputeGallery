@@ -600,9 +600,12 @@ void test_stochastic_and_poisoning(Device &device, Stream &stream,
             auto r = exec.step_round();
             check(r.ok(), "stochastic round", r.ok() ? "" : r.status.message);
             if (!r.ok()) { return out; }
-            check(r.value->emitted_tokens.size() ==
-                      static_cast<size_t>(r.value->accepted) + 1u,
-                  "stochastic: emitted == accepted + 1");
+check(r.value->emitted_tokens.size() ==
+              static_cast<size_t>(r.value->accepted) + 1u,
+          "stochastic: emitted == accepted + 1");
+      check(r.value->draft_result_download_bytes ==
+                static_cast<uint64_t>(r.value->drafted) * mock.geometry.vocab_size * sizeof(float),
+            "stochastic draft retains full per-row logits readback");
             bool valid = true;
             for (const uint32_t t : r.value->emitted_tokens) {
                 valid = valid && t < vocab;
@@ -645,6 +648,77 @@ void test_stochastic_and_poisoning(Device &device, Stream &stream,
     check(r2.ok() && exec.has_session(), "poisoning: round runs after re-arm");
 }
 
+  // PR-7A: MTP verify/draft under R1 (disable_offload) records ZERO router
+  // downloads, matches the R2 MTP sequence token-for-token and matches the
+  // non-MTP baseline; the R2 draft path keeps recording router downloads.
+  void test_r1_zero_router_sync_mtp(Device &device, Stream &stream,
+                                    const Qwen4MockCheckpoint &mock,
+                                    Qwen4KernelMode kernel_mode, const char *mode_name) {
+      std::printf("-- R1 zero-router-sync MTP verify (%s)\n", mode_name);
+      auto info = make_info(true, kernel_mode);
+      info.options.weights.disable_offload = true;
+      auto r1_engine = Qwen4Engine::create_from_mock(device, stream, mock, info);
+      check(r1_engine.ok(), "mtp r1 engine create",
+            r1_engine.ok() ? "" : r1_engine.status.message);
+      if (!r1_engine.ok()) { return; }
+      auto &r1 = **r1_engine.value;
+      auto r2_engine = make_engine(device, stream, mock, true, kernel_mode,
+                                   "mtp r2 engine create");
+      if (!r2_engine) { return; }
+      auto &r2 = *r2_engine;
+      check(r1.grouped_moe_r1() && !r2.grouped_moe_r1(), "mtp r1/r2 admission split");
+      // Draft creation allocates no routing staging in R1.
+      const auto snap_r1 = r1.memory_snapshot();
+      const auto snap_r2 = r2.memory_snapshot();
+      check(snap_r1.vram_mtp_state == 0u, "mtp r1 engine has no MTP state before the executor");
+      (void)snap_r2;
+      for (const uint32_t K : {1u, 3u}) {
+          Qwen4MtpConfig cfg;
+          cfg.draft_depth = K;
+          cfg.sample_options.temperature = 0.0f;
+          auto e1 = Qwen4MtpExecutor::create(r1, cfg);
+          auto e2 = Qwen4MtpExecutor::create(r2, cfg);
+          check(e1.ok() && e2.ok(), "mtp r1/r2 executor create");
+          if (!e1.ok() || !e2.ok()) { continue; }
+          auto &x1 = **e1.value;
+          auto &x2 = **e2.value;
+          // prefill + 24 tokens: verify (T = K+1) exercises grouped MoE with
+          // T > 1; draft steps exercise the MTP layer's grouped MoE.
+          const uint32_t prompt_len = 7u;
+          uint32_t first1 = 0u, first2 = 0u;
+          auto s1 = x1.prefill(luisa::span<const uint32_t>{kPrompt7, prompt_len}, first1);
+          auto s2 = x2.prefill(luisa::span<const uint32_t>{kPrompt7, prompt_len}, first2);
+          check(s1.ok() && s2.ok(), "mtp r1/r2 prefill");
+          if (!s1.ok() || !s2.ok()) { continue; }
+          check(first1 == first2, "mtp r1/r2 first token identical");
+          auto seq1 = luisa::vector<uint32_t>{first1};
+          auto seq2 = luisa::vector<uint32_t>{first2};
+          while (seq1.size() < 24u) {
+              auto a = x1.step_round();
+              auto b = x2.step_round();
+              check(a.ok() && b.ok(), "mtp r1/r2 step_round");
+              if (!a.ok() || !b.ok()) { break; }
+              for (const uint32_t t : a.value->emitted_tokens) { seq1.push_back(t); }
+              for (const uint32_t t : b.value->emitted_tokens) { seq2.push_back(t); }
+              check(a.value->accepted == b.value->accepted &&
+                        a.value->emitted_tokens == b.value->emitted_tokens,
+                    "mtp r1/r2 round acceptance identical");
+              check(a.value->draft_result_download_bytes == 8ull * K &&
+                        b.value->draft_result_download_bytes == 8ull * K,
+                    "mtp greedy draft downloads exactly 8 bytes per draft");
+          }
+          check(seq1.size() == seq2.size() && seq1 == seq2, "mtp r1/r2 emitted tokens identical");
+          // R1 draft recorded ZERO router downloads; R2 draft recorded one per
+          // draft step (the verify forward is the trunk engine's own count).
+          check(x1.draft()->router_download_count() == 0u,
+                "mtp r1 draft recorded zero router downloads");
+          check(x2.draft()->router_download_count() > 0u,
+                "mtp r2 draft recorded router downloads");
+          check(r1.router_download_count() == 0u,
+                "mtp r1 trunk recorded zero router downloads");
+      }
+  }
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -676,11 +750,13 @@ int main(int argc, char *argv[]) {
     test_forced_rejection(dev, stream, mock, Qwen4KernelMode::dsl, "dsl");
     test_boundary_crossings(dev, stream, mock, Qwen4KernelMode::dsl, "dsl");
     test_stochastic_and_poisoning(dev, stream, mock);
+ test_r1_zero_router_sync_mtp(dev, stream, mock, Qwen4KernelMode::dsl, "dsl");
     if (luisa::string_view{argv[1]} == "cuda") {
         // Rule 4: the identical suites run on the CUDA NVRTC kernel mode.
         test_greedy_equivalence(dev, stream, mock, Qwen4KernelMode::cuda_nvrtc, "cuda_nvrtc");
         test_forced_rejection(dev, stream, mock, Qwen4KernelMode::cuda_nvrtc, "cuda_nvrtc");
         test_boundary_crossings(dev, stream, mock, Qwen4KernelMode::cuda_nvrtc, "cuda_nvrtc");
+ test_r1_zero_router_sync_mtp(dev, stream, mock, Qwen4KernelMode::cuda_nvrtc, "cuda_nvrtc");
     }
     return summarize("qwen4 mtp", argv[1]);
 }

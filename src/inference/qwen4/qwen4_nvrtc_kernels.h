@@ -85,6 +85,13 @@ __device__ __forceinline__ float q4_w4_to_f32(u32 code) {
 __device__ __forceinline__ u32 q4_pack_of(u32 fmt) {
     return fmt == 0u ? 2u : (fmt == 3u ? 8u : 4u);
 }
+// log2 of a power-of-two group word count (computed once per kernel invocation,
+// uniform). The inner K loop then shifts instead of dividing by group_words.
+__device__ __forceinline__ u32 q4_group_shift(u32 group_words) {
+    u32 s = 0u;
+    while (group_words > 1u) { group_words >>= 1u; ++s; }
+    return s;
+}
 // Decode the consecutive weights of one packed word into out[0..pack) (FP32,
 // scale applied for the scaled formats). fmt is warp-uniform at every call
 // site, so the branches are uniform.
@@ -358,17 +365,22 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_embed_replicate4(
 // 2. qwen4_nvrtc_gemv: one warp per output column n; one pass over K with M
 //    register accumulators (M in [1, 8]) so each weight word is loaded ONCE
 //    via __ldg across all M tokens; warp-shuffle reduction; optional residual.
+//    `group_shift` is the host-checked log2(group / pack) uniform (the device
+//    while-loop q4_group_shift is no longer used by the GEMV kernels). The
+//    linear warp index uses the 2D 65,535-group envelope:
+//    (blockIdx.y * gridDim.x + blockIdx.x) * 4 + (threadIdx.x >> 5).
 inline constexpr char qwen4_nvrtc_body_gemv[] = R"CUDA(
 extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemv(
     const float *x, const u32 *w, const float *scales, const float *residual, float *y, u32 M,
-    u32 N, u32 K, u32 fmt, u32 group, u32 has_residual) {
-    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 N, u32 K, u32 fmt, u32 group, u32 group_shift, u32 has_residual) {
+    u64 linear = (u64)blockIdx.y * gridDim.x + blockIdx.x;
+    u64 warp64 = (linear * blockDim.x + threadIdx.x) >> 5u;
+    if (warp64 >= N || M == 0u || M > 8u || K == 0u) { return; }
+    u32 warp = (u32)warp64;
     u32 lane = threadIdx.x & 31u;
-    if (warp >= N || M == 0u || M > 8u || K == 0u) { return; }
     u32 pack = q4_pack_of(fmt);
     u32 words = K / pack;
     u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
-    u32 group_words = fmt != 0u ? group / pack : 1u;
     u64 w_base = (u64)warp * words;
     float acc[8];
     #pragma unroll
@@ -376,11 +388,137 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemv(
     for (u32 wi = lane; wi < words; wi += 32u) {
         u32 word = __ldg(w + w_base + wi);
         u32 ki = wi * pack;
-        float scale = fmt != 0u ? __ldg(scales + (u64)warp * gpr + wi / group_words) : 1.0f;
+        float scale = fmt != 0u ? __ldg(scales + (u64)warp * gpr + (wi >> group_shift)) : 1.0f;
         float wv[8];
         q4_decode_word(word, scale, fmt, wv);
         for (u32 j = 0u; j < pack; ++j) {
             for (u32 m = 0u; m < M; ++m) { acc[m] += __ldg(x + (u64)m * K + ki + j) * wv[j]; }
+        }
+    }
+    for (u32 m = 0u; m < M; ++m) {
+        float s = q4_warp_sum(acc[m]);
+        if (lane == 0u) {
+            float v = s;
+            if (has_residual != 0u) { v += residual[(u64)m * N + warp]; }
+            y[(u64)m * N + warp] = v;
+        }
+    }
+}
+)CUDA";
+
+// 2b. qwen4_nvrtc_gemv_cached: scalar word walk identical to qwen4_nvrtc_gemv,
+//     but each warp caches its output column's gpr group scales once per CTA
+//     into 4 warps x 256 floats (4 KiB shared memory) instead of reloading a
+//     scale from global memory for every word. The host only selects it when
+//     gpr <= 256; otherwise the legacy kernel above runs.
+inline constexpr char qwen4_nvrtc_body_gemv_cached[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemv_cached(
+    const float *x, const u32 *w, const float *scales, const float *residual, float *y, u32 M,
+    u32 N, u32 K, u32 fmt, u32 group, u32 group_shift, u32 has_residual) {
+    __shared__ float s_scales[4u * 256u];
+    u32 bwarp = threadIdx.x >> 5u;
+    u64 block_index = (u64)blockIdx.y * gridDim.x + blockIdx.x;
+    u64 warp64 = block_index * 4u + bwarp;
+    u32 lane = threadIdx.x & 31u;
+    if (N == 0u || M == 0u || M > 8u || K == 0u) { return; }
+    u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
+    if (gpr > 256u) { return; }
+    u32 cache_base = bwarp * 256u;
+    if (gpr > 0u && warp64 < N) {
+        for (u32 s = lane; s < gpr; s += 32u) {
+            s_scales[cache_base + s] = __ldg(scales + warp64 * gpr + s);
+        }
+    }
+    __syncthreads();
+    if (warp64 >= N) { return; }
+    u32 warp = (u32)warp64;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = K / pack;
+    u64 w_base = (u64)warp * words;
+    float acc[8];
+    #pragma unroll
+    for (u32 m = 0u; m < 8u; ++m) { acc[m] = 0.0f; }
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 word = __ldg(w + w_base + wi);
+        u32 ki = wi * pack;
+        float scale = fmt != 0u ? s_scales[cache_base + (wi >> group_shift)] : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 j = 0u; j < pack; ++j) {
+            for (u32 m = 0u; m < M; ++m) { acc[m] += __ldg(x + (u64)m * K + ki + j) * wv[j]; }
+        }
+    }
+    for (u32 m = 0u; m < M; ++m) {
+        float s = q4_warp_sum(acc[m]);
+        if (lane == 0u) {
+            float v = s;
+            if (has_residual != 0u) { v += residual[(u64)m * N + warp]; }
+            y[(u64)m * N + warp] = v;
+        }
+    }
+}
+)CUDA";
+
+// 2c. qwen4_nvrtc_gemv_vec: aligned float4/uint4 specialization for the scaled
+//     formats (FP8/Q8/W4; BF16 stays on the legacy kernel). The host guarantees
+//     16-byte x/w view offsets, K % pack == 0, words % 4 == 0, and
+//     gpr <= 256. The lane/word walk and per-output FP32 accumulation order are
+//     EXACTLY those of qwen4_nvrtc_gemv (lane l owns wi = l, l+32, ...;
+//     within a word j=0..pack-1 ascending; same warp sum), so results are
+//     bit-identical; only the weight/activation loads are vectorized.
+inline constexpr char qwen4_nvrtc_body_gemv_vec[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemv_vec(
+    const float *x, const u32 *w, const float *scales, const float *residual, float *y, u32 M,
+    u32 N, u32 K, u32 fmt, u32 group, u32 group_shift, u32 has_residual) {
+    __shared__ float s_scales[4u * 256u];
+    u32 bwarp = threadIdx.x >> 5u;
+    u64 block_index = (u64)blockIdx.y * gridDim.x + blockIdx.x;
+    u64 warp64 = block_index * 4u + bwarp;
+    u32 lane = threadIdx.x & 31u;
+    if (N == 0u || M == 0u || M > 8u || K == 0u) { return; }
+    u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
+    if (gpr > 256u) { return; }
+    u32 cache_base = bwarp * 256u;
+    if (gpr > 0u && warp64 < N) {
+        for (u32 s = lane; s < gpr; s += 32u) {
+            s_scales[cache_base + s] = __ldg(scales + warp64 * gpr + s);
+        }
+    }
+    __syncthreads();
+    if (warp64 >= N) { return; }
+    u32 warp = (u32)warp64;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = K / pack;
+    u32 vecs = words >> 2u;
+    u32 x_vec_stride = K >> 2u;
+    u64 w_vec_base = (u64)warp * vecs;
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(w);
+    const float4 *x4 = reinterpret_cast<const float4 *>(x);
+    float acc[8];
+    #pragma unroll
+    for (u32 m = 0u; m < 8u; ++m) { acc[m] = 0.0f; }
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        uint4 wv4 = __ldg(w4 + w_vec_base + (wi >> 2u));
+        u32 sel = wi & 3u;
+        u32 word = sel == 0u ? wv4.x : (sel == 1u ? wv4.y : (sel == 2u ? wv4.z : wv4.w));
+        u32 ki = wi * pack;
+        float scale = fmt != 0u ? s_scales[cache_base + (wi >> group_shift)] : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 m = 0u; m < M; ++m) {
+            u64 xb = (u64)m * x_vec_stride + (u64)(ki >> 2u);
+            float4 xa = __ldg(x4 + xb);
+            acc[m] += xa.x * wv[0];
+            acc[m] += xa.y * wv[1];
+            acc[m] += xa.z * wv[2];
+            acc[m] += xa.w * wv[3];
+            if (pack == 8u) {
+                float4 xb2 = __ldg(x4 + xb + 1u);
+                acc[m] += xb2.x * wv[4];
+                acc[m] += xb2.y * wv[5];
+                acc[m] += xb2.z * wv[6];
+                acc[m] += xb2.w * wv[7];
+            }
         }
     }
     for (u32 m = 0u; m < M; ++m) {
@@ -408,19 +546,96 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemm_tiled(
     u32 pack = q4_pack_of(fmt);
     u32 words = K / pack;
     u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
-    u32 group_words = fmt != 0u ? group / pack : 1u;
+    u32 group_shift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
     u64 w_base = (u64)n * words;
     float acc = 0.0f;
     for (u32 wi = 0u; wi < words; ++wi) {
         u32 word = w[w_base + wi];
         u32 ki = wi * pack;
-        float scale = fmt != 0u ? scales[(u64)n * gpr + wi / group_words] : 1.0f;
+        float scale = fmt != 0u ? scales[(u64)n * gpr + (wi >> group_shift)] : 1.0f;
         float wv[8];
         q4_decode_word(word, scale, fmt, wv);
         for (u32 j = 0u; j < pack; ++j) { acc += x[(u64)m * K + ki + j] * wv[j]; }
     }
     if (has_residual != 0u) { acc += residual[(u64)m * N + n]; }
     y[(u64)m * N + n] = acc;
+}
+)CUDA";
+
+// 3b. qwen4_nvrtc_gemv_hc_inject (PR-4B): the same dot-product order as
+//     qwen4_nvrtc_gemv, then the HC inject epilogue X_inout[t, c*H + d] +=
+//     inj[t, c] * dot[t, d] in fixed c = 0..C-1 order and optional plain
+//     block_out write.
+inline constexpr char qwen4_nvrtc_body_gemv_hc_inject[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemv_hc_inject(
+    const float *x, const u32 *w, const float *scales, const float *inj, float *X_inout,
+    float *block_out, u32 M, u32 N, u32 K, u32 fmt, u32 group, u32 group_shift, u32 streams,
+    u32 write_block_out) {
+    u64 linear = (u64)blockIdx.y * gridDim.x + blockIdx.x;
+    u64 warp64 = (linear * blockDim.x + threadIdx.x) >> 5u;
+    if (warp64 >= N || M == 0u || M > 8u || K == 0u) { return; }
+    u32 warp = (u32)warp64;
+    u32 lane = threadIdx.x & 31u;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = K / pack;
+    u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
+    u64 w_base = (u64)warp * words;
+    float acc[8];
+    #pragma unroll
+    for (u32 m = 0u; m < 8u; ++m) { acc[m] = 0.0f; }
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 word = __ldg(w + w_base + wi);
+        u32 ki = wi * pack;
+        float scale = fmt != 0u ? __ldg(scales + (u64)warp * gpr + (wi >> group_shift)) : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 j = 0u; j < pack; ++j) {
+            for (u32 m = 0u; m < M; ++m) { acc[m] += __ldg(x + (u64)m * K + ki + j) * wv[j]; }
+        }
+    }
+    for (u32 m = 0u; m < M; ++m) {
+        float s = q4_warp_sum(acc[m]);
+        if (lane == 0u) {
+            if (write_block_out != 0u) { block_out[(u64)m * N + warp] = s; }
+            // Fixed c = 0..streams-1 order; warp == d (N == H).
+            for (u32 c = 0u; c < streams; ++c) {
+                u64 idx = (u64)m * ((u64)streams * N) + (u64)c * N + warp;
+                X_inout[idx] = X_inout[idx] + inj[(u64)m * streams + c] * s;
+            }
+        }
+    }
+}
+)CUDA";
+
+// 3c. qwen4_nvrtc_gemm_hc_inject_tiled: same per-(m,n) order as gemm_tiled
+//     plus the HC inject epilogue.
+inline constexpr char qwen4_nvrtc_body_gemm_hc_inject_tiled[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gemm_hc_inject_tiled(
+    const float *x, const u32 *w, const float *scales, const float *inj, float *X_inout,
+    float *block_out, u32 M, u32 N, u32 K, u32 fmt, u32 group, u32 streams, u32 write_block_out) {
+    u64 linear = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (linear >= (u64)M * N || K == 0u) { return; }
+    u32 m = (u32)(linear / N);
+    u32 n = (u32)(linear % N);
+    u32 pack = q4_pack_of(fmt);
+    u32 words = K / pack;
+    u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
+    u32 group_shift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+    u64 w_base = (u64)n * words;
+    float acc = 0.0f;
+    for (u32 wi = 0u; wi < words; ++wi) {
+        u32 word = w[w_base + wi];
+        u32 ki = wi * pack;
+        float scale = fmt != 0u ? scales[(u64)n * gpr + (wi >> group_shift)] : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 j = 0u; j < pack; ++j) { acc += x[(u64)m * K + ki + j] * wv[j]; }
+    }
+    if (write_block_out != 0u) { block_out[(u64)m * N + n] = acc; }
+    for (u32 c = 0u; c < streams; ++c) {
+        u64 idx = (u64)m * ((u64)streams * N) + (u64)c * N + n;
+        X_inout[idx] = X_inout[idx] + inj[(u64)m * streams + c] * acc;
+    }
 }
 )CUDA";
 
@@ -952,6 +1167,160 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gdn_gates(
     float x = a[i] + dt_bias[h];
     float sp = x > 20.0f ? x : logf(1.0f + expf(x));
     g_out[i] = -expf(a_log[h]) * sp;
+}
+)CUDA";
+
+// 15b. gdn_conv_ring_gates_fused (PR-4A): conv4 + SiLU + L2 norm + Q scale +
+// V SiLU + gates + history update in ONE launch. Work items 0..T*(qk+v)-1
+// are the existing per-head QK/V warp math; items there .. +T*v-1 are the
+// gates (lane 0 per warp item). in_place_history != 0 (valid only for T == 1)
+// writes history_out == history_in per warp-owned channel slice, reading
+// history[j+1] before overwriting slot j (ascending j, same order as the
+// legacy ring update). T > 1 requires history_out != history_in.
+inline constexpr char qwen4_nvrtc_body_gdn_conv_ring_gates_fused[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_gdn_conv_ring_gates_fused(
+    const float *qkv_in, const float *conv_w, const float *a, const float *b,
+    const float *a_log, const float *dt_bias, const float *history_in,
+    float *history_out, float *q_out, float *k_out, float *v_out, float *beta_out,
+    float *g_out, u32 tokens, u32 qk_heads, u32 v_heads, u32 head_dim, u32 kernel,
+    float eps, u32 in_place_history) {
+    u32 item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 q_dim = qk_heads * head_dim;
+    u32 qkv = 2u * q_dim + v_heads * head_dim;
+    u32 hist = kernel - 1u;
+    u32 n_head_items = tokens * (qk_heads + v_heads);
+    u32 n_items = n_head_items + tokens * v_heads;
+    if (item >= n_items || head_dim == 0u || (head_dim % 32u) != 0u ||
+        head_dim > 128u || tokens == 0u || kernel == 0u || kernel > 8u) {
+        return;
+    }
+    if (item < n_head_items) {
+        if (item < tokens * qk_heads) {
+            u32 t = item / qk_heads;
+            u32 h = item % qk_heads;
+            u32 q_base = h * head_dim;
+            u32 k_base = q_dim + h * head_dim;
+            float qv[4];
+            float kv[4];
+            float ssq = 0.0f;
+            float ssk = 0.0f;
+            u32 it = 0u;
+            for (u32 i = lane; i < head_dim; i += 32u, ++it) {
+                u32 ch_q = q_base + i;
+                u32 ch_k = k_base + i;
+                float accq = 0.0f;
+                float acck = 0.0f;
+                for (u32 k = 0u; k < kernel; ++k) {
+                    int tau = (int)t - (int)(kernel - 1u - k);
+                    float sq, sk;
+                    if (tau >= 0) {
+                        sq = qkv_in[(u64)tau * qkv + ch_q];
+                        sk = qkv_in[(u64)tau * qkv + ch_k];
+                    } else {
+                        u32 hidx = (u32)((int)hist + tau);
+                        sq = history_in[(u64)hidx * qkv + ch_q];
+                        sk = history_in[(u64)hidx * qkv + ch_k];
+                    }
+                    accq += conv_w[(u64)ch_q * kernel + k] * sq;
+                    acck += conv_w[(u64)ch_k * kernel + k] * sk;
+                }
+                qv[it] = q4_silu(accq);
+                kv[it] = q4_silu(acck);
+                ssq += qv[it] * qv[it];
+                ssk += kv[it] * kv[it];
+            }
+            ssq = q4_warp_sum(ssq);
+            ssk = q4_warp_sum(ssk);
+            float invq = rsqrtf(ssq + eps);
+            float invk = rsqrtf(ssk + eps);
+            float q_scale = rsqrtf((float)head_dim);
+            it = 0u;
+            for (u32 i = lane; i < head_dim; i += 32u, ++it) {
+                u64 dst = ((u64)t * qk_heads + h) * head_dim + i;
+                q_out[dst] = qv[it] * invq * q_scale;
+                k_out[dst] = kv[it] * invk;
+            }
+            if (in_place_history == 0u && t == 0u && hist > 0u) {
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    u32 ch_q = q_base + i;
+                    u32 ch_k = k_base + i;
+                    for (u32 j = 0u; j < hist; ++j) {
+                        int tau = (int)tokens - (int)hist + (int)j;
+                        if (tau >= 0) {
+                            history_out[(u64)j * qkv + ch_q] = qkv_in[(u64)tau * qkv + ch_q];
+                            history_out[(u64)j * qkv + ch_k] = qkv_in[(u64)tau * qkv + ch_k];
+                        } else {
+                            u32 hidx = (u32)((int)hist + tau);
+                            history_out[(u64)j * qkv + ch_q] = history_in[(u64)hidx * qkv + ch_q];
+                            history_out[(u64)j * qkv + ch_k] = history_in[(u64)hidx * qkv + ch_k];
+                        }
+                    }
+                }
+            }
+            if (in_place_history != 0u && tokens == 1u && hist > 0u) {
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    u32 ch_q = q_base + i;
+                    u32 ch_k = k_base + i;
+                    for (u32 j = 0u; j + 1u < hist; ++j) {
+                        history_out[(u64)j * qkv + ch_q] = history_in[(u64)(j + 1u) * qkv + ch_q];
+                        history_out[(u64)j * qkv + ch_k] = history_in[(u64)(j + 1u) * qkv + ch_k];
+                    }
+                    history_out[(u64)(hist - 1u) * qkv + ch_q] = qkv_in[ch_q];
+                    history_out[(u64)(hist - 1u) * qkv + ch_k] = qkv_in[ch_k];
+                }
+            }
+        } else {
+            u32 vi = item - tokens * qk_heads;
+            u32 t = vi / v_heads;
+            u32 h = vi % v_heads;
+            u32 v_base = 2u * q_dim + h * head_dim;
+            for (u32 i = lane; i < head_dim; i += 32u) {
+                u32 ch = v_base + i;
+                float acc = 0.0f;
+                for (u32 k = 0u; k < kernel; ++k) {
+                    int tau = (int)t - (int)(kernel - 1u - k);
+                    float s;
+                    if (tau >= 0) {
+                        s = qkv_in[(u64)tau * qkv + ch];
+                    } else {
+                        u32 hidx = (u32)((int)hist + tau);
+                        s = history_in[(u64)hidx * qkv + ch];
+                    }
+                    acc += conv_w[(u64)ch * kernel + k] * s;
+                }
+                v_out[((u64)t * v_heads + h) * head_dim + i] = q4_silu(acc);
+            }
+            if (in_place_history == 0u && t == 0u && hist > 0u) {
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    u32 ch = v_base + i;
+                    for (u32 j = 0u; j < hist; ++j) {
+                        int tau = (int)tokens - (int)hist + (int)j;
+                        history_out[(u64)j * qkv + ch] = tau >= 0
+                            ? qkv_in[(u64)tau * qkv + ch]
+                            : history_in[(u64)((int)hist + tau) * qkv + ch];
+                    }
+                }
+            }
+            if (in_place_history != 0u && tokens == 1u && hist > 0u) {
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    u32 ch = v_base + i;
+                    for (u32 j = 0u; j + 1u < hist; ++j) {
+                        history_out[(u64)j * qkv + ch] = history_in[(u64)(j + 1u) * qkv + ch];
+                    }
+                    history_out[(u64)(hist - 1u) * qkv + ch] = qkv_in[ch];
+                }
+            }
+        }
+    } else if (lane == 0u) {
+        u32 gi = item - n_head_items;
+        u32 h = gi % v_heads;
+        u64 idx = (u64)gi;
+        beta_out[idx] = q4_sigmoid(b[idx]);
+        float x = a[idx] + dt_bias[h];
+        float sp = x > 20.0f ? x : logf(1.0f + expf(x));
+        g_out[idx] = -expf(a_log[h]) * sp;
+    }
 }
 )CUDA";
 
@@ -1729,6 +2098,30 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_moe_reduce_add_sha
 }
 )CUDA";
 
+// 31b. moe_reduce_inject_fused (PR-4B): same deterministic shared+sorted-slot
+// reduction as moe_reduce_add_shared, then the MoE HC post-injection
+// X[t, c*H+d] += inj[t, c] * acc in fixed c = 0..C-1 order, in one thread.
+inline constexpr char qwen4_nvrtc_body_moe_reduce_inject_fused[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_moe_reduce_inject_fused(
+    const float *slot_outs, const float *weights, const float *shared_out,
+    const float *shared_gate_logit, const float *inj, float *X_inout, float *out,
+    u32 tokens, u32 top_k, u32 hidden, u32 streams) {
+    u64 linear = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (linear >= (u64)tokens * hidden) { return; }
+    u32 t = (u32)(linear / hidden);
+    u32 d = (u32)(linear % hidden);
+    float acc = q4_sigmoid(shared_gate_logit[t]) * shared_out[(u64)t * hidden + d];
+    for (u32 k = 0u; k < top_k; ++k) {
+        acc += weights[(u64)t * top_k + k] * slot_outs[((u64)t * top_k + k) * hidden + d];
+    }
+    out[(u64)t * hidden + d] = acc;
+    for (u32 c = 0u; c < streams; ++c) {
+        u64 idx = (u64)t * (streams * hidden) + (u64)c * hidden + d;
+        X_inout[idx] = X_inout[idx] + inj[(u64)t * streams + c] * acc;
+    }
+}
+)CUDA";
+
 // 32. argmax_f32: one 128-thread block per row; deterministic lowest-index
 //     tie-break argmax over [M, vocab].
 inline constexpr char qwen4_nvrtc_body_argmax_f32[] = R"CUDA(
@@ -1772,9 +2165,179 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_argmax_f32(
             fi = part_i[w];
         }
     }
-    if (tid == 0u) { indices[row] = fi; }
-}
-)CUDA";
+if (tid == 0u) { indices[row] = fi; }
+  }
+  )CUDA";
+
+  // 32b. argmax_checked_f32 (PR-3B Stage 1): checked deterministic argmax. Each
+  // row writes indices[row] and nan_flags[row] (nonzero == NaN present). The
+  // scan starts from -inf/invalid index so an all -inf row selects index 0;
+  // NaN never wins the comparison and only sets the flag; ties keep the lowest
+  // index; infinities order normally.
+  inline constexpr char qwen4_nvrtc_body_argmax_checked_f32[] = R"CUDA(
+  extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_argmax_checked_f32(
+      const float *logits, u32 *indices, u32 *nan_flags, u32 rows, u32 vocab) {
+      __shared__ float part_s[4];
+      __shared__ u32 part_i[4];
+      __shared__ u32 part_nan[4];
+      u32 row = blockIdx.x;
+      u32 tid = threadIdx.x;
+      u32 lane = tid & 31u;
+      u32 wid = tid >> 5u;
+      if (row >= rows || vocab == 0u) { return; }
+      // Start from -inf / invalid index so an all -inf row selects index 0.
+      float bs = __uint_as_float(0xFF800000u);
+      u32 bi = 0xFFFFFFFFu;
+      u32 has_nan = 0u;
+      for (u32 v = tid; v < vocab; v += 128u) {
+          float s = logits[(u64)row * vocab + v];
+          if (s != s) {
+              has_nan = 1u;
+          } else if (s > bs || (s == bs && v < bi)) {
+              bs = s;
+              bi = v;
+          }
+      }
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+          float o_s = __shfl_xor_sync(0xFFFFFFFFu, bs, o);
+          u32 o_i = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+          u32 o_nan = __shfl_xor_sync(0xFFFFFFFFu, has_nan, o);
+          if (o_s > bs || (o_s == bs && o_i < bi)) {
+              bs = o_s;
+              bi = o_i;
+          }
+          has_nan |= o_nan;
+      }
+      if (lane == 0u) {
+          part_s[wid] = bs;
+          part_i[wid] = bi;
+          part_nan[wid] = has_nan;
+      }
+      __syncthreads();
+      float fs = part_s[0];
+      u32 fi = part_i[0];
+      u32 fn = part_nan[0];
+      for (u32 w = 1u; w < 4u; ++w) {
+          if (part_s[w] > fs || (part_s[w] == fs && part_i[w] < fi)) {
+              fs = part_s[w];
+              fi = part_i[w];
+          }
+          fn |= part_nan[w];
+      }
+      if (tid == 0u) {
+          indices[row] = fi;
+          nan_flags[row] = fn;
+      }
+  }
+  )CUDA";
+
+  // 32c. lm_head_argmax_partial (PR-3B Stage 2): split-vocab fused LM-head +
+  // argmax partial stage. One 128-thread block per (row, tile); 4 warps, one
+  // column at a time with the SAME dot-product order as qwen4_nvrtc_gemv. Each
+  // tile writes one (best_value, best_index, nan_flag) candidate and, when
+  // write_logits != 0, also the full logits for the tile.
+  inline constexpr char qwen4_nvrtc_body_lm_head_argmax_partial[] = R"CUDA(
+  extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_lm_head_argmax_partial(
+      const float *x, const u32 *w, const float *scales, float *logits_out,
+      float *cand_values, u32 *cand_indices, u32 *cand_nan, u32 M, u32 N,
+      u32 K, u32 fmt, u32 group, u32 tile_n, u32 tiles, u32 write_logits) {
+      __shared__ float col_logits[128];
+      u32 block = blockIdx.x;
+      u32 tid = threadIdx.x;
+      u32 lane = tid & 31u;
+      u32 wid = tid >> 5u;
+      u32 row = block / tiles;
+      u32 tile = block % tiles;
+      if (row >= M || K == 0u || N == 0u || tile_n == 0u || tile_n > 128u) { return; }
+      u32 pack = q4_pack_of(fmt);
+      u32 words = K / pack;
+      u32 gpr = fmt != 0u ? (K + group - 1u) / group : 0u;
+      u32 group_shift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+      for (u32 j = wid; j < tile_n; j += 4u) {
+          u32 col = tile * tile_n + j;
+          if (col >= N) { continue; }
+          u64 w_base = (u64)col * words;
+          float acc = 0.0f;
+          for (u32 wi = lane; wi < words; wi += 32u) {
+              u32 word = __ldg(w + w_base + wi);
+              u32 ki = wi * pack;
+              float scale = fmt != 0u ? __ldg(scales + (u64)col * gpr + (wi >> group_shift)) : 1.0f;
+              float wv[8];
+              q4_decode_word(word, scale, fmt, wv);
+              #pragma unroll
+              for (u32 e = 0u; e < 8u; ++e) {
+                  if (e >= pack) { break; }
+                  acc += __ldg(x + (u64)row * K + ki + e) * wv[e];
+              }
+          }
+          float sum = q4_warp_sum(acc);
+          if (lane == 0u) { col_logits[j] = sum; }
+      }
+      __syncthreads();
+      if (tid == 0u) {
+          float best = __uint_as_float(0xFF800000u);
+          u32 best_i = 0xFFFFFFFFu;
+          u32 nan_flag = 0u;
+          for (u32 j = 0u; j < tile_n; ++j) {
+              u32 col = tile * tile_n + j;
+              if (col >= N) { continue; }
+              float v = col_logits[j];
+              if (write_logits != 0u) { logits_out[(u64)row * N + col] = v; }
+              if (v != v) {
+                  nan_flag = 1u;
+              } else if (v > best || (v == best && col < best_i)) {
+                  best = v;
+                  best_i = col;
+              }
+          }
+          cand_values[(u64)row * tiles + tile] = best;
+          cand_indices[(u64)row * tiles + tile] = best_i;
+          cand_nan[(u64)row * tiles + tile] = nan_flag;
+      }
+  }
+  )CUDA";
+
+  // 32d. lm_head_argmax_finish (PR-3B Stage 2): deterministic finish over the
+  // per-tile candidates, one 32-thread warp per row. Candidate order is
+  // (value desc, index asc); NaN flags OR across tiles independently of order.
+  inline constexpr char qwen4_nvrtc_body_lm_head_argmax_finish[] = R"CUDA(
+  extern "C" __global__ void __launch_bounds__(32) qwen4_nvrtc_lm_head_argmax_finish(
+      const float *cand_values, const u32 *cand_indices, const u32 *cand_nan,
+      u32 *indices, u32 *nan_flags, u32 M, u32 tiles) {
+      u32 row = blockIdx.x;
+      u32 lane = threadIdx.x;
+      if (row >= M || tiles == 0u) { return; }
+      float best = __uint_as_float(0xFF800000u);
+      u32 best_i = 0xFFFFFFFFu;
+      u32 nan_flag = 0u;
+      for (u32 t = lane; t < tiles; t += 32u) {
+          float v = cand_values[(u64)row * tiles + t];
+          u32 vi = cand_indices[(u64)row * tiles + t];
+          u32 vn = cand_nan[(u64)row * tiles + t];
+          if (v > best || (v == best && vi < best_i)) {
+              best = v;
+              best_i = vi;
+          }
+          nan_flag |= vn;
+      }
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+          float o_s = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+          u32 o_i = __shfl_xor_sync(0xFFFFFFFFu, best_i, o);
+          u32 o_nan = __shfl_xor_sync(0xFFFFFFFFu, nan_flag, o);
+          if (o_s > best || (o_s == best && o_i < best_i)) {
+              best = o_s;
+              best_i = o_i;
+          }
+          nan_flag |= o_nan;
+      }
+      if (lane == 0u) {
+          indices[row] = best_i;
+          nan_flags[row] = nan_flag;
+      }
+  }
+  )CUDA";
 
 // ---------------------------------------------------------------------------
 // 12. mtp_fc_combine: NextN/MTP FC input combine (per HC stream).
@@ -1823,6 +2386,952 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_mtp_flat_rmsnorm(
 )CUDA";
 
 // ---------------------------------------------------------------------------
+// PR-5A: fused HC pre-mix kernels (appended; earlier slots stable).
+// ---------------------------------------------------------------------------
+// hc_down_silu: r[t, b] = SiLU((W_down * norm_X)[t, b] / C), one warp per
+// (t, b), same 32-lane strided word walk + q4_warp_sum as qwen4_nvrtc_gemv.
+inline constexpr char qwen4_nvrtc_body_hc_down_silu[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_hc_down_silu(
+    const float *norm_X, const u32 *w_down, const float *scales_down, float *r_out, u32 tokens,
+    u32 streams, u32 hidden, u32 bottleneck, u32 fmt, u32 group) {
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 sw = streams * hidden;
+    if (warp >= tokens * bottleneck || sw == 0u || hidden == 0u) { return; }
+    u32 t = warp / bottleneck;
+    u32 b = warp % bottleneck;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = sw / pack;
+    u32 gpr = (sw + group - 1u) / group;
+    u32 group_shift = q4_group_shift(group / pack);
+    u64 x_base = (u64)t * sw;
+    u64 w_base = (u64)b * words;
+    u64 scale_base = fmt != 0u ? (u64)b * gpr : 0u;
+    float acc = 0.0f;
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 word = w_down[w_base + wi];
+        u32 ki = wi * pack;
+        float scale = fmt != 0u ? scales_down[scale_base + (wi >> group_shift)] : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 j = 0u; j < pack; ++j) { acc += norm_X[x_base + ki + j] * wv[j]; }
+    }
+    float s = q4_warp_sum(acc);
+    if (lane == 0u) { r_out[(u64)t * bottleneck + b] = q4_silu(s * (1.0f / (float)streams)); }
+}
+)CUDA";
+
+// hc_up_mix_inject: work item (t, d) computes the C up dots (fixed c order),
+// sigmoid, multiplies normalized X and writes block_in = sum/C. Independent
+// work item (t, c) computes the inject dot and 2*sigmoid(dot/C) in the SAME
+// launch when has_inject != 0.
+inline constexpr char qwen4_nvrtc_body_hc_up_mix_inject[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_hc_up_mix_inject(
+    const float *r, const float *norm_X, const u32 *w_up, const float *scales_up,
+    const u32 *w_inject, const float *scales_inject, float *block_in, float *inj_out, u32 tokens,
+    u32 streams, u32 hidden, u32 bottleneck, u32 fmt, u32 group, u32 has_inject) {
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 up_warps = tokens * hidden;
+    u32 sw = streams * hidden;
+    if (hidden == 0u || streams == 0u || bottleneck == 0u) { return; }
+    u32 pack = q4_pack_of(fmt);
+    if (warp < up_warps) {
+        u32 t = warp / hidden;
+        u32 d = warp % hidden;
+        u32 up_words = bottleneck / pack;
+        u32 up_gpr = (bottleneck + group - 1u) / group;
+        u32 up_shift = q4_group_shift(group / pack);
+        u64 r_base = (u64)t * bottleneck;
+        float inv_c = 1.0f / (float)streams;
+        float mix = 0.0f;
+        for (u32 c = 0u; c < streams; ++c) {
+            u32 row_n = c * hidden + d;
+            u64 w_base = (u64)row_n * up_words;
+            u64 scale_base = fmt != 0u ? (u64)row_n * up_gpr : 0u;
+            float dot = 0.0f;
+            for (u32 wi = lane; wi < up_words; wi += 32u) {
+                u32 word = w_up[w_base + wi];
+                u32 ki = wi * pack;
+                float scale = fmt != 0u ? scales_up[scale_base + (wi >> up_shift)] : 1.0f;
+                float wv[8];
+                q4_decode_word(word, scale, fmt, wv);
+                for (u32 j = 0u; j < pack; ++j) { dot += r[r_base + ki + j] * wv[j]; }
+            }
+            dot = q4_warp_sum(dot);
+            float nx = norm_X[(u64)t * sw + (u64)c * hidden + d];
+            mix += q4_sigmoid(dot) * nx;
+        }
+        if (lane == 0u) { block_in[(u64)t * hidden + d] = mix * inv_c; }
+        return;
+    }
+    if (has_inject != 0u && warp < up_warps + tokens * streams && sw != 0u) {
+        u32 j = warp - up_warps;
+        u32 t = j / streams;
+        u32 c = j % streams;
+        u32 words = sw / pack;
+        u32 gpr = (sw + group - 1u) / group;
+        u32 group_shift = q4_group_shift(group / pack);
+        u64 x_base = (u64)t * sw;
+        u64 w_base = (u64)c * words;
+        u64 scale_base = fmt != 0u ? (u64)c * gpr : 0u;
+        float acc = 0.0f;
+        for (u32 wi = lane; wi < words; wi += 32u) {
+            u32 word = w_inject[w_base + wi];
+            u32 ki = wi * pack;
+            float scale = fmt != 0u ? scales_inject[scale_base + (wi >> group_shift)] : 1.0f;
+            float wv[8];
+            q4_decode_word(word, scale, fmt, wv);
+            for (u32 q = 0u; q < pack; ++q) { acc += norm_X[x_base + ki + q] * wv[q]; }
+        }
+        float s = q4_warp_sum(acc);
+        if (lane == 0u) {
+            inj_out[(u64)t * streams + c] = 2.0f * q4_sigmoid(s * (1.0f / (float)streams));
+        }
+    }
+}
+)CUDA";
+
+// hc_norm_down_silu: one 128-thread CTA per (t, sub) where sub == 0 is the
+// disjoint norm writer and sub = 1..b_tiles are down CTAs (one warp per b).
+// Per-stream RMS scales are computed independently in every CTA.
+inline constexpr char qwen4_nvrtc_body_hc_norm_down_silu[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_hc_norm_down_silu(
+    const float *X, const float *w_norm, float *norm_X_out, const u32 *w_down,
+    const float *scales_down, float *r_out, u32 tokens, u32 streams, u32 hidden, u32 bottleneck,
+    u32 fmt, u32 group, float eps, u32 one_plus_w) {
+    u32 block = (blockIdx.x * blockDim.x + threadIdx.x) / 128u;
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    u32 wid = tid >> 5u;
+    u32 sw = streams * hidden;
+    u32 b_tiles = (bottleneck + 3u) / 4u;
+    u32 per_t = b_tiles + 1u;
+    if (block >= tokens * per_t || streams == 0u || streams > 4u || hidden == 0u ||
+        bottleneck == 0u) {
+        return;
+    }
+    u32 t = block / per_t;
+    u32 sub = block % per_t;
+    u64 x_row = (u64)t * sw;
+    __shared__ float s_inv[4];
+    float ss = 0.0f;
+    if (wid < streams) {
+        u64 base = x_row + (u64)wid * hidden;
+        for (u32 i = lane; i < hidden; i += 32u) {
+            float v = X[base + i];
+            ss += v * v;
+        }
+        ss = q4_warp_sum(ss);
+        if (lane == 0u) { s_inv[wid] = rsqrtf(ss / (float)hidden + eps); }
+    }
+    __syncthreads();
+    if (sub == 0u) {
+        if (wid < streams) {
+            u64 base = x_row + (u64)wid * hidden;
+            float inv = s_inv[wid];
+            for (u32 i = lane; i < hidden; i += 32u) {
+                float we = w_norm[(u64)wid * hidden + i];
+                if (one_plus_w != 0u) { we += 1.0f; }
+                norm_X_out[base + i] = X[base + i] * inv * we;
+            }
+        }
+        return;
+    }
+    u32 b = (sub - 1u) * 4u + wid;
+    if (b >= bottleneck) { return; }
+    u32 pack = q4_pack_of(fmt);
+    u32 words = sw / pack;
+    u32 gpr = (sw + group - 1u) / group;
+    u32 group_shift = q4_group_shift(group / pack);
+    u64 w_base = (u64)b * words;
+    u64 scale_base = fmt != 0u ? (u64)b * gpr : 0u;
+    float inv_c = 1.0f / (float)streams;
+    float acc = 0.0f;
+    // hidden % pack == 0 host-validated: every word lies inside one stream.
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 word = w_down[w_base + wi];
+        u32 ki = wi * pack;
+        u32 cw = ki / hidden;
+        u32 i0 = ki - cw * hidden;
+        u64 cbase = x_row + (u64)cw * hidden + i0;
+        float invc = s_inv[cw];
+        float scale = fmt != 0u ? scales_down[scale_base + (wi >> group_shift)] : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 j = 0u; j < pack; ++j) {
+            float we = w_norm[(u64)cw * hidden + i0 + j];
+            if (one_plus_w != 0u) { we += 1.0f; }
+            float nx = X[cbase + j] * invc * we;
+            acc += nx * wv[j];
+        }
+    }
+    float s = q4_warp_sum(acc);
+    if (lane == 0u) { r_out[(u64)t * bottleneck + b] = q4_silu(s * inv_c); }
+}
+)CUDA";
+
+// ---------------------------------------------------------------------------
+// PR-5B: fused QSA ingest + split attention kernels (appended).
+// ---------------------------------------------------------------------------
+// qsa_prepare_append (f32/bf16 cache): one warp per (t, slot); slots = qh
+// (q+gate) + kvh (K norm+RoPE -> shared stage -> K cache, V -> V cache) +
+// idx_qh + 1 (raw idx k). 4 warps per 128-thread block; shared stage is
+// 4 warps x 2 x 256 floats = 8 KiB, flushed by one __syncthreads().
+inline constexpr char qwen4_nvrtc_body_qsa_prepare_append[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_qsa_prepare_append(
+    const float *q_gate, const float *k_in, const float *v_in, const float *idx_qk,
+    const float *q_norm_w, const float *k_norm_w, const float *idx_q_norm_w, float *q_out,
+    float *gate_out, float *idx_q_out, float *idx_raw_k_out, float *k_cache, float *v_cache,
+    u32 tokens, u32 pos0, u32 q_heads, u32 kv_heads, u32 head_dim, u32 idx_q_heads,
+    u32 idx_head_dim, u32 rope_dims, float rope_theta, float eps, u32 one_plus_w, u32 capacity,
+    u32 kv_dtype) {
+    __shared__ float stage[4u * 2u * 256u];
+    u32 item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 wid = (threadIdx.x >> 5u);
+    u32 kregion = wid * 512u;
+    u32 vregion = wid * 512u + 256u;
+    u32 slots = q_heads + kv_heads + idx_q_heads + 1u;
+    u32 q_dim = q_heads * head_dim;
+    u32 idx_total = (idx_q_heads + 1u) * idx_head_dim;
+    u64 total_warps = (u64)tokens * slots;
+    if (item < total_warps) {
+        u32 t = item / slots;
+        u32 slot = item % slots;
+        float pos = (float)(pos0 + t);
+        if (slot < q_heads) {
+            u32 h = slot;
+            u32 src_base = t * (2u * q_dim) + h * (2u * head_dim);
+            q4_norm_rope_row(q_gate, src_base, q_norm_w, q_out, (t * q_heads + h) * head_dim,
+                             head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+            for (u32 i = lane; i < head_dim; i += 32u) {
+                gate_out[((u64)t * q_heads + h) * head_dim + i] =
+                    q_gate[(u64)src_base + head_dim + i];
+            }
+        } else if (slot < q_heads + kv_heads) {
+            u32 h = slot - q_heads;
+            u32 src_base = (t * kv_heads + h) * head_dim;
+            float ss = 0.0f;
+            for (u32 i = lane; i < head_dim; i += 32u) {
+                float v = k_in[src_base + i];
+                ss += v * v;
+            }
+            ss = q4_warp_sum(ss);
+            float inv = rsqrtf(ss / (float)head_dim + eps);
+            u32 half = rope_dims / 2u;
+            for (u32 p = lane; p < half; p += 32u) {
+                float w0 = k_norm_w[p];
+                float w1 = k_norm_w[p + half];
+                if (one_plus_w != 0u) { w0 += 1.0f; w1 += 1.0f; }
+                float x0 = k_in[src_base + p] * inv * w0;
+                float x1 = k_in[src_base + p + half] * inv * w1;
+                float angle = q4_rope_angle(pos, p, rope_dims, rope_theta);
+                float c = cosf(angle);
+                float s = sinf(angle);
+                stage[kregion + p] = x0 * c - x1 * s;
+                stage[kregion + p + half] = x0 * s + x1 * c;
+            }
+            for (u32 i = rope_dims + lane; i < head_dim; i += 32u) {
+                float we = k_norm_w[i];
+                if (one_plus_w != 0u) { we += 1.0f; }
+                stage[kregion + i] = k_in[src_base + i] * inv * we;
+            }
+            for (u32 i = lane; i < head_dim; i += 32u) {
+                stage[vregion + i] = v_in[src_base + i];
+            }
+        } else if (slot < q_heads + kv_heads + idx_q_heads) {
+            u32 h = slot - q_heads - kv_heads;
+            q4_norm_rope_row(idx_qk, t * idx_total + h * idx_head_dim, idx_q_norm_w, idx_q_out,
+                             (t * idx_q_heads + h) * idx_head_dim, idx_head_dim, rope_dims, pos,
+                             rope_theta, eps, one_plus_w, lane);
+        } else {
+            for (u32 i = lane; i < idx_head_dim; i += 32u) {
+                idx_raw_k_out[(u64)t * idx_head_dim + i] =
+                    idx_qk[(u64)t * idx_total + idx_q_heads * idx_head_dim + i];
+            }
+        }
+    }
+    __syncthreads();
+    if (item < total_warps) {
+        u32 t = item / slots;
+        u32 slot = item % slots;
+        if (slot >= q_heads && slot < q_heads + kv_heads && head_dim > 0u && head_dim <= 256u) {
+            u32 h = slot - q_heads;
+            u32 pos = pos0 + t;
+            if (kv_dtype == 0u) {
+                u64 dst = (u64)pos * (kv_heads * head_dim) + (u64)h * head_dim;
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    k_cache[dst + i] = stage[kregion + i];
+                    v_cache[dst + i] = stage[vregion + i];
+                }
+            } else {
+                for (u32 w = lane; w < head_dim / 2u; w += 32u) {
+                    u32 c0 = w * 2u;
+                    u32 code = q4_kv_blocked_code(h, pos, c0, head_dim, capacity);
+                    u32 kw = q4_f32_to_bf16(stage[kregion + c0]) |
+                             (q4_f32_to_bf16(stage[kregion + c0 + 1u]) << 16u);
+                    u32 vw = q4_f32_to_bf16(stage[vregion + c0]) |
+                             (q4_f32_to_bf16(stage[vregion + c0 + 1u]) << 16u);
+                    ((u32 *)k_cache)[code / 2u] = kw;
+                    ((u32 *)v_cache)[code / 2u] = vw;
+                }
+            }
+        }
+    }
+}
+)CUDA";
+
+// qsa_prepare_append_fp8: one 128-thread CTA per (touched 64-block, kv_head)
+// performs the online fp8 append of normalized+rotated K and raw V; a disjoint
+// CTA range prepares q/gate/idx_q/raw idx_k (one warp per (t, slot), slots =
+// q_heads + idx_q_heads + 1).
+inline constexpr char qwen4_nvrtc_body_qsa_prepare_append_fp8[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_qsa_prepare_append_fp8(
+    const float *q_gate, const float *k_in, const float *v_in, const float *idx_qk,
+    const float *q_norm_w, const float *k_norm_w, const float *idx_q_norm_w, float *q_out,
+    float *gate_out, float *idx_q_out, float *idx_raw_k_out, float *k_cache, float *v_cache,
+    float *k_scale, float *v_scale, u32 tokens, u32 pos0, u32 q_heads, u32 kv_heads,
+    u32 head_dim, u32 idx_q_heads, u32 idx_head_dim, u32 rope_dims, float rope_theta, float eps,
+    u32 one_plus_w, u32 capacity) {
+    __shared__ float stage[4u * 256u];
+    __shared__ float warp_max_k[4];
+    __shared__ float warp_max_v[4];
+    __shared__ float ctl[8];
+    u32 block = blockIdx.x;
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    u32 wid = tid >> 5u;
+    u32 block_count = (capacity + 63u) / 64u;
+    u32 touched = (pos0 % 64u + tokens + 63u) / 64u;
+    u32 append_ctas = touched * kv_heads;
+    u32 pslots = q_heads + idx_q_heads + 1u;
+    if (block < append_ctas) {
+        u32 head = block % kv_heads;
+        u32 blk = pos0 / 64u + block / kv_heads;
+        u32 block_start = blk * 64u;
+        u32 new_begin = (pos0 > block_start ? pos0 : block_start) - block_start;
+        u32 end_pos = pos0 + tokens < block_start + 64u ? pos0 + tokens : block_start + 64u;
+        u32 new_end = end_pos - block_start;
+        if (new_end > new_begin && head_dim > 0u && head_dim <= 256u && (head_dim % 32u) == 0u) {
+            u32 half = rope_dims / 2u;
+            u32 scale_slot = head * block_count + blk;
+            float local_max_k = 0.0f;
+            float local_max_v = 0.0f;
+            for (u32 p = new_begin + wid; p < new_end; p += 4u) {
+                u32 t = block_start + p - pos0;
+                u32 src_base = (t * kv_heads + head) * head_dim;
+                float ss = 0.0f;
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    float v = k_in[src_base + i];
+                    ss += v * v;
+                    float vv = v_in[src_base + i];
+                    float vmag = vv < 0.0f ? -vv : vv;
+                    bool counts = vmag > -3.402823466e38f && vmag < 3.402823466e38f;
+                    local_max_v = fmaxf(local_max_v, counts ? vmag : 448.0f);
+                }
+                ss = q4_warp_sum(ss);
+                float inv = rsqrtf(ss / (float)head_dim + eps);
+                for (u32 q = lane; q < half; q += 32u) {
+                    float w0 = k_norm_w[q];
+                    float w1 = k_norm_w[q + half];
+                    if (one_plus_w != 0u) { w0 += 1.0f; w1 += 1.0f; }
+                    float x0 = k_in[src_base + q] * inv * w0;
+                    float x1 = k_in[src_base + q + half] * inv * w1;
+                    float angle = q4_rope_angle((float)(block_start + p), q, rope_dims, rope_theta);
+                    float c = cosf(angle);
+                    float s = sinf(angle);
+                    float y0 = x0 * c - x1 * s;
+                    float y1 = x0 * s + x1 * c;
+                    float m0 = y0 < 0.0f ? -y0 : y0;
+                    float m1 = y1 < 0.0f ? -y1 : y1;
+                    bool c0f = m0 > -3.402823466e38f && m0 < 3.402823466e38f;
+                    bool c1f = m1 > -3.402823466e38f && m1 < 3.402823466e38f;
+                    local_max_k = fmaxf(local_max_k, c0f ? m0 : 448.0f);
+                    local_max_k = fmaxf(local_max_k, c1f ? m1 : 448.0f);
+                }
+                for (u32 i = rope_dims + lane; i < head_dim; i += 32u) {
+                    float we = k_norm_w[i];
+                    if (one_plus_w != 0u) { we += 1.0f; }
+                    float y = k_in[src_base + i] * inv * we;
+                    float my = y < 0.0f ? -y : y;
+                    bool cf = my > -3.402823466e38f && my < 3.402823466e38f;
+                    local_max_k = fmaxf(local_max_k, cf ? my : 448.0f);
+                }
+            }
+            float wk = q4_warp_max(local_max_k);
+            float wv = q4_warp_max(local_max_v);
+            if (lane == 0u) {
+                warp_max_k[wid] = wk;
+                warp_max_v[wid] = wv;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                float bmk = 0.0f;
+                float bmv = 0.0f;
+                for (u32 w = 0u; w < 4u; ++w) {
+                    bmk = fmaxf(bmk, warp_max_k[w]);
+                    bmv = fmaxf(bmv, warp_max_v[w]);
+                }
+                float old_k = k_scale[scale_slot];
+                float new_k = fmaxf(old_k, bmk > 0.0f ? bmk * (1.0f / 448.0f) : 0.0f);
+                k_scale[scale_slot] = new_k;
+                ctl[0] = new_k;
+                ctl[1] = old_k;
+                ctl[2] = new_k > old_k ? 1.0f : 0.0f;
+                float old_v = v_scale[scale_slot];
+                float new_v = fmaxf(old_v, bmv > 0.0f ? bmv * (1.0f / 448.0f) : 0.0f);
+                v_scale[scale_slot] = new_v;
+                ctl[4] = new_v;
+                ctl[5] = old_v;
+                ctl[6] = new_v > old_v ? 1.0f : 0.0f;
+            }
+            __syncthreads();
+            float k_new = ctl[0];
+            float k_old = ctl[1];
+            bool k_grows = ctl[2] > 0.5f;
+            float v_new = ctl[4];
+            float v_old = ctl[5];
+            bool v_grows = ctl[6] > 0.5f;
+            u32 row_words = head_dim / 4u;
+            if (k_grows || v_grows) {
+                u32 *kc = (u32 *)k_cache;
+                u32 *vc = (u32 *)v_cache;
+                for (u32 i = tid; i < new_begin * row_words; i += 128u) {
+                    u32 pos_in_block = i / row_words;
+                    u32 c0 = (i % row_words) * 4u;
+                    u32 code = (head * block_count + blk) * (64u * head_dim) + pos_in_block * head_dim + c0;
+                    if (k_grows) {
+                        u32 old_word = kc[code / 4u];
+                        u32 word = 0u;
+                        for (u32 j = 0u; j < 4u; ++j) {
+                            float value = q4_fp8_to_f32((old_word >> (8u * j)) & 0xFFu) * k_old;
+                            word = word | (q4_fp8_code_scaled(value, k_new) << (8u * j));
+                        }
+                        kc[code / 4u] = word;
+                    }
+                    if (v_grows) {
+                        u32 old_word = vc[code / 4u];
+                        u32 word = 0u;
+                        for (u32 j = 0u; j < 4u; ++j) {
+                            float value = q4_fp8_to_f32((old_word >> (8u * j)) & 0xFFu) * v_old;
+                            word = word | (q4_fp8_code_scaled(value, v_new) << (8u * j));
+                        }
+                        vc[code / 4u] = word;
+                    }
+                }
+            }
+            u32 iters = (new_end - new_begin + 3u) / 4u;
+            for (u32 it = 0u; it < iters; ++it) {
+                u32 p = new_begin + wid + 4u * it;
+                if (p < new_end) {
+                    u32 t = block_start + p - pos0;
+                    u32 src_base = (t * kv_heads + head) * head_dim;
+                    float ss = 0.0f;
+                    for (u32 i = lane; i < head_dim; i += 32u) {
+                        float v = k_in[src_base + i];
+                        ss += v * v;
+                    }
+                    ss = q4_warp_sum(ss);
+                    float inv = rsqrtf(ss / (float)head_dim + eps);
+                    u32 sregion = wid * 256u;
+                    for (u32 q = lane; q < half; q += 32u) {
+                        float w0 = k_norm_w[q];
+                        float w1 = k_norm_w[q + half];
+                        if (one_plus_w != 0u) { w0 += 1.0f; w1 += 1.0f; }
+                        float x0 = k_in[src_base + q] * inv * w0;
+                        float x1 = k_in[src_base + q + half] * inv * w1;
+                        float angle = q4_rope_angle((float)(block_start + p), q, rope_dims, rope_theta);
+                        float c = cosf(angle);
+                        float s = sinf(angle);
+                        stage[sregion + q] = x0 * c - x1 * s;
+                        stage[sregion + q + half] = x0 * s + x1 * c;
+                    }
+                    for (u32 i = rope_dims + lane; i < head_dim; i += 32u) {
+                        float we = k_norm_w[i];
+                        if (one_plus_w != 0u) { we += 1.0f; }
+                        stage[sregion + i] = k_in[src_base + i] * inv * we;
+                    }
+                }
+                __syncthreads();
+                if (p < new_end) {
+                    u32 t = block_start + p - pos0;
+                    u32 src_base = (t * kv_heads + head) * head_dim;
+                    u32 sregion = wid * 256u;
+                    u32 *kc = (u32 *)k_cache;
+                    u32 *vc = (u32 *)v_cache;
+                    for (u32 w = lane; w < row_words; w += 32u) {
+                        u32 c0 = w * 4u;
+                        u32 code = (head * block_count + blk) * (64u * head_dim) + p * head_dim + c0;
+                        u32 kw = 0u;
+                        u32 vw = 0u;
+                        for (u32 j = 0u; j < 4u; ++j) {
+                            kw = kw | (q4_fp8_code_scaled(stage[sregion + c0 + j], k_new) << (8u * j));
+                            vw = vw | (q4_fp8_code_scaled(v_in[src_base + c0 + j], v_new) << (8u * j));
+                        }
+                        kc[code / 4u] = kw;
+                        vc[code / 4u] = vw;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        u32 item = (block - append_ctas) * 4u + wid;
+        u64 total_warps = (u64)tokens * pslots;
+        if (item < total_warps) {
+            u32 t = (u32)(item / pslots);
+            u32 slot = (u32)(item % pslots);
+            float pos = (float)(pos0 + t);
+            u32 q_dim = q_heads * head_dim;
+            u32 idx_total = (idx_q_heads + 1u) * idx_head_dim;
+            if (slot < q_heads) {
+                u32 h = slot;
+                u32 src_base = t * (2u * q_dim) + h * (2u * head_dim);
+                q4_norm_rope_row(q_gate, src_base, q_norm_w, q_out, (t * q_heads + h) * head_dim,
+                                 head_dim, rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+                for (u32 i = lane; i < head_dim; i += 32u) {
+                    gate_out[((u64)t * q_heads + h) * head_dim + i] =
+                        q_gate[(u64)src_base + head_dim + i];
+                }
+            } else if (slot < q_heads + idx_q_heads) {
+                u32 h = slot - q_heads;
+                q4_norm_rope_row(idx_qk, t * idx_total + h * idx_head_dim, idx_q_norm_w,
+                                 idx_q_out, (t * idx_q_heads + h) * idx_head_dim, idx_head_dim,
+                                 rope_dims, pos, rope_theta, eps, one_plus_w, lane);
+            } else {
+                for (u32 i = lane; i < idx_head_dim; i += 32u) {
+                    idx_raw_k_out[(u64)t * idx_head_dim + i] =
+                        idx_qk[(u64)t * idx_total + idx_q_heads * idx_head_dim + i];
+                }
+            }
+        }
+    }
+}
+)CUDA";
+
+// qsa_idx_score_tail: score work items (one warp per (t, b)) plus ONE extra
+// warp (item == tokens * blocks_per_query) that rewrites raw_k_tail with the
+// leftovers of the concatenated stream (ordered after compression).
+inline constexpr char qwen4_nvrtc_body_qsa_idx_score_tail[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_qsa_idx_score_tail(
+    const float *idx_q, const float *compressed_k, float *scores, const float *idx_raw_k,
+    float *raw_k_tail, u32 tokens, u32 pos0, u32 block_size, u32 idx_q_heads, u32 idx_head_dim,
+    u32 score_stride, u32 blocks_per_query, u32 tail_len) {
+    u32 item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 score_warps = tokens * blocks_per_query;
+    if (item < score_warps && idx_q_heads <= 4u) {
+        u32 t = item / blocks_per_query;
+        u32 b = item % blocks_per_query;
+        u32 num_complete = (pos0 + t) / block_size;
+        if (b < num_complete) {
+            float dots[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (u32 d = lane; d < idx_head_dim; d += 32u) {
+                for (u32 h = 0u; h < idx_q_heads; ++h) {
+                    dots[h] += idx_q[((u64)t * idx_q_heads + h) * idx_head_dim + d] *
+                               compressed_k[(u64)b * idx_head_dim + d];
+                }
+            }
+            float score = 0.0f;
+            for (u32 h = 0u; h < idx_q_heads; ++h) {
+                dots[h] = q4_warp_sum(dots[h]);
+                score += fmaxf(dots[h], 0.0f);
+            }
+            if (lane == 0u) {
+                scores[(u64)t * score_stride + b] = score * rsqrtf((float)idx_head_dim);
+            }
+        }
+    }
+    if (item == score_warps) {
+        u32 total = tail_len + tokens;
+        u32 num_groups = total / block_size;
+        u32 new_tail_len = total % block_size;
+        for (u32 j = 0u; j < new_tail_len; ++j) {
+            u32 s = num_groups * block_size + j;
+            for (u32 d = lane; d < idx_head_dim; d += 32u) {
+                float v;
+                if (s < tail_len) {
+                    v = raw_k_tail[(u64)s * idx_head_dim + d];
+                } else {
+                    v = idx_raw_k[(u64)(s - tail_len) * idx_head_dim + d];
+                }
+                raw_k_tail[(u64)j * idx_head_dim + d] = v;
+            }
+            __syncwarp();
+        }
+        for (u32 j = new_tail_len; j < block_size - 1u; ++j) {
+            for (u32 d = lane; d < idx_head_dim; d += 32u) {
+                raw_k_tail[(u64)j * idx_head_dim + d] = 0.0f;
+            }
+        }
+    }
+}
+)CUDA";
+
+// qsa_sparse_attn_split_partial: one warp per (row, chunk); fixed chunks of
+// chunk_keys selected keys produce (m, l, acc) partials.
+inline constexpr char qwen4_nvrtc_body_qsa_sparse_attn_split_partial[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_qsa_sparse_attn_split_partial(
+    const float *q, const float *k_cache, const float *v_cache, const float *k_scale,
+    const float *v_scale, const int *selected_indices, float *partial_m, float *partial_l,
+    float *partial_acc, u32 tokens, u32 q_heads, u32 kv_heads, u32 head_dim, u32 capacity,
+    u32 kv_dtype, u32 max_selected, u32 row_stride, u32 chunk_keys, u32 chunks) {
+    u32 item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u64 rows_chunks = (u64)tokens * q_heads * chunks;
+    if (item >= rows_chunks || head_dim == 0u || head_dim > 256u || (head_dim % 32u) != 0u ||
+        (q_heads % kv_heads) != 0u || chunk_keys == 0u) {
+        return;
+    }
+    u32 row = item / chunks;
+    u32 c = item % chunks;
+    u32 t = row / q_heads;
+    u32 qh = row % q_heads;
+    u32 kvh = qh / (q_heads / kv_heads);
+    u32 valid = (u32)selected_indices[(u64)t * row_stride + max_selected];
+    u32 begin = c * chunk_keys;
+    u32 end = begin + chunk_keys < valid ? begin + chunk_keys : valid;
+    float qreg[8];
+    float acc[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; ++j) { qreg[j] = 0.0f; acc[j] = 0.0f; }
+    for (u32 d = lane; d < head_dim; d += 32u) {
+        qreg[d / 32u] = q[((u64)t * q_heads + qh) * head_dim + d];
+    }
+    float m = -3.402823466e38f;
+    float l = 0.0f;
+    for (u32 j = begin; j < end; ++j) {
+        u32 p = (u32)selected_indices[(u64)t * row_stride + j];
+        float dot = 0.0f;
+        for (u32 d = lane; d < head_dim; d += 32u) {
+            dot += qreg[d / 32u] * q4_kv_load(k_cache, k_scale, p, kvh, d, kv_heads, head_dim,
+                                              capacity, kv_dtype);
+        }
+        dot = q4_warp_sum(dot);
+        float score = dot * rsqrtf((float)head_dim);
+        float m_new = m > score ? m : score;
+        float corr = expf(m - m_new);
+        float p_exp = expf(score - m_new);
+        l = l * corr + p_exp;
+        for (u32 d = lane; d < head_dim; d += 32u) {
+            acc[d / 32u] = acc[d / 32u] * corr +
+                           p_exp * q4_kv_load(v_cache, v_scale, p, kvh, d, kv_heads, head_dim,
+                                              capacity, kv_dtype);
+        }
+        m = m_new;
+    }
+    if (lane == 0u) {
+        partial_m[(u64)row * chunks + c] = m;
+        partial_l[(u64)row * chunks + c] = l;
+    }
+    for (u32 d = lane; d < head_dim; d += 32u) {
+        partial_acc[((u64)row * chunks + c) * head_dim + d] = acc[d / 32u];
+    }
+}
+)CUDA";
+
+// qsa_sparse_attn_split_merge: one warp per row; deterministic chunk-order
+// merge of the (m, l, acc) partials + sigmoid(gate) epilogue.
+inline constexpr char qwen4_nvrtc_body_qsa_sparse_attn_split_merge[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_qsa_sparse_attn_split_merge(
+    const float *partial_m, const float *partial_l, const float *partial_acc, const float *gate,
+    float *out, u32 tokens, u32 q_heads, u32 head_dim, u32 chunks) {
+    u32 row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    if (row >= tokens * q_heads || head_dim == 0u || head_dim > 256u || (head_dim % 32u) != 0u) {
+        return;
+    }
+    float acc[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; ++j) { acc[j] = 0.0f; }
+    float m = -3.402823466e38f;
+    float l = 0.0f;
+    for (u32 c = 0u; c < chunks; ++c) {
+        float mc = partial_m[(u64)row * chunks + c];
+        float lc = partial_l[(u64)row * chunks + c];
+        if (lc > 0.0f) {
+            float m_new = m > mc ? m : mc;
+            float corr = expf(m - m_new);
+            float p = expf(mc - m_new);
+            l = l * corr + lc * p;
+            for (u32 d = lane; d < head_dim; d += 32u) {
+                acc[d / 32u] = acc[d / 32u] * corr +
+                               p * partial_acc[((u64)row * chunks + c) * head_dim + d];
+            }
+            m = m_new;
+        }
+    }
+    for (u32 d = lane; d < head_dim; d += 32u) {
+        float o = l > 0.0f ? acc[d / 32u] / l : 0.0f;
+        out[(u64)row * head_dim + d] = o * q4_sigmoid(gate[(u64)row * head_dim + d]);
+    }
+}
+)CUDA";
+
+// ---------------------------------------------------------------------------
+// PR-6A: two-kernel grouped routed MoE (appended; earlier slots stable).
+// The expert directory raw addresses arrive as a uint64 device array (one
+// entry per expert blob, slot order of the directory); the kernel casts the
+// address to the blob's packed uint32 words and applies the Qwen4ExpertLayout
+// word offsets. Router ids are read on device; an optional wave filter
+// (wave_count > 0) skips assignments whose expert is not in the acquired wave.
+// ---------------------------------------------------------------------------
+inline constexpr char qwen4_nvrtc_body_moe_grouped_gate_up_swiglu[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_moe_grouped_gate_up_swiglu(
+    const u64 *dir_addrs, const float *x, const u32 *router_indices, float *act,
+    const u32 *wave_ids, u32 T, u32 K, u32 H, u32 I, u32 E, u32 slot_base, u32 fmt,
+    u32 group, u32 gate_up_word_offset, u32 scales_gate_up_word_offset,
+    u32 gate_row_words, u32 gpr_hidden, u32 wave_count) {
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    if (H == 0u || I == 0u || K == 0u) { return; }
+    u64 total = (u64)T * K;
+    if ((u64)warp >= total * I) { return; }
+    u32 a = warp / I;
+    u32 i = warp % I;
+    u32 e = router_indices[a];
+    if (e >= E) { return; }
+    if (wave_count != 0u) {
+        bool allowed = false;
+        for (u32 w = 0u; w < wave_count; ++w) {
+            if (wave_ids[w] == e) { allowed = true; break; }
+        }
+        if (!allowed) { return; }
+    }
+    u64 addr = dir_addrs[slot_base + e];
+    if (addr == 0ull) { return; }
+    const u32 *blob = (const u32 *)addr;
+    u32 t = a / K;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = H / pack;
+    u32 gshift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+    const u32 *grow = blob + (u64)gate_up_word_offset + (u64)i * gate_row_words;
+    const u32 *urow = blob + (u64)gate_up_word_offset + (u64)(I + i) * gate_row_words;
+    const float *gsc = (const float *)(blob + scales_gate_up_word_offset) + (u64)i * gpr_hidden;
+    const float *usc = (const float *)(blob + scales_gate_up_word_offset) + (u64)(I + i) * gpr_hidden;
+    const float *xrow = x + (u64)t * H;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 ki = wi * pack;
+        u32 gword = __ldg(grow + wi);
+        u32 uword = __ldg(urow + wi);
+        float gscale = fmt != 0u ? __ldg(gsc + (wi >> gshift)) : 1.0f;
+        float uscale = fmt != 0u ? __ldg(usc + (wi >> gshift)) : 1.0f;
+        float gv[8];
+        float uv[8];
+        q4_decode_word(gword, gscale, fmt, gv);
+        q4_decode_word(uword, uscale, fmt, uv);
+        for (u32 j = 0u; j < pack; ++j) {
+            float xv = __ldg(xrow + ki + j);
+            acc_g += xv * gv[j];
+            acc_u += xv * uv[j];
+        }
+    }
+    float sg = q4_warp_sum(acc_g);
+    float su = q4_warp_sum(acc_u);
+    if (lane == 0u) { act[(u64)a * I + i] = q4_silu(sg) * su; }
+}
+)CUDA";
+
+inline constexpr char qwen4_nvrtc_body_moe_grouped_down_slot[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_moe_grouped_down_slot(
+    const u64 *dir_addrs, const float *act, const u32 *router_indices, float *slot_outs,
+    const u32 *wave_ids, u32 T, u32 K, u32 H, u32 I, u32 E, u32 slot_base, u32 fmt,
+    u32 group, u32 down_word_offset, u32 scales_down_word_offset, u32 down_row_words,
+    u32 gpr_inter, u32 wave_count) {
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    if (H == 0u || I == 0u || K == 0u) { return; }
+    u64 total = (u64)T * K;
+    if ((u64)warp >= total * H) { return; }
+    u32 a = warp / H;
+    u32 d = warp % H;
+    u32 e = router_indices[a];
+    if (e >= E) { return; }
+    if (wave_count != 0u) {
+        bool allowed = false;
+        for (u32 w = 0u; w < wave_count; ++w) {
+            if (wave_ids[w] == e) { allowed = true; break; }
+        }
+        if (!allowed) { return; }
+    }
+    u64 addr = dir_addrs[slot_base + e];
+    if (addr == 0ull) { return; }
+    const u32 *blob = (const u32 *)addr;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = I / pack;
+    u32 gshift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+    const u32 *wrow = blob + (u64)down_word_offset + (u64)d * down_row_words;
+    const float *sc = (const float *)(blob + scales_down_word_offset) + (u64)d * gpr_inter;
+    const float *arow = act + (u64)a * I;
+    float acc = 0.0f;
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 ki = wi * pack;
+        u32 word = __ldg(wrow + wi);
+        float scale = fmt != 0u ? __ldg(sc + (wi >> gshift)) : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        for (u32 j = 0u; j < pack; ++j) { acc += __ldg(arow + ki + j) * wv[j]; }
+    }
+    float s = q4_warp_sum(acc);
+    if (lane == 0u) { slot_outs[(u64)a * H + d] = s; }
+}
+)CUDA";
+
+// PR-6B: shared expert fusion (appended). shared_gate_up_swiglu: one warp per
+// (t, i); separate gate and up matrices. shared_down_and_gate: set 1 warps
+// [0, T*H) compute the shared down projection, set 2 warps [T*H, T*H+T) the
+// scalar gate logit straight from X.
+inline constexpr char qwen4_nvrtc_body_shared_gate_up_swiglu[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_shared_gate_up_swiglu(
+    const float *x, const u32 *w_gate, const float *scales_gate, const u32 *w_up,
+    const float *scales_up, float *act, u32 T, u32 H, u32 Is, u32 fmt, u32 group) {
+    // 8-row tiled like the DSL twin: one warp per (m_tile of 8 rows, i in [0, Is)).
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    if (H == 0u || Is == 0u) { return; }
+    u32 m_tiles = (T + 7u) >> 3u;
+    if ((u64)warp >= (u64)m_tiles * Is) { return; }
+    u32 m_tile = warp / Is;
+    u32 i = warp % Is;
+    u32 m0 = m_tile * 8u;
+    u32 pack = q4_pack_of(fmt);
+    u32 words = H / pack;
+    u32 gshift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+    u32 gpr = fmt != 0u ? (H + group - 1u) / group : 0u;
+    const u32 *grow = w_gate + (u64)i * words;
+    const u32 *urow = w_up + (u64)i * words;
+    const float *gsc = scales_gate + (u64)i * gpr;
+    const float *usc = scales_up + (u64)i * gpr;
+    float acc_g[8];
+    float acc_u[8];
+    #pragma unroll
+    for (u32 dm = 0u; dm < 8u; ++dm) { acc_g[dm] = 0.0f; acc_u[dm] = 0.0f; }
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 ki = wi * pack;
+        u32 gword = __ldg(grow + wi);
+        u32 uword = __ldg(urow + wi);
+        float gscale = fmt != 0u ? __ldg(gsc + (wi >> gshift)) : 1.0f;
+        float uscale = fmt != 0u ? __ldg(usc + (wi >> gshift)) : 1.0f;
+        float gv[8];
+        float uv[8];
+        q4_decode_word(gword, gscale, fmt, gv);
+        q4_decode_word(uword, uscale, fmt, uv);
+        #pragma unroll
+        for (u32 dm = 0u; dm < 8u; ++dm) {
+            if (m0 + dm < T) {
+                const float *xrow = x + (u64)(m0 + dm) * H + ki;
+                #pragma unroll
+                for (u32 j = 0u; j < 8u; ++j) {
+                    if (j < pack) {
+                        float xv = __ldg(xrow + j);
+                        acc_g[dm] += xv * gv[j];
+                        acc_u[dm] += xv * uv[j];
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 dm = 0u; dm < 8u; ++dm) {
+        if (m0 + dm < T) {
+            float sg = q4_warp_sum(acc_g[dm]);
+            float su = q4_warp_sum(acc_u[dm]);
+            if (lane == 0u) { act[(u64)(m0 + dm) * Is + i] = q4_silu(sg) * su; }
+        }
+    }
+}
+)CUDA";
+
+inline constexpr char qwen4_nvrtc_body_shared_down_and_gate[] = R"CUDA(
+extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_shared_down_and_gate(
+    const float *act, const u32 *w_down, const float *scales_down, const float *x,
+    const u32 *w_gate_w, const float *scales_gate_w, float *shared_out, float *gate_logit,
+    u32 T, u32 H, u32 Is, u32 fmt, u32 group) {
+    // 8-row tiled like the DSL twin. Set 1: warps [0, m_tiles*H) = shared down.
+    // Set 2: warps [m_tiles*H, m_tiles*H + m_tiles) = scalar gate logit from X.
+    u32 warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    if (H == 0u || Is == 0u) { return; }
+    u32 m_tiles = (T + 7u) >> 3u;
+    u64 down_warps = (u64)m_tiles * H;
+    u32 pack = q4_pack_of(fmt);
+    if ((u64)warp < down_warps) {
+        u32 m_tile = warp / H;
+        u32 d = warp % H;
+        u32 m0 = m_tile * 8u;
+        u32 words = Is / pack;
+        u32 gshift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+        u32 gpr = fmt != 0u ? (Is + group - 1u) / group : 0u;
+        const u32 *wrow = w_down + (u64)d * words;
+        const float *sc = scales_down + (u64)d * gpr;
+        float acc[8];
+        #pragma unroll
+        for (u32 dm = 0u; dm < 8u; ++dm) { acc[dm] = 0.0f; }
+        for (u32 wi = lane; wi < words; wi += 32u) {
+            u32 ki = wi * pack;
+            u32 word = __ldg(wrow + wi);
+            float scale = fmt != 0u ? __ldg(sc + (wi >> gshift)) : 1.0f;
+            float wv[8];
+            q4_decode_word(word, scale, fmt, wv);
+            #pragma unroll
+            for (u32 dm = 0u; dm < 8u; ++dm) {
+                if (m0 + dm < T) {
+                    const float *arow = act + (u64)(m0 + dm) * Is + ki;
+                    #pragma unroll
+                    for (u32 j = 0u; j < 8u; ++j) {
+                        if (j < pack) { acc[dm] += __ldg(arow + j) * wv[j]; }
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (u32 dm = 0u; dm < 8u; ++dm) {
+            if (m0 + dm < T) {
+                float s = q4_warp_sum(acc[dm]);
+                if (lane == 0u) { shared_out[(u64)(m0 + dm) * H + d] = s; }
+            }
+        }
+        return;
+    }
+    if ((u64)warp >= down_warps + m_tiles) { return; }
+    u32 m_tile = (u32)((u64)warp - down_warps);
+    u32 m0 = m_tile * 8u;
+    u32 words = H / pack;
+    u32 gshift = fmt != 0u ? q4_group_shift(group / pack) : 0u;
+    float acc[8];
+    #pragma unroll
+    for (u32 dm = 0u; dm < 8u; ++dm) { acc[dm] = 0.0f; }
+    for (u32 wi = lane; wi < words; wi += 32u) {
+        u32 ki = wi * pack;
+        u32 word = __ldg(w_gate_w + wi);
+        float scale = fmt != 0u ? __ldg(scales_gate_w + (wi >> gshift)) : 1.0f;
+        float wv[8];
+        q4_decode_word(word, scale, fmt, wv);
+        #pragma unroll
+        for (u32 dm = 0u; dm < 8u; ++dm) {
+            if (m0 + dm < T) {
+                const float *xrow = x + (u64)(m0 + dm) * H + ki;
+                #pragma unroll
+                for (u32 j = 0u; j < 8u; ++j) {
+                    if (j < pack) { acc[dm] += __ldg(xrow + j) * wv[j]; }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 dm = 0u; dm < 8u; ++dm) {
+        if (m0 + dm < T) {
+            float s = q4_warp_sum(acc[dm]);
+            if (lane == 0u) { gate_logit[m0 + dm] = s; }
+        }
+    }
+}
+)CUDA";
+
+// ---------------------------------------------------------------------------
 // The kernel table (order is the compile order of Qwen4NvrtcOps::create()).
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline luisa::span<const Qwen4NvrtcKernelDesc> qwen4_nvrtc_kernel_table() noexcept
@@ -1864,7 +3373,36 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_nvrtc_mtp_flat_rmsnorm(
         {"qwen4_nvrtc_swiglu_split", qwen4_nvrtc_body_swiglu_split, 128u, 3u},
         { "qwen4_nvrtc_mtp_fc_combine", qwen4_nvrtc_body_mtp_fc_combine, 128u, 3u },
         { "qwen4_nvrtc_mtp_flat_rmsnorm", qwen4_nvrtc_body_mtp_flat_rmsnorm, 128u, 3u },
-    };
+        // PR-3B: checked argmax and the split-vocab fused LM-head/argmax pair.
+        {"qwen4_nvrtc_argmax_checked_f32", qwen4_nvrtc_body_argmax_checked_f32, 128u, 3u},
+        {"qwen4_nvrtc_lm_head_argmax_partial", qwen4_nvrtc_body_lm_head_argmax_partial, 128u, 7u},
+        {"qwen4_nvrtc_lm_head_argmax_finish", qwen4_nvrtc_body_lm_head_argmax_finish, 32u, 5u},
+        // PR-4A: fused GDN conv+ring+gates (appended; earlier slots stable).
+        {"qwen4_nvrtc_gdn_conv_ring_gates_fused", qwen4_nvrtc_body_gdn_conv_ring_gates_fused, 128u, 13u},
+        // PR-4B: MoE reduce + HC inject fusion (appended).
+{"qwen4_nvrtc_moe_reduce_inject_fused", qwen4_nvrtc_body_moe_reduce_inject_fused, 128u, 7u},
+ {"qwen4_nvrtc_gemv_hc_inject", qwen4_nvrtc_body_gemv_hc_inject, 128u, 6u},
+ {"qwen4_nvrtc_gemm_hc_inject_tiled", qwen4_nvrtc_body_gemm_hc_inject_tiled, 128u, 6u},
+ // PR-5A: fused HC pre-mix kernels (appended).
+ {"qwen4_nvrtc_hc_down_silu", qwen4_nvrtc_body_hc_down_silu, 128u, 4u},
+ {"qwen4_nvrtc_hc_up_mix_inject", qwen4_nvrtc_body_hc_up_mix_inject, 128u, 8u},
+ {"qwen4_nvrtc_hc_norm_down_silu", qwen4_nvrtc_body_hc_norm_down_silu, 128u, 6u},
+ // PR-5B: fused QSA ingest + split attention (appended).
+ {"qwen4_nvrtc_qsa_prepare_append", qwen4_nvrtc_body_qsa_prepare_append, 128u, 13u},
+ {"qwen4_nvrtc_qsa_prepare_append_fp8", qwen4_nvrtc_body_qsa_prepare_append_fp8, 128u, 15u},
+ {"qwen4_nvrtc_qsa_idx_score_tail", qwen4_nvrtc_body_qsa_idx_score_tail, 128u, 5u},
+ {"qwen4_nvrtc_qsa_sparse_attn_split_partial", qwen4_nvrtc_body_qsa_sparse_attn_split_partial, 128u, 9u},
+ {"qwen4_nvrtc_qsa_sparse_attn_split_merge", qwen4_nvrtc_body_qsa_sparse_attn_split_merge, 128u, 5u},
+ // PR-6A: grouped routed MoE (appended).
+ {"qwen4_nvrtc_moe_grouped_gate_up_swiglu", qwen4_nvrtc_body_moe_grouped_gate_up_swiglu, 128u, 5u},
+ {"qwen4_nvrtc_moe_grouped_down_slot", qwen4_nvrtc_body_moe_grouped_down_slot, 128u, 5u},
+ // PR-6B: shared expert fusion (appended).
+ {"qwen4_nvrtc_shared_gate_up_swiglu", qwen4_nvrtc_body_shared_gate_up_swiglu, 128u, 6u},
+ {"qwen4_nvrtc_shared_down_and_gate", qwen4_nvrtc_body_shared_down_and_gate, 128u, 8u},
+ // PR-3A: packed-GEMV TGSM scale cache and float4/uint4 specialization (appended).
+ {"qwen4_nvrtc_gemv_cached", qwen4_nvrtc_body_gemv_cached, 128u, 5u},
+ {"qwen4_nvrtc_gemv_vec", qwen4_nvrtc_body_gemv_vec, 128u, 5u},
+ };
     return {table, sizeof(table) / sizeof(table[0])};
 }
 

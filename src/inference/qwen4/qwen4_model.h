@@ -380,7 +380,7 @@ private:
 // fp8/w4) on a BF16/F32 checkpoint is an explicit host-side quantization
 // request, never a silent conversion. Called by Qwen4WeightStore::create() and
 // by example_qwen4 before any device is created.
-[[nodiscard]] Status qwen4_validate_checkpoint_weight_format(const Qwen4Model& model, Qwen4WeightFormat format) noexcept;
+[[nodiscard]] Status qwen4_validate_checkpoint_weight_format(const Qwen4Model& model, Qwen4WeightFormat format, bool allow_lossy_requant = false) noexcept;
 
 // Host-only source decoding used by Qwen4WeightStore and the relayout tests.
 // Returns the canonical row-major FP32 image of `ref` ([rows, cols], flat),

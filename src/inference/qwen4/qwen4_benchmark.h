@@ -112,7 +112,12 @@ struct Qwen4MemSnapshot {
     uint64_t vram_backend_free{0u};       // device.query("free_memory") (0 when unqueryable)
     uint64_t vram_backend_total{0u};      // device.query("total_memory") (0 when unqueryable)
     // ---- host RAM breakdown ----
-    uint64_t host_offload_weights{0u};    // retained host copies in ReadOnlyBufferManager
+// Aggregate RETAINED host offload bytes owned by ReadOnlyBufferManager:
+    // Offload entry host payloads (eager + factory-backed) + idle factory pool
+    // capacity + detached in-flight upload payload (stats().host_retained_offload_bytes).
+    // This is NOT the virtual offload pool size; that lives only in benchmark
+    // metadata ("offload_logical_pool_mib").
+    uint64_t host_offload_weights{0u};
     uint64_t host_ngram_table{0u};        // mapped or RAM-resident Engram table (0 in device mode)
     uint64_t host_pinned_staging{0u};     // PinnedMemoryExt buffers (PLE H2D + logits/routing D2H)
     uint64_t host_workspace{0u};          // tokenizer, routing/wave tables, benchmark rings

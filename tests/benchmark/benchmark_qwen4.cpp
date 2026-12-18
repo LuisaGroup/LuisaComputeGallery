@@ -45,6 +45,7 @@
 //
 // C++23, no exceptions, no RTTI. Ordinary failures are Status values.
 #include <luisa/luisa-compute.h>
+#include <luisa/backends/ext/native_shader_ext.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/stl/filesystem.h>
 
@@ -60,8 +61,10 @@
 #include "inference/qwen4/qwen4_benchmark.h"
 #include "inference/qwen4/qwen4_common.h"
 #include "inference/qwen4/qwen4_engine.h"
+#include "inference/qwen4/qwen4_expert_directory.h"
 #include "inference/qwen4/qwen4_mock.h"
 #include "inference/qwen4/qwen4_mtp.h"
+#include "inference/qwen4/qwen4_nvrtc_kernels.h"
 #include "inference/qwen4/qwen4_ngram.h"
 #include "inference/qwen4/qwen4_qsa_cache.h"
 #include "inference/qwen4/qwen4_weights.h"
@@ -627,6 +630,140 @@ void arm_hc(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv, luisa::vector<R
             std::snprintf(msg, sizeof(msg), "M=%u max|delta| rmsnorm=%.3g mix=%.3g inject=%.3g",
                           M, d0, d1, d2);
             check(d0 < 1e-4 && d1 < 1e-3 && d2 < 1e-4, "hc dsl vs FP64 oracle", msg);
+        }
+    }
+}
+
+// ---- arm 1b: PR-5A HC pre-mix fusion A/B -----------------------------------
+// Compares the legacy 7-launch chain, the three-launch fused baseline
+// (hc_branch_rmsnorm + hc_down_silu + hc_up_mix_inject) and the two-launch
+// candidate (hc_norm_down_silu + hc_up_mix_inject) at canonical H/C/B.
+void arm_hc_pre_mix(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv,
+                    luisa::vector<ResultRow> &rows) {
+    const auto fmt = b.opt.format;
+    const uint32_t group = qwen4_weight_format_default_group(fmt);
+    const luisa::string fmt_name_storage{qwen4_weight_format_name(fmt)};
+    const char *fmt_name = fmt_name_storage.c_str();
+    const uint32_t H = kH, C = kC, B = kB;
+    const uint64_t SW = kSW;
+    const uint32_t pack = fmt == Qwen4WeightFormat::bf16 ? 2u
+                          : fmt == Qwen4WeightFormat::w4_a16 ? 8u
+                                                             : 4u;
+    // The fused pre-mix needs both K values (B for up, C*H for down/inject)
+    // pack-aligned (q8_0 % 32, w4 % group). B = 32 fails w4 group 64; report
+    // the skip instead of running an unsupported geometry.
+    if ((B % pack != 0u) || (SW % pack != 0u) ||
+        (fmt == Qwen4WeightFormat::q8_0 && (B % 32u != 0u || SW % 32u != 0u)) ||
+        (fmt == Qwen4WeightFormat::w4_a16 && (B % group != 0u || SW % group != 0u))) {
+        std::printf("SKIPPED,ops,hc_pre_mix,format=%s B=%u is not aligned for the fused pre-mix geometry\n",
+                    fmt_name, B);
+        return;
+    }
+    Rng rng{0x5A5A0C0Eull};
+    luisa::vector<float> w_norm(SW), w_down(B * SW), w_up(SW * B), w_inject(C * SW);
+    rng.fill(w_norm, -0.2f, 0.2f);
+    rng.fill(w_down, -0.1f, 0.1f);
+    rng.fill(w_up, -0.1f, 0.1f);
+    rng.fill(w_inject, -0.1f, 0.1f);
+    auto down_packed = pack_weight(w_down, B, SW, fmt, group, true);
+    auto up_packed = pack_weight(w_up, SW, B, fmt, group, true);
+    auto inject_packed = pack_weight(w_inject, C, SW, fmt, group, true);
+    auto wn_buf = upload(b.dev, b.stream, w_norm);
+    auto downw_buf = upload(b.dev, b.stream, down_packed.words);
+    auto downs_buf = upload(b.dev, b.stream, down_packed.scales);
+    auto upw_buf = upload(b.dev, b.stream, up_packed.words);
+    auto ups_buf = upload(b.dev, b.stream, up_packed.scales);
+    auto inw_buf = upload(b.dev, b.stream, inject_packed.words);
+    auto ins_buf = upload(b.dev, b.stream, inject_packed.scales);
+    for (const uint32_t T : {1u, 16u}) {
+        char shape[96];
+        std::snprintf(shape, sizeof(shape), "T=%u;H=%u;C=%u;B=%u;%s", T, H, C, B, fmt_name);
+        const uint64_t sw_t = static_cast<uint64_t>(T) * SW;
+        luisa::vector<float> X(sw_t);
+        rng.fill(X, -1.0f, 1.0f);
+        auto X_buf = upload(b.dev, b.stream, X);
+        auto norm_buf = b.dev.create_buffer<float>(sw_t);
+        auto r_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * B);
+        auto block_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * H);
+        auto inj_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * C);
+        auto norm2_buf = b.dev.create_buffer<float>(sw_t);
+        auto r2_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * B);
+        auto block2_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * H);
+        auto inj2_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * C);
+        auto up_buf = b.dev.create_buffer<float>(sw_t);
+        auto injraw_buf = b.dev.create_buffer<float>(static_cast<uint64_t>(T) * C);
+        const double flops = 2.0 * (double(T) * B * SW + double(T) * SW * B + double(T) * C * SW);
+        const double bytes = double(down_packed.words.size() + up_packed.words.size() +
+                                    inject_packed.words.size()) * 4.0 +
+                             double(down_packed.scales.size() + up_packed.scales.size() +
+                                    inject_packed.scales.size()) * 4.0 +
+                             double(T) * SW * 4.0 * 4.0;
+        const char *names[3] = {"hc_pre_mix_legacy7", "hc_pre_mix_fused3", "hc_pre_mix_fused2"};
+        const char *modes[2] = {"dsl", "cuda_nvrtc"};
+        for (uint32_t mi = 0u; mi < 2u; ++mi) {
+            Qwen4BackendOps *ops = mi == 0u ? &dsl : nv;
+            if (ops == nullptr) { continue; }
+            for (uint32_t vi = 0u; vi < 3u; ++vi) {
+                bool ok = true;
+                auto samples = b.time_arm(
+                    [&](CommandList &cmd, uint32_t) {
+                        Status st = Status::success();
+                        if (vi == 0u) {
+                            const bool gemv_ok = T <= 8u;
+                            st = ops->hc_branch_rmsnorm(cmd, X_buf.view(), wn_buf.view(), norm_buf.view(),
+                                                        T, C, H, kEps, Qwen4NormConvention::one_plus_w);
+                            if (st.ok()) { st = gemv_ok ? ops->packed_gemv(cmd, norm_buf.view(), downw_buf.view(), downs_buf.view(), r_buf.view(), T, B, SW) : ops->packed_gemm(cmd, norm_buf.view(), downw_buf.view(), downs_buf.view(), r_buf.view(), T, B, SW); }
+                            if (st.ok()) { st = ops->hc_silu_scale(cmd, r_buf.view(), r_buf.view(), T, B, C); }
+                            if (st.ok()) { st = gemv_ok ? ops->packed_gemv(cmd, r_buf.view(), upw_buf.view(), ups_buf.view(), up_buf.view(), T, SW, B) : ops->packed_gemm(cmd, r_buf.view(), upw_buf.view(), ups_buf.view(), up_buf.view(), T, SW, B); }
+                            if (st.ok()) { st = ops->hc_gate_mix_avg(cmd, norm_buf.view(), up_buf.view(), block_buf.view(), T, C, H); }
+                            if (st.ok()) { st = gemv_ok ? ops->packed_gemv(cmd, norm_buf.view(), inw_buf.view(), ins_buf.view(), injraw_buf.view(), T, C, SW) : ops->packed_gemm(cmd, norm_buf.view(), inw_buf.view(), ins_buf.view(), injraw_buf.view(), T, C, SW); }
+                            if (st.ok()) { st = ops->hc_scale_sigmoid2(cmd, injraw_buf.view(), inj_buf.view(), T, C); }
+                        } else if (vi == 1u) {
+                            st = ops->hc_branch_rmsnorm(cmd, X_buf.view(), wn_buf.view(), norm_buf.view(),
+                                                        T, C, H, kEps, Qwen4NormConvention::one_plus_w);
+                            if (st.ok()) { st = ops->hc_down_silu(cmd, norm_buf.view(), downw_buf.view(), downs_buf.view(), r_buf.view(), T, C, H, B); }
+                            if (st.ok()) { st = ops->hc_up_mix_inject(cmd, r_buf.view(), norm_buf.view(), upw_buf.view(), ups_buf.view(), inw_buf.view(), ins_buf.view(), block_buf.view(), inj_buf.view(), T, C, H, B); }
+                        } else {
+                            st = ops->hc_norm_down_silu(cmd, X_buf.view(), wn_buf.view(), norm2_buf.view(), downw_buf.view(), downs_buf.view(), r2_buf.view(), T, C, H, B, kEps, Qwen4NormConvention::one_plus_w);
+                            if (st.ok()) { st = ops->hc_up_mix_inject(cmd, r2_buf.view(), norm2_buf.view(), upw_buf.view(), ups_buf.view(), inw_buf.view(), ins_buf.view(), block2_buf.view(), inj2_buf.view(), T, C, H, B); }
+                        }
+                        if (!st.ok()) {
+                            check(false, "hc pre-mix dispatch", st.message);
+                            ok = false;
+                        }
+                    },
+                    ok);
+                auto row = b.make_row("ops", names[vi], modes[mi], shape, 1u, bytes, flops, samples, ok);
+                rows.push_back(std::move(row));
+            }
+        }
+        // Parity gate: fused 3-launch and 2-launch must agree with each other
+        // and with the legacy chain (repeated bitwise within the same
+        // accumulation order) and the FP64 oracle.
+        {
+            CommandList cmd;
+            check(dsl.hc_branch_rmsnorm(cmd, X_buf.view(), wn_buf.view(), norm_buf.view(), T, C, H, kEps, Qwen4NormConvention::one_plus_w).ok(), "hc pre-mix gate norm");
+            check(dsl.hc_down_silu(cmd, norm_buf.view(), downw_buf.view(), downs_buf.view(), r_buf.view(), T, C, H, B).ok(), "hc pre-mix gate down");
+            check(dsl.hc_up_mix_inject(cmd, r_buf.view(), norm_buf.view(), upw_buf.view(), ups_buf.view(), inw_buf.view(), ins_buf.view(), block_buf.view(), inj_buf.view(), T, C, H, B).ok(), "hc pre-mix gate up3");
+            check(dsl.hc_norm_down_silu(cmd, X_buf.view(), wn_buf.view(), norm2_buf.view(), downw_buf.view(), downs_buf.view(), r2_buf.view(), T, C, H, B, kEps, Qwen4NormConvention::one_plus_w).ok(), "hc pre-mix gate down2");
+            check(dsl.hc_up_mix_inject(cmd, r2_buf.view(), norm2_buf.view(), upw_buf.view(), ups_buf.view(), inw_buf.view(), ins_buf.view(), block2_buf.view(), inj2_buf.view(), T, C, H, B).ok(), "hc pre-mix gate up2");
+            b.stream << cmd.commit() << synchronize();
+            luisa::vector<float> norm_ref(sw_t), block_ref(static_cast<size_t>(T) * H),
+                inj_ref(static_cast<size_t>(T) * C);
+            check(ref_qwen4_hc_branch_rmsnorm(X, w_norm, C, H, kEps, Qwen4NormConvention::one_plus_w, norm_ref).ok(), "hc pre-mix gate norm oracle");
+            check(ref_qwen4_hc_pre_mix(norm_ref, down_packed.dequant, up_packed.dequant, inject_packed.dequant, C, H, B, block_ref, inj_ref).ok(), "hc pre-mix gate oracle");
+            const auto b3 = download_view(b.stream, block_buf.view(0, static_cast<size_t>(T) * H));
+            const auto b2 = download_view(b.stream, block2_buf.view(0, static_cast<size_t>(T) * H));
+            const auto j3 = download_view(b.stream, inj_buf.view(0, static_cast<size_t>(T) * C));
+            const auto d3 = max_abs_delta(b3, block_ref);
+            const auto d2 = max_abs_delta(b2, block_ref);
+            const auto d4 = max_abs_delta(b3, b2);
+            const auto dj = max_abs_delta(j3, inj_ref);
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "T=%u %s max|delta| block3=%.3g block2=%.3g 3v2=%.3g inj=%.3g", T, fmt_name,
+                          d3, d2, d4, dj);
+            const double tol = fmt == Qwen4WeightFormat::bf16 ? 2e-3 : 1e-2;
+            check(d3 < tol && d2 < tol && d4 < tol && dj < tol, "hc pre-mix fused vs FP64 oracle", msg);
         }
     }
 }
@@ -1254,6 +1391,248 @@ void arm_qsa_sparse_attn(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv,
     rows.push_back(std::move(dsl_row));
 }
 
+// ---- arm 5b: PR-5B QSA ingest fusion + split-attention long-context guard --
+void arm_qsa_ingest_split(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv,
+                          luisa::vector<ResultRow> &rows) {
+    auto g = canonical_qsa_geometry();
+    constexpr uint32_t ctx = 4096u;
+    constexpr uint32_t T = 4u;
+    constexpr uint32_t max_ctx = 4096u;
+    // ---- (a) ingest: legacy 4-launch chain vs fused 3-launch chain ----------
+    {
+        Rng rng{0x5B5B1Eull};
+        luisa::vector<float> q_gate(T * 2u * kQsaQh * kQsaD), k_in(T * kQsaKvh * kQsaD),
+            v_in(T * kQsaKvh * kQsaD), idx_qk(T * (kIdxQh + 1u) * kIdxD), q_norm(kQsaD),
+            k_norm(kQsaD), idx_q_norm(kIdxD), idx_k_norm(kIdxD);
+        rng.fill(q_gate, -1.0f, 1.0f);
+        rng.fill(k_in, -1.0f, 1.0f);
+        rng.fill(v_in, -1.0f, 1.0f);
+        rng.fill(idx_qk, -1.0f, 1.0f);
+        rng.fill(q_norm, -0.2f, 0.2f);
+        rng.fill(k_norm, -0.2f, 0.2f);
+        rng.fill(idx_q_norm, -0.2f, 0.2f);
+        rng.fill(idx_k_norm, -0.2f, 0.2f);
+        auto q_gate_buf = upload(b.dev, b.stream, q_gate);
+        auto k_in_buf = upload(b.dev, b.stream, k_in);
+        auto v_in_buf = upload(b.dev, b.stream, v_in);
+        auto idx_qk_buf = upload(b.dev, b.stream, idx_qk);
+        auto qn_buf = upload(b.dev, b.stream, q_norm);
+        auto kn_buf = upload(b.dev, b.stream, k_norm);
+        auto iqn_buf = upload(b.dev, b.stream, idx_q_norm);
+        auto ikn_buf = upload(b.dev, b.stream, idx_k_norm);
+        auto q_buf = b.dev.create_buffer<float>(T * kQsaQh * kQsaD);
+        auto gate_buf = b.dev.create_buffer<float>(T * kQsaQh * kQsaD);
+        auto k_rot_buf = b.dev.create_buffer<float>(T * kQsaKvh * kQsaD);
+        auto idx_q_buf = b.dev.create_buffer<float>(T * kIdxQh * kIdxD);
+        auto idx_raw_buf = b.dev.create_buffer<float>(T * kIdxD);
+        const uint32_t num_blocks = (max_ctx / kBlk);
+        auto scores_buf = b.dev.create_buffer<float>(T * (max_ctx / kBlk + 2u));
+        auto sel_buf = b.dev.create_buffer<int>(T * kRowStride);
+        for (const auto dtype : {QwenKvDType::f32, QwenKvDType::fp8_e4m3}) {
+            const char *dname = dtype == QwenKvDType::f32 ? "f32" : "fp8";
+            auto cache_r = Qwen4QsaCache::create(b.dev, b.stream, g, 1u, max_ctx, dtype);
+            if (!cache_r.ok()) { continue; }
+            auto &cache = **cache_r.value;
+            check(cache.ensure_capacity(b.stream, max_ctx).ok(), "qsa ingest ensure");
+            const char *op = dtype == QwenKvDType::f32 ? "qsa_ingest_f32" : "qsa_ingest_fp8";
+            char shape[64];
+            std::snprintf(shape, sizeof(shape), "T=%u;ctx=%u", T, max_ctx);
+            for (uint32_t variant = 0u; variant < 2u; ++variant) {
+                bool ok = true;
+                auto samples = b.time_arm(
+                    [&](CommandList &cmd, uint32_t) {
+                        Status st = Status::success();
+                        if (variant == 0u) {
+                            st = dsl.qsa_prepare_qkv_idx(cmd, q_gate_buf.view(), k_in_buf.view(), idx_qk_buf.view(),
+                                                         qn_buf.view(), kn_buf.view(), iqn_buf.view(),
+                                                         q_buf.view(), gate_buf.view(), k_rot_buf.view(),
+                                                         idx_q_buf.view(), idx_raw_buf.view(), T, 0u,
+                                                         kQsaQh, kQsaKvh, kQsaD, kIdxQh, kIdxD,
+                                                         kRopeDims, kRopeTheta, kEps, Qwen4NormConvention::one_plus_w);
+                            if (st.ok()) {
+                                st = dsl.qsa_kv_append(cmd, k_rot_buf.view(), v_in_buf.view(), cache, 0u, 0u, T);
+                            }
+                            if (st.ok()) {
+                                st = dsl.qsa_idx_compress_groups(cmd, idx_raw_buf.view(), cache, 0u,
+                                                                 ikn_buf.view(), T, kRopeDims, kRopeTheta,
+                                                                 kEps, Qwen4NormConvention::one_plus_w);
+                            }
+                            if (st.ok()) {
+                                st = dsl.qsa_idx_score_and_topk(cmd, idx_q_buf.view(), cache.compressed_k_view(0u),
+                                                                scores_buf.view(), sel_buf.view(), T, 0u,
+                                                                num_blocks, kBlk, kTopK, kIdxQh, kIdxD, kRowStride);
+                            }
+                        } else {
+                            st = dsl.qsa_prepare_append(cmd, q_gate_buf.view(), k_in_buf.view(), v_in_buf.view(),
+                                                        idx_qk_buf.view(), qn_buf.view(), kn_buf.view(), iqn_buf.view(),
+                                                        q_buf.view(), gate_buf.view(), idx_q_buf.view(),
+                                                        idx_raw_buf.view(), cache, 0u, 0u, T, kQsaQh, kQsaKvh,
+                                                        kQsaD, kIdxQh, kIdxD, kRopeDims, kRopeTheta, kEps,
+                                                        Qwen4NormConvention::one_plus_w);
+                            if (st.ok()) {
+                                st = dsl.qsa_idx_ingest_select(cmd, idx_q_buf.view(), idx_raw_buf.view(), cache, 0u,
+                                                               ikn_buf.view(), scores_buf.view(), sel_buf.view(),
+                                                               T, 0u, num_blocks, kBlk, kTopK, kIdxQh, kIdxD,
+                                                               kRopeDims, kRopeTheta, kEps,
+                                                               Qwen4NormConvention::one_plus_w, kRowStride);
+                            }
+                        }
+                        if (!st.ok()) {
+                            check(false, "qsa ingest dispatch", st.message);
+                            ok = false;
+                        }
+                    },
+                    ok);
+                auto &ops_ref = dsl;
+                (void)ops_ref;
+                const char *name = variant == 0u ? "qsa_ingest_legacy4" : "qsa_ingest_fused3";
+                rows.push_back(b.make_row("ops", name, "dsl", shape, 1u, 1.0, 1.0, samples, ok));
+            }
+            // Correctness: null the cache state and compare whole-chain outputs by
+            // re-running with the nvrtc backend through the same buffers.
+            if (nv != nullptr) {
+                check(cache.reset(b.stream).ok(), "qsa ingest reset");
+                check(cache.ensure_capacity(b.stream, max_ctx).ok(), "qsa ingest ensure 2");
+                CommandList cmd;
+                check(nv->qsa_prepare_append(cmd, q_gate_buf.view(), k_in_buf.view(), v_in_buf.view(),
+                                             idx_qk_buf.view(), qn_buf.view(), kn_buf.view(), iqn_buf.view(),
+                                             q_buf.view(), gate_buf.view(), idx_q_buf.view(),
+                                             idx_raw_buf.view(), cache, 0u, 0u, T, kQsaQh, kQsaKvh, kQsaD,
+                                             kIdxQh, kIdxD, kRopeDims, kRopeTheta, kEps,
+                                             Qwen4NormConvention::one_plus_w).ok(), "qsa ingest nv prepare");
+                check(nv->qsa_idx_ingest_select(cmd, idx_q_buf.view(), idx_raw_buf.view(), cache, 0u,
+                                                ikn_buf.view(), scores_buf.view(), sel_buf.view(), T, 0u,
+                                                num_blocks, kBlk, kTopK, kIdxQh, kIdxD, kRopeDims,
+                                                kRopeTheta, kEps, Qwen4NormConvention::one_plus_w,
+                                                kRowStride).ok(), "qsa ingest nv ingest");
+                b.stream << cmd.commit() << synchronize();
+                const auto sel_nv = download(b.stream, sel_buf, T * kRowStride);
+                check(cache.reset(b.stream).ok(), "qsa ingest reset 2");
+                check(cache.ensure_capacity(b.stream, max_ctx).ok(), "qsa ingest ensure 3");
+                CommandList cmd2;
+                check(dsl.qsa_prepare_append(cmd2, q_gate_buf.view(), k_in_buf.view(), v_in_buf.view(),
+                                             idx_qk_buf.view(), qn_buf.view(), kn_buf.view(), iqn_buf.view(),
+                                             q_buf.view(), gate_buf.view(), idx_q_buf.view(),
+                                             idx_raw_buf.view(), cache, 0u, 0u, T, kQsaQh, kQsaKvh, kQsaD,
+                                             kIdxQh, kIdxD, kRopeDims, kRopeTheta, kEps,
+                                             Qwen4NormConvention::one_plus_w).ok(), "qsa ingest dsl prepare");
+                check(dsl.qsa_idx_ingest_select(cmd2, idx_q_buf.view(), idx_raw_buf.view(), cache, 0u,
+                                                ikn_buf.view(), scores_buf.view(), sel_buf.view(), T, 0u,
+                                                num_blocks, kBlk, kTopK, kIdxQh, kIdxD, kRopeDims,
+                                                kRopeTheta, kEps, Qwen4NormConvention::one_plus_w,
+                                                kRowStride).ok(), "qsa ingest dsl ingest");
+                b.stream << cmd2.commit() << synchronize();
+                const auto sel_dsl = download(b.stream, sel_buf, T * kRowStride);
+                bool same = sel_nv.size() == sel_dsl.size();
+                for (size_t i = 0u; same && i < sel_nv.size(); ++i) {
+                    same = sel_nv[i] == sel_dsl[i];
+                }
+                (void)dname;
+                check(same, "qsa ingest fused nvrtc==dsl selection");
+            }
+        }
+    }
+    // ---- (b) split attention at 1K / 2K contexts ----------------------------
+    for (const uint32_t ctx_b : {1024u, 2048u, 4096u}) {
+        auto gs = canonical_qsa_geometry();
+        gs.max_context_native = ctx_b;
+        luisa::vector<float> k_host(ctx_b * kQsaKvh * kQsaD), v_host(ctx_b * kQsaKvh * kQsaD),
+            comp_host((ctx_b / kBlk) * kIdxD), idx_q(kIdxQh * kIdxD), q_host(kQsaQh * kQsaD),
+            gate_host(kQsaQh * kQsaD);
+        Rng rng{0x5B5B2Eull + ctx_b};
+        rng.fill(k_host, -1.0f, 1.0f);
+        rng.fill(v_host, -1.0f, 1.0f);
+        rng.fill(comp_host, -1.0f, 1.0f);
+        rng.fill(idx_q, -1.0f, 1.0f);
+        rng.fill(q_host, -1.0f, 1.0f);
+        rng.fill(gate_host, -1.0f, 1.0f);
+        auto cache_r = Qwen4QsaCache::create(b.dev, b.stream, gs, 1u, ctx_b);
+        if (!cache_r.ok()) { continue; }
+        auto &cache = **cache_r.value;
+        check(cache.ensure_capacity(b.stream, ctx_b).ok(), "qsa split bench ensure");
+        b.stream << cache.k_view(0u).copy_from(luisa::span<const float>{k_host})
+                 << cache.v_view(0u).copy_from(luisa::span<const float>{v_host})
+                 << cache.compressed_k_view(0u).copy_from(luisa::span<const float>{comp_host})
+                 << synchronize();
+        auto q_buf = upload(b.dev, b.stream, q_host);
+        auto gate_buf = upload(b.dev, b.stream, gate_host);
+        auto idxq_buf = upload(b.dev, b.stream, idx_q);
+        auto scores_buf = b.dev.create_buffer<float>(ctx_b / kBlk + 1u);
+        auto sel_buf = b.dev.create_buffer<int>(kRowStride);
+        auto out_single = b.dev.create_buffer<float>(kQsaQh * kQsaD);
+        auto out_split = b.dev.create_buffer<float>(kQsaQh * kQsaD);
+        const uint32_t pos0 = ctx_b - 1u;
+        const uint32_t num_blocks = (ctx_b - 1u) / kBlk;
+        {
+            CommandList cmd;
+            check(dsl.qsa_idx_score_and_topk(cmd, idxq_buf.view(), cache.compressed_k_view(0u),
+                                             scores_buf.view(), sel_buf.view(), 1u, pos0, num_blocks,
+                                             kBlk, kTopK, kIdxQh, kIdxD, kRowStride)
+                      .ok(),
+                  "qsa split bench select");
+            b.stream << cmd.commit() << synchronize();
+        }
+        const uint32_t chunk_keys = 64u;
+        const uint32_t chunks = (kMaxSelected + chunk_keys - 1u) / chunk_keys;
+        auto pm_buf = b.dev.create_buffer<float>(kQsaQh * chunks);
+        auto pl_buf = b.dev.create_buffer<float>(kQsaQh * chunks);
+        auto pa_buf = b.dev.create_buffer<float>(kQsaQh * chunks * kQsaD);
+        char shape[96];
+        std::snprintf(shape, sizeof(shape), "ctx=%u;keys=2052;chunk=%u", ctx_b, chunk_keys);
+        auto run_variant = [&](uint32_t variant) -> ResultRow {
+            bool ok = true;
+            auto samples = b.time_arm(
+                [&](CommandList &cmd, uint32_t) {
+                    Status st = Status::success();
+                    if (variant == 0u) {
+                        st = dsl.qsa_sparse_attn(cmd, q_buf.view(), gate_buf.view(), cache, 0u,
+                                                 sel_buf.view(), out_single.view(), 1u, kQsaQh,
+                                                 kQsaKvh, kQsaD, kMaxSelected, kRowStride);
+                    } else {
+                        st = dsl.qsa_sparse_attn_split(cmd, q_buf.view(), gate_buf.view(), cache, 0u,
+                                                       sel_buf.view(), pm_buf.view(), pl_buf.view(),
+                                                       pa_buf.view(), out_split.view(), 1u, kQsaQh,
+                                                       kQsaKvh, kQsaD, kMaxSelected, kRowStride,
+                                                       chunk_keys);
+                    }
+                    if (!st.ok()) {
+                        check(false, "qsa split bench dispatch", st.message);
+                        ok = false;
+                    }
+                },
+                ok);
+            return b.make_row("ops", variant == 0u ? "qsa_attn_single" : "qsa_attn_split64", "dsl",
+                              shape, 1u, 1.0, 1.0, samples, ok);
+        };
+        auto r0 = run_variant(0u);
+        auto r1 = run_variant(1u);
+        // Parity: split == single.
+        {
+            CommandList cmd;
+            check(dsl.qsa_sparse_attn(cmd, q_buf.view(), gate_buf.view(), cache, 0u, sel_buf.view(),
+                                      out_single.view(), 1u, kQsaQh, kQsaKvh, kQsaD, kMaxSelected,
+                                      kRowStride)
+                      .ok(),
+                  "qsa split bench single2");
+            check(dsl.qsa_sparse_attn_split(cmd, q_buf.view(), gate_buf.view(), cache, 0u,
+                                            sel_buf.view(), pm_buf.view(), pl_buf.view(),
+                                            pa_buf.view(), out_split.view(), 1u, kQsaQh, kQsaKvh,
+                                            kQsaD, kMaxSelected, kRowStride, chunk_keys)
+                      .ok(),
+                  "qsa split bench split2");
+            b.stream << cmd.commit() << synchronize();
+            const auto a = download(b.stream, out_single, kQsaQh * kQsaD);
+            const auto c = download(b.stream, out_split, kQsaQh * kQsaD);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "ctx=%u split64 vs single max|delta|=%.3g", ctx_b,
+                          max_abs_delta(a, c));
+            check(max_abs_delta(a, c) < 1e-4, "qsa split bench parity", msg);
+        }
+        rows.push_back(std::move(r0));
+        rows.push_back(std::move(r1));
+    }
+}
+
 // ---- arm 6: MoE expert forward ---------------------------------------------
 void arm_moe(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv, luisa::vector<ResultRow> &rows) {
     const auto fmt = b.opt.format;
@@ -1388,7 +1767,430 @@ void arm_moe(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv, luisa::vector<
     }
 }
 
-// ---- arm 7: untied LM head GEMV ---------------------------------------------
+// ---- arm 9: PR-6A/6B grouped MoE + shared expert fusion -------------------
+// Measures the legacy per-expert chain (one packed_gemv gate_up + swiglu +
+// packed_gemv down per (t,k)) against the grouped two-kernel form (G1 + G2),
+// and the 5-launch shared expert against the fused 2-launch pair.
+void arm_grouped_moe_and_shared(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv,
+                                luisa::vector<ResultRow> &rows) {
+    const auto fmt = b.opt.format;
+    const uint32_t group = qwen4_weight_format_default_group(fmt);
+    const luisa::string fmt_name_storage{qwen4_weight_format_name(fmt)};
+    const char *fmt_name = fmt_name_storage.c_str();
+    const uint32_t H = kH, I = kMoeI, E = 16u, K = 4u, Is = kMoeI;
+    Qwen4Geometry g{};
+    g.hidden_size = H;
+    g.moe_num_experts = E;
+    g.moe_top_k = K;
+    g.moe_intermediate_size = I;
+    g.moe_shared_intermediate_size = Is;
+    g.num_layers = 1u;
+    auto layout_r = Qwen4ExpertLayout::compute(g, fmt, group);
+    check(layout_r.ok(), "bench pr6 layout compute");
+    if (!layout_r.ok()) { return; }
+    const auto &layout = *layout_r.value;
+    const uint32_t pack = fmt == Qwen4WeightFormat::bf16 ? 2u
+                          : fmt == Qwen4WeightFormat::w4_a16 ? 8u : 4u;
+    if (H % pack != 0u || I % pack != 0u ||
+        (fmt == Qwen4WeightFormat::q8_0 && (H % 32u != 0u || I % 32u != 0u)) ||
+        (fmt == Qwen4WeightFormat::w4_a16 && (H % group != 0u || I % group != 0u))) {
+        std::printf("SKIPPED,ops,grouped_moe,format=%s geometry not pack-aligned\n", fmt_name);
+        return;
+    }
+    Rng rng{0x6E0E0BEEull};
+    luisa::vector<luisa::vector<float>> gate(E), up(E), down(E), gu_dq(E), dn_dq(E);
+    luisa::vector<luisa::vector<uint32_t>> gu_words(E), dn_words(E);
+    luisa::vector<luisa::vector<float>> gu_scales(E), dn_scales(E);
+    luisa::vector<luisa::vector<uint32_t>> blob_words(E);
+    for (uint32_t e = 0u; e < E; ++e) {
+        gate[e].resize(static_cast<size_t>(I) * H);
+        up[e].resize(static_cast<size_t>(I) * H);
+        down[e].resize(static_cast<size_t>(H) * I);
+        rng.fill(gate[e], -0.05f, 0.05f);
+        rng.fill(up[e], -0.05f, 0.05f);
+        rng.fill(down[e], -0.05f, 0.05f);
+        luisa::vector<float> gu(static_cast<size_t>(2u) * I * H);
+        std::memcpy(gu.data(), gate[e].data(), gate[e].size() * sizeof(float));
+        std::memcpy(gu.data() + static_cast<size_t>(I) * H, up[e].data(), up[e].size() * sizeof(float));
+        auto p_gu = pack_weight(gu, 2u * I, H, fmt, group, true);
+        auto p_dn = pack_weight(down[e], H, I, fmt, group, true);
+        gu_words[e] = p_gu.words; gu_scales[e] = p_gu.scales; gu_dq[e] = p_gu.dequant;
+        dn_words[e] = p_dn.words; dn_scales[e] = p_dn.scales; dn_dq[e] = p_dn.dequant;
+        blob_words[e].assign(static_cast<size_t>(layout.total_bytes / sizeof(uint32_t)), 0u);
+        std::memcpy(blob_words[e].data() + layout.gate_up_word_offset, p_gu.words.data(),
+                    p_gu.words.size() * sizeof(uint32_t));
+        std::memcpy(blob_words[e].data() + layout.down_word_offset, p_dn.words.data(),
+                    p_dn.words.size() * sizeof(uint32_t));
+        if (!p_gu.scales.empty()) {
+            std::memcpy(blob_words[e].data() + layout.scales_gate_up_word_offset, p_gu.scales.data(),
+                        p_gu.scales.size() * sizeof(float));
+        }
+        if (!p_dn.scales.empty()) {
+            std::memcpy(blob_words[e].data() + layout.scales_down_word_offset, p_dn.scales.data(),
+                        p_dn.scales.size() * sizeof(float));
+        }
+    }
+    luisa::vector<Buffer<uint32_t>> blob_bufs;
+    luisa::vector<BufferView<uint32_t>> blob_views;
+    luisa::vector<uint64_t> addrs;
+    for (uint32_t e = 0u; e < E; ++e) {
+        blob_bufs.emplace_back(upload(b.dev, b.stream, blob_words[e]));
+        blob_views.emplace_back(blob_bufs.back().view());
+        if (b.is_cuda) { addrs.emplace_back(reinterpret_cast<uint64_t>(blob_bufs.back().view().native_handle())); }
+    }
+    auto dir_r = Qwen4ExpertDirectory::build_from_blobs(
+        b.dev, b.stream, layout.total_bytes, 1u, E, false,
+        luisa::span<const compute::BufferView<uint32_t>>{blob_views},
+        luisa::span<const uint64_t>{addrs});
+    check(dir_r.ok(), "bench pr6 directory build");
+    if (!dir_r.ok()) { return; }
+    auto &directory = **dir_r.value;
+    const auto gu_wo = static_cast<uint32_t>(layout.gate_up_word_offset);
+    const auto sc_gu_wo = static_cast<uint32_t>(layout.scales_gate_up_word_offset);
+    const auto dn_wo = static_cast<uint32_t>(layout.down_word_offset);
+    const auto sc_dn_wo = static_cast<uint32_t>(layout.scales_down_word_offset);
+    luisa::vector<Buffer<uint32_t>> gu_bufs, dn_bufs;
+    luisa::vector<Buffer<float>> gus_bufs, dns_bufs;
+    for (uint32_t e = 0u; e < E; ++e) {
+        gu_bufs.emplace_back(upload(b.dev, b.stream, gu_words[e]));
+        dn_bufs.emplace_back(upload(b.dev, b.stream, dn_words[e]));
+        gus_bufs.emplace_back(upload(b.dev, b.stream, gu_scales[e]));
+        dns_bufs.emplace_back(upload(b.dev, b.stream, dn_scales[e]));
+    }
+    for (const uint32_t T : {1u, 4u, 16u, 64u}) {
+        char shape[112];
+        std::snprintf(shape, sizeof(shape), "T=%u;K=%u;E=%u;H=%u;I=%u;%s", T, K, E, H, I, fmt_name);
+        luisa::vector<float> x(static_cast<size_t>(T) * H);
+        rng.fill(x, -1.0f, 1.0f);
+        luisa::vector<uint32_t> router(static_cast<size_t>(T) * K);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t k = 0u; k < K; ++k) { router[t * K + k] = (t + k * 3u) % E; }
+        }
+        auto x_buf = upload(b.dev, b.stream, x);
+        auto router_buf = upload(b.dev, b.stream, router);
+        auto act_buf = b.dev.create_buffer<float>(static_cast<size_t>(T) * K * I);
+        auto slots_buf = b.dev.create_buffer<float>(static_cast<size_t>(T) * K * H);
+        auto x_grouped = b.dev.create_buffer<float>(static_cast<size_t>(T) * K * H);
+        auto y_grouped = b.dev.create_buffer<float>(static_cast<size_t>(T) * K * H);
+        auto gu_scratch = b.dev.create_buffer<float>(static_cast<size_t>(T) * 2u * I);
+        auto act_scratch = b.dev.create_buffer<float>(static_cast<size_t>(T) * I);
+        const char *names[2] = {"moe_grouped_legacy", "moe_grouped_fused2"};
+        const char *modes[2] = {"dsl", "cuda_nvrtc"};
+        for (uint32_t mi = 0u; mi < 2u; ++mi) {
+            Qwen4BackendOps *ops = mi == 0u ? &dsl : nv;
+            if (ops == nullptr) { continue; }
+            for (uint32_t vi = 0u; vi < 2u; ++vi) {
+                bool ok = true;
+                auto samples = b.time_arm(
+                    [&](CommandList &cmd, uint32_t) {
+                        Status st = Status::success();
+                        if (vi == 0u) {
+                            // Legacy: per-(t,k) expert forward M=1 + scatter.
+                            for (uint32_t t = 0u; t < T && st.ok(); ++t) {
+                                for (uint32_t k = 0u; k < K && st.ok(); ++k) {
+                                    const uint32_t e = router[t * K + k];
+                                    st = ops->moe_expert_forward(
+                                        cmd,
+                                        x_buf.view(static_cast<size_t>(t) * H, H),
+                                        gu_bufs[e].view(), gus_bufs[e].view(),
+                                        dn_bufs[e].view(), dns_bufs[e].view(),
+                                        gu_scratch.view(), act_scratch.view(),
+                                        slots_buf.view((static_cast<size_t>(t) * K + k) * H, H),
+                                        1u, H, I);
+                                }
+                            }
+                        } else {
+                            st = ops->moe_grouped_gate_up_swiglu(
+                                cmd, directory, x_buf.view(), router_buf.view(), act_buf.view(),
+                                compute::BufferView<uint32_t>{}, T, K, H, I, E, 0u, gu_wo,
+                                sc_gu_wo, dn_wo, sc_dn_wo, 0u);
+                            if (st.ok()) {
+                                st = ops->moe_grouped_down_slot(
+                                    cmd, directory, act_buf.view(), router_buf.view(),
+                                    slots_buf.view(), compute::BufferView<uint32_t>{}, T, K, H,
+                                    I, E, 0u, gu_wo, sc_gu_wo, dn_wo, sc_dn_wo, 0u);
+                            }
+                        }
+                        if (!st.ok()) { check(false, "bench pr6 grouped dispatch", st.message); ok = false; }
+                    },
+                    ok);
+                const uint64_t flops = 2ull * T * K * 3ull * I * H;
+                const uint64_t bytes = static_cast<uint64_t>(T) * K * layout.total_bytes +
+                                       static_cast<uint64_t>(T) * K * (H + 2ull * I + H) * 4u;
+                auto row = b.make_row("ops", names[vi], modes[mi], shape, 1u,
+                                      static_cast<double>(bytes), static_cast<double>(flops),
+                                      samples, ok);
+                rows.push_back(std::move(row));
+            }
+        }
+    }
+
+    // ---- shared expert: legacy 5-launch vs fused 2-launch ---------------------
+    {
+        luisa::vector<float> sg(static_cast<size_t>(Is) * H), su(static_cast<size_t>(Is) * H),
+            sd(static_cast<size_t>(H) * Is), sgw(H);
+        rng.fill(sg, -0.05f, 0.05f);
+        rng.fill(su, -0.05f, 0.05f);
+        rng.fill(sd, -0.05f, 0.05f);
+        rng.fill(sgw, -0.05f, 0.05f);
+        auto psg = pack_weight(sg, Is, H, fmt, group, true);
+        auto psu = pack_weight(su, Is, H, fmt, group, true);
+        auto psd = pack_weight(sd, H, Is, fmt, group, true);
+        auto psgw = pack_weight(sgw, 1u, H, fmt, group, true);
+        auto b_sg = upload(b.dev, b.stream, psg.words); auto b_sgs = upload(b.dev, b.stream, psg.scales);
+        auto b_su = upload(b.dev, b.stream, psu.words); auto b_sus = upload(b.dev, b.stream, psu.scales);
+        auto b_sd = upload(b.dev, b.stream, psd.words); auto b_sds = upload(b.dev, b.stream, psd.scales);
+        auto b_sgw = upload(b.dev, b.stream, psgw.words); auto b_sgws = upload(b.dev, b.stream, psgw.scales);
+        for (const uint32_t T : {1u, 16u}) {
+            char shape[112];
+            std::snprintf(shape, sizeof(shape), "T=%u;H=%u;Is=%u;%s", T, H, Is, fmt_name);
+            luisa::vector<float> x(static_cast<size_t>(T) * H);
+            rng.fill(x, -1.0f, 1.0f);
+            auto x_buf = upload(b.dev, b.stream, x);
+            auto g_buf = b.dev.create_buffer<float>(static_cast<size_t>(T) * Is);
+            auto u_buf = b.dev.create_buffer<float>(static_cast<size_t>(T) * Is);
+            auto act_buf = b.dev.create_buffer<float>(static_cast<size_t>(T) * Is);
+            auto out_buf = b.dev.create_buffer<float>(static_cast<size_t>(T) * H);
+            auto gl_buf = b.dev.create_buffer<float>(T);
+            const char *names[2] = {"shared_expert_legacy5", "shared_expert_fused2"};
+            const char *modes[2] = {"dsl", "cuda_nvrtc"};
+            for (uint32_t mi = 0u; mi < 2u; ++mi) {
+                Qwen4BackendOps *ops = mi == 0u ? &dsl : nv;
+                if (ops == nullptr) { continue; }
+                for (uint32_t vi = 0u; vi < 2u; ++vi) {
+                    bool ok = true;
+                    auto samples = b.time_arm(
+                        [&](CommandList &cmd, uint32_t) {
+                            Status st = Status::success();
+                            if (vi == 0u) {
+                                const bool gemv_ok = T <= 8u;
+                                auto proj = [&](BufferView<float> xi, Buffer<uint32_t> &w, Buffer<float> &s, BufferView<float> yi, uint32_t M, uint32_t N, uint32_t Kk) -> Status {
+                                    return gemv_ok ? ops->packed_gemv(cmd, xi, w.view(), s.view(), yi, M, N, Kk)
+                                                   : ops->packed_gemm(cmd, xi, w.view(), s.view(), yi, M, N, Kk);
+                                };
+                                st = proj(x_buf.view(), b_sg, b_sgs, g_buf.view(), T, Is, H);
+                                if (st.ok()) { st = proj(x_buf.view(), b_su, b_sus, u_buf.view(), T, Is, H); }
+                                if (st.ok()) { st = ops->swiglu_split(cmd, g_buf.view(), u_buf.view(), act_buf.view(), T, Is); }
+                                if (st.ok()) { st = proj(act_buf.view(), b_sd, b_sds, out_buf.view(), T, H, Is); }
+                                if (st.ok()) { st = proj(x_buf.view(), b_sgw, b_sgws, gl_buf.view(), T, 1u, H); }
+                            } else {
+                                st = ops->shared_gate_up_swiglu(cmd, x_buf.view(), b_sg.view(), b_sgs.view(),
+                                                                b_su.view(), b_sus.view(), act_buf.view(), T, H, Is);
+                                if (st.ok()) {
+                                    st = ops->shared_down_and_gate(cmd, act_buf.view(), b_sd.view(), b_sds.view(),
+                                                                   x_buf.view(), b_sgw.view(), b_sgws.view(),
+                                                                   out_buf.view(), gl_buf.view(), T, H, Is);
+                                }
+                            }
+                            if (!st.ok()) { check(false, "bench pr6 shared dispatch", st.message); ok = false; }
+                        },
+                        ok);
+                    const uint64_t flops = 2ull * T * (2ull * Is * H + H * Is + H);
+                    const uint64_t bytes = static_cast<uint64_t>(T) * (H + Is + H + 1u) * 4u +
+                                           static_cast<uint64_t>(psg.words.size() + psu.words.size() +
+                                                                 psd.words.size() + psgw.words.size()) * 4u;
+                    auto row = b.make_row("ops", names[vi], modes[mi], shape, 1u,
+                                          static_cast<double>(bytes), static_cast<double>(flops),
+                                          samples, ok);
+                    rows.push_back(std::move(row));
+                }
+            }
+        }
+    }
+}
+
+// ---- arm 6b (PR-3A): legacy-order vs optimized packed GEMV ------------------
+  // Benchmarks the explicitly compiled LEGACY kernel (host group_shift uniform,
+  // scalar global scale loads) against the production packed_gemv dispatch
+  // (TGSM scale cache / aligned float4+uint4 specialization where eligible).
+  // Both realizations keep the exact per-output FP32 accumulation/warp-reduce
+  // order; outputs are compared bit-for-bit before timing (max_delta 0 = exact).
+  void arm_pr3a_gemv_ab(Bench &b, Qwen4DslOps::Config cfg, Qwen4BackendOps &dsl,
+                        Qwen4BackendOps *nv, luisa::vector<ResultRow> &rows) {
+      const auto fmt = cfg.format;
+      const uint32_t group = dsl.weight_group();
+      const luisa::string fname_storage{qwen4_weight_format_name(fmt)};
+      const char *fname = fname_storage.c_str();
+      const uint32_t pack = fmt == Qwen4WeightFormat::bf16 ? 2u
+                           : fmt == Qwen4WeightFormat::w4_a16 ? 8u
+                                                              : 4u;
+      auto shift_r = qwen4_gemv_group_shift_host(fmt, group);
+      check(shift_r.ok(), "pr3a bench group_shift");
+      if (!shift_r.ok()) { return; }
+      const uint32_t host_shift = *shift_r.value;
+      auto legacy_dsl = b.dev.compile(make_qwen4_packed_gemv_kernel(fmt));
+      NativeShader legacy_nv{};
+      if (nv != nullptr) {
+          auto *ext = b.dev.extension<NativeShaderExt>();
+          if (ext != nullptr) {
+              NativeShaderCompileInfo info;
+              info.language = NativeShaderLanguage::CUDA_NVRTC;
+              auto src = qwen4_nvrtc_compose_source("qwen4_nvrtc_gemv");
+              info.source = luisa::string_view{src};
+              info.source_type = NativeShaderSourceType::SourceCode;
+              info.entry_point = "qwen4_nvrtc_gemv";
+              info.block_size = make_uint3(128u, 1u, 1u);
+              info.push_constant_size = 0u;
+              info.optimize = true;
+              info.enable_fast_math = false;
+              auto compiled = ext->compile(info);
+              check(compiled.ok(), "pr3a bench legacy nvrtc compile");
+              if (compiled.ok()) { legacy_nv = NativeShader{*ext, ext->load(compiled)}; }
+          }
+      }
+      struct Shape { uint32_t M, N, K; };
+      const Shape shapes[] = {{1u, 2048u, kH}, {1u, 256u, 4096u}};
+      Rng rng{0x3A6E4BE0ull};
+      for (const auto &sh : shapes) {
+          const uint32_t M = sh.M, N = sh.N, K = sh.K;
+          char shape[128];
+          std::snprintf(shape, sizeof(shape), "M=%u;K=%u;N=%u;%s;g=%u", M, K, N, fname, group);
+          luisa::vector<float> w(static_cast<size_t>(N) * K);
+          rng.fill(w, -0.1f, 0.1f);
+          luisa::vector<uint32_t> words(static_cast<size_t>(N) * K / pack);
+          luisa::vector<float> scales(static_cast<size_t>(N) *
+                                      (fmt == Qwen4WeightFormat::bf16 ? 0u
+                                       : fmt == Qwen4WeightFormat::fp8_e4m3 ? (K + 63u) / 64u
+                                       : fmt == Qwen4WeightFormat::q8_0       ? K / 32u
+                                                                             : K / group));
+          const auto ps = qwen4_pack_matrix_f32(w, K, N, fmt, group, words, scales);
+          check(ps.ok(), "pr3a bench pack", ps.ok() ? luisa::string{} : ps.message);
+          if (!ps.ok()) { continue; }
+          auto w_buf = upload(b.dev, b.stream, words);
+          auto s_buf = upload(b.dev, b.stream, scales);
+          luisa::vector<float> x(static_cast<size_t>(M) * K);
+          rng.fill(x, -1.0f, 1.0f);
+          auto x_buf = upload(b.dev, b.stream, x);
+          auto dummy = b.dev.create_buffer<float>(1u);
+          auto y_legacy_dsl = b.dev.create_buffer<float>(static_cast<size_t>(M) * N);
+          auto y_opt_dsl = b.dev.create_buffer<float>(static_cast<size_t>(M) * N);
+          const auto plan = qwen4_plan_warp_launch(N);
+          check(plan.ok(), "pr3a bench plan");
+          if (!plan.ok()) { continue; }
+          // Exactness gate: production DSL vs explicit legacy DSL.
+          {
+              CommandList cmd;
+              cmd << legacy_dsl(x_buf.view(), w_buf.view(), s_buf.view(), dummy.view(),
+                                y_legacy_dsl.view(), M, N, K, group, host_shift, 0u)
+                         .dispatch(plan.value->threads_x, plan.value->threads_y);
+              check(dsl.packed_gemv(cmd, x_buf.view(), w_buf.view(), s_buf.view(),
+                                    y_opt_dsl.view(), M, N, K).ok(), "pr3a bench dsl dispatch");
+              b.stream << cmd.commit() << synchronize();
+              const auto a = download(b.stream, y_legacy_dsl, static_cast<size_t>(M) * N);
+              const auto c = download(b.stream, y_opt_dsl, static_cast<size_t>(M) * N);
+              double max_delta = 0.0;
+              for (size_t i = 0u; i < a.size(); ++i) {
+                  max_delta = std::max(max_delta, static_cast<double>(std::fabs(a[i] - c[i])));
+              }
+              check(max_delta == 0.0, "pr3a bench dsl optimized == legacy bit-exact");
+          }
+          const uint64_t bytes = static_cast<uint64_t>(words.size()) * 4u +
+                                 static_cast<uint64_t>(scales.size()) * 4u +
+                                 static_cast<uint64_t>(M) * K * 4u +
+                                 static_cast<uint64_t>(M) * N * 4u;
+          const uint64_t flops = 2ull * M * N * K;
+          auto run_dsl_arm = [&](bool legacy, const char *mode) -> ResultRow {
+              bool ok = true;
+              auto samples = b.time_arm(
+                  [&](CommandList &cmd, uint32_t) {
+                      Status st;
+                      if (legacy) {
+                          cmd << legacy_dsl(x_buf.view(), w_buf.view(), s_buf.view(), dummy.view(),
+                                            y_legacy_dsl.view(), M, N, K, group, host_shift, 0u)
+                                     .dispatch(plan.value->threads_x, plan.value->threads_y);
+                          st = Status::success();
+                      } else {
+                          st = dsl.packed_gemv(cmd, x_buf.view(), w_buf.view(), s_buf.view(),
+                                               y_opt_dsl.view(), M, N, K);
+                      }
+                      if (!st.ok()) { check(false, "pr3a bench dsl arm", st.message); ok = false; }
+                  },
+                  ok);
+              return b.make_row("ops", "packed_gemv", mode, shape, 1u,
+                                static_cast<double>(bytes), static_cast<double>(flops),
+                                samples, ok, 0.0);
+          };
+          auto dsl_legacy_row = run_dsl_arm(true, "gemv_legacy_dsl");
+          auto dsl_opt_row = run_dsl_arm(false, "gemv_dsl");
+          print_ratio("ops", "packed_gemv", shape, dsl_legacy_row.median_ms,
+                      dsl_opt_row.median_ms, 0.0);
+          rows.push_back(std::move(dsl_legacy_row));
+          rows.push_back(std::move(dsl_opt_row));
+          if (nv != nullptr && static_cast<bool>(legacy_nv)) {
+              const auto *ext = b.dev.extension<NativeShaderExt>();
+              auto y_legacy_nv = b.dev.create_buffer<float>(static_cast<size_t>(M) * N);
+              auto y_opt_nv = b.dev.create_buffer<float>(static_cast<size_t>(M) * N);
+              const uint64_t blocks = (static_cast<uint64_t>(N) + 3u) / 4u;
+              const uint64_t gx = std::min<uint64_t>(blocks, 65535u);
+              const uint64_t gy = (blocks + gx - 1u) / gx;
+              {
+                  CommandList cmd;
+                  auto launcher = legacy_nv.launcher();
+                  launcher.add_buffer_by_index(0u, x_buf.view(), Usage::READ)
+                      .add_buffer_by_index(1u, w_buf.view(), Usage::READ)
+                      .add_buffer_by_index(2u, s_buf.view(), Usage::READ)
+                      .add_buffer_by_index(3u, dummy.view(), Usage::READ)
+                      .add_buffer_by_index(4u, y_legacy_nv.view(), Usage::READ_WRITE)
+                      .add_uniform(M).add_uniform(N).add_uniform(K)
+                      .add_uniform(static_cast<uint32_t>(fmt))
+                      .add_uniform(group).add_uniform(host_shift).add_uniform(0u);
+                  cmd << std::move(launcher).build(
+                      make_uint3(static_cast<uint32_t>(gx * 128u), static_cast<uint32_t>(gy), 1u));
+                  check(nv->packed_gemv(cmd, x_buf.view(), w_buf.view(), s_buf.view(),
+                                        y_opt_nv.view(), M, N, K).ok(), "pr3a bench nvrtc dispatch");
+                  b.stream << cmd.commit() << synchronize();
+                  const auto a = download(b.stream, y_legacy_nv, static_cast<size_t>(M) * N);
+                  const auto c = download(b.stream, y_opt_nv, static_cast<size_t>(M) * N);
+                  double max_delta = 0.0;
+                  for (size_t i = 0u; i < a.size(); ++i) {
+                      max_delta = std::max(max_delta, static_cast<double>(std::fabs(a[i] - c[i])));
+                  }
+                  check(max_delta == 0.0, "pr3a bench nvrtc optimized == legacy bit-exact");
+              }
+              if (ext != nullptr) {
+                  auto run_nv_arm = [&](bool legacy, const char *mode) -> ResultRow {
+                      bool ok = true;
+                      auto samples = b.time_arm(
+                          [&](CommandList &cmd, uint32_t) {
+                              Status st;
+                              if (legacy) {
+                                  auto launcher = legacy_nv.launcher();
+                                  launcher.add_buffer_by_index(0u, x_buf.view(), Usage::READ)
+                                      .add_buffer_by_index(1u, w_buf.view(), Usage::READ)
+                                      .add_buffer_by_index(2u, s_buf.view(), Usage::READ)
+                                      .add_buffer_by_index(3u, dummy.view(), Usage::READ)
+                                      .add_buffer_by_index(4u, y_legacy_nv.view(), Usage::READ_WRITE)
+                                      .add_uniform(M).add_uniform(N).add_uniform(K)
+                                      .add_uniform(static_cast<uint32_t>(fmt))
+                                      .add_uniform(group).add_uniform(host_shift).add_uniform(0u);
+                                  cmd << std::move(launcher).build(make_uint3(
+                                      static_cast<uint32_t>(gx * 128u), static_cast<uint32_t>(gy), 1u));
+                                  st = Status::success();
+                              } else {
+                                  st = nv->packed_gemv(cmd, x_buf.view(), w_buf.view(), s_buf.view(),
+                                                       y_opt_nv.view(), M, N, K);
+                              }
+                              if (!st.ok()) { check(false, "pr3a bench nvrtc arm", st.message); ok = false; }
+                          },
+                          ok);
+                      return b.make_row("ops", "packed_gemv", mode, shape, 1u,
+                                        static_cast<double>(bytes), static_cast<double>(flops),
+                                        samples, ok, 0.0);
+                  };
+                  auto nv_legacy_row = run_nv_arm(true, "gemv_legacy_nvrtc");
+                  auto nv_opt_row = run_nv_arm(false, "gemv_nvrtc");
+                  print_ratio("ops", "packed_gemv", shape, nv_legacy_row.median_ms,
+                              nv_opt_row.median_ms, 0.0);
+                  rows.push_back(std::move(nv_legacy_row));
+                  rows.push_back(std::move(nv_opt_row));
+              }
+          } else if (nv == nullptr) {
+              print_skip_nvrtc("ops", "gemv_nvrtc", shape, b.opt.backend.c_str());
+          }
+      }
+  }
+
+  // ---- arm 7: untied LM head GEMV ---------------------------------------------
 void arm_lm_head(Bench &b, Qwen4BackendOps &dsl, Qwen4BackendOps *nv,
                  luisa::vector<ResultRow> &rows) {
     const auto fmt = b.opt.format;
@@ -1526,13 +2328,17 @@ int suite_ops(Device &dev, Stream &stream, const Options &opt) {
     }
     luisa::vector<ResultRow> rows;
     arm_hc(b, *dsl, nv.get(), rows);
+    arm_hc_pre_mix(b, *dsl, nv.get(), rows);
     arm_gdn(b, *dsl, nv.get(), rows);
     arm_qsa_canonical_gate(b, *dsl, nv.get());
     arm_qsa_indexer(b, *dsl, nv.get(), rows);
     arm_qsa_sparse_attn(b, *dsl, nv.get(), rows);
+    arm_qsa_ingest_split(b, *dsl, nv.get(), rows);
     arm_moe(b, *dsl, nv.get(), rows);
-    arm_lm_head(b, *dsl, nv.get(), rows);
-    print_summary_table("ops", opt, rows);
+    arm_grouped_moe_and_shared(b, *dsl, nv.get(), rows);
+arm_pr3a_gemv_ab(b, cfg, *dsl, nv.get(), rows);
+      arm_lm_head(b, *dsl, nv.get(), rows);
+      print_summary_table("ops", opt, rows);
     return 0;
 }
 
@@ -1850,7 +2656,7 @@ int suite_ngram(Device &dev, Stream &stream, const Options &opt) {
 void print_mem_snapshot(const Qwen4MemSnapshot &m) {
     std::printf("MEM,vram_total_MiB=%.1f,persistent=%.1f,offload_resident=%.1f,"
                 "free_heaps=%.1f,qsa_kv=%.1f,qsa_idx=%.1f,gdn=%.1f,ple=%.1f,act=%.1f,"
-                "mtp=%.1f,host_offload=%.1f,host_ngram=%.1f,host_rss=%.1f\n",
+                "mtp=%.1f,host_offload_retained=%.1f,host_ngram=%.1f,host_rss=%.1f\n",
                 m.vram_total_tracked / 1048576.0, m.vram_persistent_weights / 1048576.0,
                 m.vram_offload_resident / 1048576.0, m.vram_offload_free_heaps / 1048576.0,
                 m.vram_qsa_kv_committed / 1048576.0, m.vram_qsa_indexer / 1048576.0,
@@ -2043,6 +2849,8 @@ void run_e2e_mode(Bench &b, const Qwen4MockCheckpoint &mock, Qwen4KernelMode mod
                 metadata.emplace("suite", "e2e");
                 metadata.emplace("quick", opt.quick ? "true" : "false");
                 metadata.emplace("checkpoint", "mock_small");
+                metadata.emplace("offload_logical_pool_mib", std::to_string(static_cast<double>(engine->weights()->offload_logical_bytes()) / 1048576.0).c_str());
+                metadata.emplace("host_offload_retained_mib", std::to_string(static_cast<double>(engine->memory_snapshot().host_offload_weights) / 1048576.0).c_str());
                 const auto es = engine->bench_context().export_all(out_dir, metadata);
                 check(es.ok(), "e2e bench export_all", es.message);
                 if (es.ok()) {
